@@ -1,0 +1,123 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+profiles = List("docs", "code", "security")
+terminal_progress = false
+display_skip_reasons = List()
+
+env {
+  ["CARGO_TERM_PROGRESS_WHEN"] = "never"
+  ["CARGO_TERM_QUIET"] = "true"
+}
+
+local cargo_manifests = List("Cargo.toml", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+
+steps {
+  ["autocorrect"] {
+    profiles = List("docs")
+    glob = List("**/*.md")
+    check = "autocorrect --config .config/autocorrectrc --lint {{files}}"
+    fix = "autocorrect --config .config/autocorrectrc --fix {{files}}"
+  }
+
+  ["rumdl"] = (Builtins.rumdl) {
+    profiles = List("docs")
+    depends = "autocorrect"
+  }
+
+  ["mmdr"] {
+    profiles = List("docs", "!fmt")
+    depends = "rumdl"
+    glob = List("**/*.md")
+    check = "rc=0; for f in {{files}}; do if grep -q '```mermaid' \"$f\"; then mmdr -i \"$f\" --size --fastText >/dev/null || rc=1; fi; done; exit \"$rc\""
+  }
+
+  ["lychee"] {
+    profiles = List("docs", "!fmt")
+    depends = "rumdl"
+    glob = List("**/*.md")
+    check = "lychee --config .config/lychee.toml --offline --no-progress {{files}}"
+  }
+
+  ["typos"] = (Builtins.typos) {
+    profiles = List("docs", "!fmt")
+    depends = "rumdl"
+    exclude = List("CHANGELOG.md")
+  }
+
+  ["zizmor"] {
+    profiles = List("security", "!fmt")
+    glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/*.yml", ".github/actions/**/*.yaml")
+    check = "zizmor --offline --quiet {{files}}"
+  }
+
+  ["jactionlint"] = (Builtins.jactionlint) {
+    profiles = List("security", "!fmt")
+  }
+
+  ["hk_validate"] = (Builtins.hk_validate) {
+    profiles = List("code", "!fmt")
+  }
+
+  ["cargo_fmt"] = (Builtins.cargo_fmt) {
+    profiles = List("code")
+  }
+
+  ["ast_grep"] {
+    profiles = List("code", "!fmt")
+    depends = "cargo_fmt"
+    glob = List("**/*.rs")
+    check = "ast-grep scan {{files}}"
+  }
+
+  ["ast_grep_rules"] {
+    profiles = List("code", "!fmt")
+    glob = List("sgconfig.yml", "rules/**/*.yml")
+    check = "ast-grep scan"
+  }
+
+  ["cargo_clippy"] {
+    profiles = List("code", "!fmt")
+    depends = "cargo_fmt"
+    glob = cargo_manifests + List("**/*.rs", "clippy.toml")
+    check = "cargo clippy -q --workspace --all-targets --locked -- -D warnings"
+    diagnostic_format = "rustc"
+  }
+
+  ["cargo_test"] {
+    profiles = List("code", "!fmt")
+    depends = "cargo_clippy"
+    glob = cargo_manifests + List("**/*.rs")
+    check = "cargo nextest run --workspace --locked --no-tests=pass --cargo-quiet --status-level=slow --final-status-level=slow --show-progress=none"
+  }
+
+  ["mise"] = (Builtins.mise) {
+    profiles = List("code")
+  }
+
+  ["mise_lock"] {
+    profiles = List("code")
+    depends = "mise"
+    glob = List("mise.toml", "mise.lock")
+    check = "mise lock --check >/dev/null"
+    fix = "mise lock -q >/dev/null"
+    stage = List("mise.lock")
+  }
+}
+
+hooks {
+  ["commit-msg"] {
+    steps {
+      ["conventional_commit"] = Builtins.check_conventional_commit
+    }
+  }
+
+  ["pre-push"] {
+    steps {
+      ["cargo_deny"] {
+        glob = cargo_manifests + List("deny.toml")
+        check = "cargo deny --locked -L error check --hide-inclusion-graph"
+      }
+    }
+  }
+}
