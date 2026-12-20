@@ -38,6 +38,9 @@
         "required_status_checks": [
           {
             "context": "Merge Gate"
+          },
+          {
+            "context": "PR Title"
           }
         ]
       }
