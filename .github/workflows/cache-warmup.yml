@@ -45,6 +45,10 @@ jobs:
         id: rustup
         background: true
         run: rustup -q install --profile minimal
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libgtk-4-dev
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install_args: -q --locked

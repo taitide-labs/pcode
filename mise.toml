@@ -20,6 +20,7 @@ shellcheck = "0.12.0"
 ast-grep = "0.51.4"
 cargo-deny = "0.22.3"
 cargo-nextest = "0.9.154"
+nsh = "0.10.0"
 "github:huacnlee/autocorrect" = "2.16.3"
 "github:huacnlee/cargo" = "0.103.0-3"
 "github:1jehuang/mermaid-rs-renderer" = "0.3.1"
@@ -41,8 +42,8 @@ description = "Audit dependencies and licenses via cargo-deny (in pre-push hook,
 run = "cargo deny --locked -L error check --hide-inclusion-graph"
 
 [tasks.run]
-description = "Run workspace app"
-run = 'cargo run -q -p "$APP_NAME"'
+description = "Run NSH app (supports --target macos/linux/windows/tui/ios/android/web)"
+run = "nsh run apps/app"
 
 [tasks.hooks]
 description = "Install quiet hk git hooks"

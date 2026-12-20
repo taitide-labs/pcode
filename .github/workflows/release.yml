@@ -50,12 +50,21 @@ jobs:
           - name: linux-x86_64
             runner: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
-          - name: macos-arm64
+            nsh_target: linux
+            nsh_args: ""
+            ext: tar.gz
+          - name: macos-aarch64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
+            nsh_target: macos
+            nsh_args: "--arch arm64 --sign -"
+            ext: tar.gz
           - name: windows-x86_64
             runner: windows-latest
             rust_target: x86_64-pc-windows-msvc
+            nsh_target: windows
+            nsh_args: ""
+            ext: zip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -71,6 +80,11 @@ jobs:
         shell: bash
         background: true
         run: rustup -q install --profile minimal
+      - name: Install Linux desktop dependencies
+        if: ${{ startsWith(matrix.runner, 'ubuntu-') }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libgtk-4-dev
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: false
@@ -78,6 +92,17 @@ jobs:
       - name: Install test runner
         shell: bash
         run: mise install -q --locked cargo-nextest
+      - name: Resolve NSH version
+        id: nsh-version
+        shell: bash
+        run: |
+          version=$(mise tool nsh --json | jq -r '.requested_versions[0] // empty')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1.0.0
+        with:
+          version: ${{ steps.nsh-version.outputs.version }}
       - name: Wait for Rust toolchain
         wait: rustup
       - uses: $/.github/actions/cargo-cache
@@ -91,32 +116,31 @@ jobs:
           set -euo pipefail
           cargo clippy -q --workspace --all-targets --locked --target "$TARGET" -- -D warnings
           mise run test -- --workspace --target "$TARGET"
-      - name: Build and package release archive
+      - name: Package desktop app with NSH
         shell: bash
         env:
-          TARGET: ${{ matrix.rust_target }}
           ARCHIVE_TARGET: ${{ matrix.name }}
+          NSH_TARGET: ${{ matrix.nsh_target }}
+          NSH_ARGS: ${{ matrix.nsh_args }}
+          EXT: ${{ matrix.ext }}
           VERSION: ${{ needs.release-please.outputs.tag_name }}
         run: |
           set -euo pipefail
           eval "$(mise env -s bash)"
-          cargo build -q --release --locked -p "$APP_NAME" --target "$TARGET"
-          ext=""
-          case "$TARGET" in
-            *-windows-*) ext=".exe" ;;
-          esac
-          stage_dir=$(mktemp -d)
-          trap 'rm -rf "$stage_dir"' EXIT
-          cp "target/${TARGET}/release/${APP_NAME}${ext}" "${stage_dir}/${APP_NAME}${ext}"
-          mkdir -p dist
-          archive_base="${APP_NAME}-${VERSION}-${ARCHIVE_TARGET}"
-          if [ "$ext" = ".exe" ]; then
-            win_stage=$(cygpath -w "$stage_dir")
-            win_dest=$(cygpath -w "dist/${archive_base}.zip")
-            pwsh -NoProfile -Command "Compress-Archive -Force -Path '${win_stage}\\*' -DestinationPath '${win_dest}'"
-          else
-            tar -czf "dist/${archive_base}.tar.gz" -C "$stage_dir" "${APP_NAME}${ext}"
-          fi
+          app_ver="${VERSION#v}"
+          rm -rf out_tmp dist
+          mkdir -p out_tmp dist
+          read -ra extra_args <<< "$NSH_ARGS"
+          nsh package apps/app \
+            --target "$NSH_TARGET" \
+            --app-version "$app_ver" \
+            ${extra_args[@]+"${extra_args[@]}"} \
+            -o out_tmp
+          archive_base="${APP_NAME}-${app_ver}-${ARCHIVE_TARGET}"
+          pkg_file=$(find out_tmp -maxdepth 2 -type f -name "*.${EXT}" | head -n 1)
+          test -n "$pkg_file"
+          cp "$pkg_file" "dist/${archive_base}.${EXT}"
+          test -n "$(find dist -maxdepth 1 -type f)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.name }}
@@ -133,11 +157,57 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: false
+          cache: false
+      - name: Resolve NSH version
+        id: nsh-version
+        shell: bash
+        run: |
+          version=$(mise tool nsh --json | jq -r '.requested_versions[0] // empty')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1.0.0
+        with:
+          version: ${{ steps.nsh-version.outputs.version }}
+          cache: "false"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Generate signed update manifest
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          NSH_UPDATE_PRIVATE_KEY: ${{ secrets.NSH_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$NSH_UPDATE_PRIVATE_KEY"
+          key_path="${RUNNER_TEMP}/update.secret"
+          printf '%s' "$NSH_UPDATE_PRIVATE_KEY" > "$key_path"
+          chmod 600 "$key_path"
+          trap 'rm -f "$key_path"' EXIT
+          base_url="https://github.com/${GH_REPO}/releases/download/${TAG}"
+          archives=()
+          while IFS= read -r archive; do
+            archives+=("$archive")
+          done < <(find dist -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
+          test "${#archives[@]}" -gt 0
+          nsh update-manifest \
+            --entry apps/app \
+            --key "$key_path" \
+            --base-url "$base_url" \
+            -o dist \
+            "${archives[@]}"
+          test -f dist/latest.json
+          test -f dist/latest.json.sig
       - name: Generate checksums, upload assets, and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -148,9 +218,8 @@ jobs:
           (
             cd dist
             shopt -s nullglob
-            sha256sum -- *.tar.gz *.zip > SHA256SUMS
+            sha256sum -- * > SHA256SUMS
           )
-          shopt -s nullglob
-          assets=(dist/*.tar.gz dist/*.zip dist/SHA256SUMS)
+          assets=(dist/*)
           gh release upload "$TAG" "${assets[@]}" --clobber
           gh release edit "$TAG" --draft=false

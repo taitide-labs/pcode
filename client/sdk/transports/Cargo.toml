@@ -1,9 +1,12 @@
 [package]
-name = "pcode-client-shared"
+name = "pcode-sdk-transports"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+dev-fakes = []
 
 [lints]
 workspace = true

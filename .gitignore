@@ -5,6 +5,7 @@
 .env*.local
 .agents/
 .claude/
+.nsh/
 .rumdl_cache/
 dist/
 skills-lock.json

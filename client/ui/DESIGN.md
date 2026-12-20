@@ -4,7 +4,7 @@
 
 ## 语义化 Token
 
-待在 `client/shared/src/ui/tokens.rs` 定义主题色、排版、间距与圆角角色。
+待在 `client/ui/shared/src/ui/tokens.rs` 定义主题色、排版、间距与圆角角色。
 
 ## 交互约定
 
