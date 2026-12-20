@@ -14,4 +14,4 @@
 
 ## 规则与约束
 
-- 设计与防错遵循信任倒金字塔：`Codebase`（类型与 Cargo 依赖边界）→ `Static Analysis`（Clippy / `ast-grep`）→ `Verification`（测试）→ `Prose`（`AGENTS.md` / Skill）。
+- 设计、修复缺陷或新增约束时遵循信任倒金字塔，见 [docs/rules/development-standards.md](docs/rules/development-standards.md)。
