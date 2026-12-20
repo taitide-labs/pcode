@@ -4,13 +4,13 @@
 
 ## 分层边界
 
-|目录 | 职责 | 依赖约束|
-|---|---|---|
-|`contracts/`|南北向跨端契约 | 零业务实现与 I/O|
-|`gateway/`|客户端通信边界与开发态 Fake|`port` 仅依赖 `contracts/core`|
-|`apps/`|可执行二进制入口与装配 | 负责 Composition Root|
-|`backend/`|后端平台底座、装配、入站传输与限界上下文 | 上下文之间仅通过 `public/` 协作|
-|`client/`|跨平台界面库与设计系统 | 仅经 `gateway/port` 通信，不直接依赖 `backend/`|
+| 目录 | 职责 | 依赖约束 |
+| --- | --- | --- |
+| `contracts/` | 南北向跨端契约 | 零业务实现与 I/O，前后端共享 |
+| `client/sdk/` | 无头客户端 SDK（`port` / `transports` / `fakes`） | 仅依赖 `contracts/`，供 `client/ui/` 与 `apps/cli` 等消费端复用 |
+| `client/ui/` | 跨平台界面库与设计系统（`pages` / `features` / `entities` / `shared`） | 仅经 `client/sdk/port` 通信，不依赖 `backend/` |
+| `backend/` | 后端平台底座、装配（`runtime/`）、入站传输与限界上下文 | 上下文之间仅通过 `public/` 协作；不依赖 `client/` |
+| `apps/` | 可执行入口与装配（`gui/`，按需 `cli/`、`server/`） | 唯一允许连接 `client/` 与 `backend/`（如 `inproc` 桥接）的层 |
 
 ## 限界上下文
 
