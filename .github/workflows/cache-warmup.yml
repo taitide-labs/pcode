@@ -46,14 +46,16 @@ jobs:
         background: true
         run: rustup -q install --profile minimal
       - name: Install Linux desktop dependencies
+        id: linux-deps
+        background: true
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libgtk-4-dev
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq --no-install-recommends -y libgtk-4-dev
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install_args: -q --locked
-      - name: Wait for Rust toolchain
-        wait: rustup
+      - name: Wait for setup steps
+        wait-all: true
       - uses: $/.github/actions/cargo-cache
         id: cargo-cache
         with:
