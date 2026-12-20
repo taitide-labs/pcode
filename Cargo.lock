@@ -5,3 +5,51 @@ version = 4
 [[package]]
 name = "pcode"
 version = "0.1.0"
+
+[[package]]
+name = "pcode-backend-app"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-backend-core"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-backend-infra"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-backend-transports"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-client-entities"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-client-features"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-client-pages"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-client-shared"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-contracts-core"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-gateway-fakes"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-gateway-port"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-gateway-transports"
+version = "0.1.0"
