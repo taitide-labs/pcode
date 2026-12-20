@@ -1,0 +1,61 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Main Cache Warmup
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'mise.toml'
+      - 'mise.lock'
+      - 'clippy.toml'
+      - 'rust-toolchain.toml'
+      - '.github/actions/cargo-cache/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/cache-warmup.yml'
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: cache-warmup-main
+  cancel-in-progress: true
+
+jobs:
+  warmup:
+    name: Seed Main Caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        id: rustup
+        background: true
+        run: rustup -q install --profile minimal
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: -q --locked
+      - name: Wait for Rust toolchain
+        wait: rustup
+      - uses: $/.github/actions/cargo-cache
+        id: cargo-cache
+        with:
+          cache: ci-checks
+      - name: Precompile dependencies and test binaries
+        if: ${{ github.event_name != 'schedule' || steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: |
+          cargo clippy -q --workspace --all-targets --locked -- -D warnings
+          cargo nextest run --workspace --locked --no-run --cargo-quiet
