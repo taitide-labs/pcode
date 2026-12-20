@@ -1,10 +1,5 @@
-# 采用分层垂直切片空骨架且暂不引入 ReleaseFlag
+# 前后端经 `contracts/` 隔离，`inproc` 桥接收敛于 `apps/`
 
-Status: superseded by [0002-topology-b-sdk-runtime-layout.md](./0002-topology-b-sdk-runtime-layout.md)
+Status: accepted
 
-项目初始化采用基于 DMMF、VSA、CQRS 的分层多 Crate 骨架，拆分为 `contracts/`、`gateway/`、`apps/`、`backend/` 与 `client/`，并暂不包含 `ReleaseFlag`、`FlagReader` 及客户端 `flags/` 上下文。该结构通过编译期依赖方向隔离跨端契约、客户端界面与后端实现，同时避免在无发布开关需求时引入空抽象。
-
-## 影响
-
-- 原 `crates/app` 迁至 `apps/app`，保留包名 `pcode` 以维持既有运行任务兼容。
-- `rules/base/` 校验范围同步覆盖 `apps/`、`backend/`、`client/`、`contracts/` 与 `gateway/`。
+项目同时存在多端（NSH 应用、CLI 等）与独立后端，且部分端按需使用进程内直连（`inproc`）。顶层按 `contracts/`、`client/`（下设无头 `sdk/` 与界面 `ui/`）、`backend/` 与 `apps/` 划分，`client/` 与 `backend/` 均只依赖 `contracts/`，禁止互相引用；`inproc` 桥接仅放在需要它的 `apps/` 入口中。这样远端与 `inproc` 共用同一套 `client/sdk/port` 契约，避免把服务端实现与依赖泄漏到客户端。

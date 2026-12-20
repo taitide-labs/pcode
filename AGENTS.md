@@ -9,3 +9,9 @@
 ## 配置文件
 
 - 添加依赖或初始化配置，必须通过工具内置命令添加，避免手写配置文件，添加的依赖默认使用最新版本。
+- 跨端或跨 Crate 共享的依赖版本统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 声明，子 Crate 通过 `.workspace = true` 引用。
+- 跨配置共享的项目元信息（如应用名、版本、工具版本）遵循 SSOT，只在单一权威源声明，其余配置与工作流通过变量或工具命令读取。
+
+## 规则与约束
+
+- 设计与防错遵循信任倒金字塔：`Codebase`（类型与 Cargo 依赖边界）→ `Static Analysis`（Clippy / `ast-grep`）→ `Verification`（测试）→ `Prose`（`AGENTS.md` / Skill）。

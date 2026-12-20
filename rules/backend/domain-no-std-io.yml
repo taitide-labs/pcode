@@ -1,0 +1,19 @@
+id: domain-no-std-io
+language: rust
+severity: error
+message: "领域内核 (domain) 禁止调用标准库 I/O (std::fs / std::net / std::process)，请通过 Outbound Port 注入能力"
+files:
+  - "backend/contexts/*/domain/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\bstd::(fs|net|process)\\b"
+    - kind: scoped_identifier
+      regex: "^std::(fs|net|process)::"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end
