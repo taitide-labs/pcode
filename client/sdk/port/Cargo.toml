@@ -1,5 +1,5 @@
 [package]
-name = "pcode-client-pages"
+name = "pcode-sdk-port"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

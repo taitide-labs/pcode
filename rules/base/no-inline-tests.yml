@@ -6,7 +6,6 @@ files:
   - "backend/**/*.rs"
   - "client/**/*.rs"
   - "contracts/**/*.rs"
-  - "gateway/**/*.rs"
   - "e2e/**/*.rs"
 ignores:
   - "**/tests.rs"

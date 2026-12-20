@@ -1,5 +1,5 @@
 [package]
-name = "pcode-client-entities"
+name = "pcode-ui-entities"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

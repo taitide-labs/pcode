@@ -7,10 +7,6 @@ name = "pcode"
 version = "0.1.0"
 
 [[package]]
-name = "pcode-backend-app"
-version = "0.1.0"
-
-[[package]]
 name = "pcode-backend-core"
 version = "0.1.0"
 
@@ -19,23 +15,11 @@ name = "pcode-backend-infra"
 version = "0.1.0"
 
 [[package]]
+name = "pcode-backend-runtime"
+version = "0.1.0"
+
+[[package]]
 name = "pcode-backend-transports"
-version = "0.1.0"
-
-[[package]]
-name = "pcode-client-entities"
-version = "0.1.0"
-
-[[package]]
-name = "pcode-client-features"
-version = "0.1.0"
-
-[[package]]
-name = "pcode-client-pages"
-version = "0.1.0"
-
-[[package]]
-name = "pcode-client-shared"
 version = "0.1.0"
 
 [[package]]
@@ -43,13 +27,29 @@ name = "pcode-contracts-core"
 version = "0.1.0"
 
 [[package]]
-name = "pcode-gateway-fakes"
+name = "pcode-sdk-fakes"
 version = "0.1.0"
 
 [[package]]
-name = "pcode-gateway-port"
+name = "pcode-sdk-port"
 version = "0.1.0"
 
 [[package]]
-name = "pcode-gateway-transports"
+name = "pcode-sdk-transports"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-ui-entities"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-ui-features"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-ui-pages"
+version = "0.1.0"
+
+[[package]]
+name = "pcode-ui-shared"
 version = "0.1.0"

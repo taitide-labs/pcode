@@ -2,18 +2,18 @@
 resolver = "3"
 members = [
   "contracts/core",
-  "gateway/port",
-  "gateway/transports",
-  "gateway/fakes",
-  "apps/app",
+  "client/sdk/port",
+  "client/sdk/transports",
+  "client/sdk/fakes",
+  "client/ui/shared",
+  "client/ui/entities",
+  "client/ui/features",
+  "client/ui/pages",
   "backend/platform/core",
   "backend/platform/infra",
-  "backend/app",
+  "backend/runtime",
   "backend/transports",
-  "client/shared",
-  "client/entities",
-  "client/features",
-  "client/pages",
+  "apps/gui",
 ]
 
 [workspace.package]

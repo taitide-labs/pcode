@@ -7,7 +7,6 @@ files:
   - "backend/**/*.rs"
   - "client/**/*.rs"
   - "contracts/**/*.rs"
-  - "gateway/**/*.rs"
   - "e2e/**/*.rs"
 rule:
   kind: line_comment

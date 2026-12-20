@@ -1,5 +1,5 @@
 [package]
-name = "pcode-gateway-fakes"
+name = "pcode-sdk-fakes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
