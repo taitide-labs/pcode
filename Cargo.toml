@@ -13,7 +13,7 @@ members = [
   "backend/platform/infra",
   "backend/runtime",
   "backend/transports",
-  "apps/gui",
+  "apps/app",
 ]
 
 [workspace.package]
@@ -21,6 +21,15 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
+
+[workspace.dependencies]
+nsh-base = { version = "0.10.0", default-features = false }
+nsh-core = { version = "0.10.0", default-features = false, features = ["updater"] }
+nsh-engine = { version = "0.10.0", default-features = false }
+nsh-platform-linux = { version = "0.10.0", default-features = false, features = ["svg", "net"] }
+nsh-platform-macos = { version = "0.10.0", default-features = false, features = ["svg"] }
+nsh-platform-windows = { version = "0.10.0", default-features = false, features = ["svg", "net"] }
+nsh-testing = { version = "0.10.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

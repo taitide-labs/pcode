@@ -1,0 +1,13 @@
+{
+  "name": "pcode",
+  "id": "com.taitidelabs.pcode",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "system",
+  "rust": ".",
+  "root": "App",
+  "updater": {
+    "github": "taitide-labs/pcode",
+    "publicKey": "YV4+xdo69t5noxmReh/rrwri2jM0W5vD/AT1LarLRgw="
+  }
+}
