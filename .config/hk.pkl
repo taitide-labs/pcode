@@ -45,13 +45,17 @@ steps {
     exclude = List("CHANGELOG.md")
   }
 
+  ["gitleaks"] = (Builtins.gitleaks) {
+    profiles = List("security", "!fmt")
+  }
+
   ["zizmor"] {
     profiles = List("security", "!fmt")
     glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/*.yml", ".github/actions/**/*.yaml")
     check = "zizmor --offline --quiet {{files}}"
   }
 
-  ["jactionlint"] = (Builtins.jactionlint) {
+  ["arbitre"] = (Builtins.arbitre) {
     profiles = List("security", "!fmt")
   }
 

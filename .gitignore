@@ -3,6 +3,9 @@
 .vscode/
 .env
 .env*.local
+.agents/
+.claude/
 .rumdl_cache/
 dist/
+skills-lock.json
 target/
