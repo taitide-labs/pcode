@@ -584,6 +584,38 @@ impl WriteTx<'_> {
         Ok(id)
     }
 
+    /// Creates a new durable task with explicit ownership and initial checkpoint (`spec.md §5.1, §5.5`).
+    pub fn create_task(
+        &mut self,
+        kind: impl Into<String>,
+        version: u32,
+        input: JsonValue,
+        initial_checkpoint: JsonValue,
+        options: &crate::TaskCreateOptions,
+    ) -> Result<TaskId, SessionError> {
+        let _unused = (kind.into(), version, input, initial_checkpoint, options);
+        Err(SessionError::TaskSchedulerNotImplemented)
+    }
+
+    /// Delivers a structured signal to a live task inside the current transaction (`spec.md §5.7`).
+    pub fn deliver_signal(
+        &mut self,
+        task_id: TaskId,
+        spec: &crate::SignalSpec,
+        key: &str,
+        value: JsonValue,
+        now_ms: u64,
+    ) -> Result<crate::SignalDeliveryResult, SessionError> {
+        let _unused = (task_id, spec, key, value, now_ms);
+        Err(SessionError::TaskSchedulerNotImplemented)
+    }
+
+    /// Retires all live documents scoped to `task_id` (`spec.md §5.3`).
+    pub fn retire_task_docs(&mut self, task_id: TaskId) -> Result<usize, SessionError> {
+        let _unused = task_id;
+        Err(SessionError::TaskSchedulerNotImplemented)
+    }
+
     /// Creates or replaces a task record.
     pub fn upsert_task(&mut self, record: TaskRecord) -> Result<(), SessionError> {
         if record.id.get() > self.counters.last_task_id {

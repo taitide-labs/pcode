@@ -122,7 +122,35 @@ pub enum SessionError {
     #[error("transaction callback failed: {detail}")]
     Callback { detail: String },
 
+    /// Invalid task state transition, sleep parameters, or checkpoint payload.
+    #[error("invalid task state: {detail}")]
+    InvalidTaskState { detail: String },
+
+    /// Task wait would close a cycle in the wait-for graph (`session:INV-08`).
+    #[error("wait-for cycle detected involving {} tasks", cycle.len())]
+    WaitCycle { cycle: Vec<TaskId> },
+
+    /// New owned task or conversation named a dead, completing, or abort-marked owner.
+    #[error("invalid task owner: {detail}")]
+    InvalidOwner { detail: String },
+
+    /// Signal definition violated naming or version invariants.
+    #[error("invalid signal spec: {detail}")]
+    InvalidSignalSpec { detail: String },
+
+    /// Task runtime invocation already ended and can no longer commit or read.
+    #[error("task invocation ended")]
+    InvocationEnded,
+
+    /// Attempted to read terminal outcome of a task that is still live.
+    #[error("task {} is not terminal", id.get())]
+    TaskNotTerminal { id: TaskId },
+
     /// Underlying JSON delta error.
     #[error("delta error: {0}")]
     Delta(#[from] DeltaError),
+
+    /// Placeholder error during Stage 2 test-first red phase.
+    #[error("task scheduler not implemented")]
+    TaskSchedulerNotImplemented,
 }

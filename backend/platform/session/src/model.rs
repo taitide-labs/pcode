@@ -4,6 +4,7 @@ mod document;
 mod error;
 mod ids;
 mod records;
+mod task;
 
 pub use document::{
     CheckpointFn, CheckpointInfo, ConversationDocPolicy, DocumentAddress, DocumentContent,
@@ -17,4 +18,10 @@ pub use ids::{
 pub use records::{
     ContextEdit, ConversationOwner, ConversationOwnership, ConversationParent, ConversationRecord,
     EntryDraft, EntryHead, EntryRecord, SubmissionRecord, SubmissionStatus, TaskRecord, TaskStatus,
+};
+pub use task::{
+    AbortReason, JoinPolicy, NextTaskState, SignalDeliveryResult, SignalKey, SignalMemoEntry,
+    SignalMigrateFn, SignalSpec, SignalState, SignalValidateFn, TaskBlockedReason,
+    TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState, TaskOutcome, TaskOutcomeError,
+    TaskOwnership, Wake, WakeReason, signal_memo_key,
 };
