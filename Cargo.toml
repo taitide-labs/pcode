@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "contracts/core",
   "contracts/delta",
+  "contracts/extension",
   "client/sdk/port",
   "client/sdk/transports",
   "client/sdk/fakes",
@@ -14,6 +15,10 @@ members = [
   "backend/platform/session",
   "backend/platform/session-verify",
   "backend/platform/infra",
+  "backend/contexts/harness/public",
+  "backend/contexts/harness/domain",
+  "backend/contexts/harness/features",
+  "backend/contexts/harness/adapters",
   "backend/runtime",
   "backend/transports",
   "apps/app",
@@ -40,6 +45,11 @@ serde_json = { version = "1.0.157", default-features = false, features = ["std"]
 pcode-backend-core = { path = "backend/platform/core", default-features = false }
 pcode-backend-infra = { path = "backend/platform/infra", default-features = false }
 pcode-delta = { path = "contracts/delta", default-features = false }
+pcode-extension = { path = "contracts/extension", default-features = false }
+pcode-harness-adapters = { path = "backend/contexts/harness/adapters", default-features = false }
+pcode-harness-domain = { path = "backend/contexts/harness/domain", default-features = false }
+pcode-harness-features = { path = "backend/contexts/harness/features", default-features = false }
+pcode-harness-public = { path = "backend/contexts/harness/public", default-features = false }
 pcode-session = { path = "backend/platform/session", default-features = false }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 stateright = { version = "0.31.0", default-features = false }

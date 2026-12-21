@@ -2425,6 +2425,67 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcode-extension"
+version = "0.1.0"
+dependencies = [
+ "pcode-delta",
+ "pcode-session",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pcode-harness-adapters"
+version = "0.1.0"
+dependencies = [
+ "pcode-backend-core",
+ "pcode-backend-infra",
+ "pcode-delta",
+ "pcode-extension",
+ "pcode-harness-domain",
+ "pcode-harness-features",
+ "pcode-harness-public",
+ "pcode-session",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "pcode-harness-domain"
+version = "0.1.0"
+dependencies = [
+ "pcode-delta",
+ "pcode-harness-public",
+ "pcode-session",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "pcode-harness-features"
+version = "0.1.0"
+dependencies = [
+ "pcode-delta",
+ "pcode-extension",
+ "pcode-harness-domain",
+ "pcode-harness-public",
+ "pcode-session",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pcode-harness-public"
+version = "0.1.0"
+dependencies = [
+ "pcode-delta",
+ "pcode-session",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pcode-sdk-fakes"
 version = "0.1.0"
 
