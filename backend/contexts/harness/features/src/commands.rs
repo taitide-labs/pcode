@@ -21,7 +21,7 @@ use crate::doc_ops::{
     replace_doc_typed, settle_submission,
 };
 
-pub use self::submit::{BoundaryParams, apply_boundary_in_tx, submit};
+pub use self::submit::{BoundaryApplied, BoundaryParams, apply_boundary_in_tx, submit};
 
 /// Creates a new Harness conversation with all 5 built-in documents (`spec.md §2.2`).
 pub async fn create_conversation(

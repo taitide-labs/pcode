@@ -154,6 +154,7 @@ impl<'tx> ReadTx<'tx> {
             staged_convs: BTreeMap::new(),
             staged_entries: BTreeMap::new(),
             staged_tasks: BTreeMap::new(),
+            staged_submissions: BTreeMap::new(),
             staged_docs: BTreeMap::new(),
             created_docs: BTreeSet::new(),
         };
@@ -192,6 +193,7 @@ pub struct WriteTx<'tx> {
     staged_convs: BTreeMap<ConversationId, ConversationRecord>,
     staged_entries: BTreeMap<EntryId, EntryRecord>,
     staged_tasks: BTreeMap<TaskId, TaskRecord>,
+    staged_submissions: BTreeMap<SubmissionId, SubmissionRecord>,
     staged_docs: BTreeMap<DocumentId, CachedDoc>,
     created_docs: BTreeSet<DocumentId>,
 }
@@ -396,16 +398,49 @@ impl WriteTx<'_> {
         Ok(all_entries)
     }
 
+    fn validate_live_conversation_owner(
+        &self,
+        owner: &crate::ConversationOwner,
+    ) -> Result<(), SessionError> {
+        let Some(task) = self.candidate_task(owner.task_id)? else {
+            return Err(SessionError::InvalidOwner {
+                detail: format!("owner task {} does not exist", owner.task_id.get()),
+            });
+        };
+        if task.conversation_id != owner.conversation_id {
+            return Err(SessionError::InvalidOwner {
+                detail: "owner task does not belong to owner conversation".to_owned(),
+            });
+        }
+        if task.abort_requested
+            || matches!(
+                task.status,
+                crate::TaskStatus::Completing | crate::TaskStatus::Terminal
+            )
+        {
+            return Err(SessionError::InvalidOwner {
+                detail: format!(
+                    "owner task {} is completing, terminal, or abort-marked",
+                    owner.task_id.get()
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Allocates and creates a new conversation record.
     pub fn create_conversation(
         &mut self,
         ownership: ConversationOwnership,
     ) -> Result<ConversationId, SessionError> {
-        let id = self.alloc_conv_id()?;
         let owner = match ownership {
             ConversationOwnership::Ownerless => None,
-            ConversationOwnership::Task(owner) => Some(owner),
+            ConversationOwnership::Task(owner) => {
+                self.validate_live_conversation_owner(&owner)?;
+                Some(owner)
+            }
         };
+        let id = self.alloc_conv_id()?;
         let record = ConversationRecord {
             id,
             parent: None,
@@ -431,6 +466,13 @@ impl WriteTx<'_> {
         if !self.conversation_exists(parent_id)? {
             return Err(SessionError::ConversationNotFound { id: parent_id });
         }
+        let owner = match ownership {
+            ConversationOwnership::Ownerless => None,
+            ConversationOwnership::Task(owner) => {
+                self.validate_live_conversation_owner(&owner)?;
+                Some(owner)
+            }
+        };
 
         let convs = self.collect_all_conversations()?;
         let entries = self.collect_entries_for_chain(&convs, parent_id)?;
@@ -448,10 +490,6 @@ impl WriteTx<'_> {
         };
 
         let child_id = self.alloc_conv_id()?;
-        let owner = match ownership {
-            ConversationOwnership::Ownerless => None,
-            ConversationOwnership::Task(owner) => Some(owner),
-        };
         let record = ConversationRecord {
             id: child_id,
             parent: Some(ConversationParent {
@@ -851,11 +889,52 @@ impl WriteTx<'_> {
             .map(|d| d.record.id))
     }
 
+    /// Reads the latest candidate JSON value of the live document at `address` (including staged/deferred writes).
+    pub fn read_candidate_doc(
+        &self,
+        address: &DocumentAddress,
+    ) -> Result<Option<pcode_delta::JsonObject>, SessionError> {
+        for cached in self.staged_docs.values() {
+            if cached.address == *address {
+                return Ok(if cached.retired {
+                    None
+                } else {
+                    Some((*cached.value).clone())
+                });
+            }
+        }
+        {
+            let guard = self.inner.lock_state()?;
+            if let Some(doc_id) = guard.deferred_by_addr.get(address)
+                && let Some(deferred) = guard.deferred_docs.get(doc_id)
+            {
+                return Ok(Some((*deferred.current_value).clone()));
+            }
+        }
+        Ok(self
+            .inner
+            .storage
+            .find_document_by_address(address, DocumentPoint::Current)?
+            .map(|d| d.value))
+    }
+
+    /// Reads the latest candidate [`SubmissionRecord`] for `id` during commit assembly (`spec.md §8.2`).
+    pub fn read_candidate_submission(
+        &self,
+        id: SubmissionId,
+    ) -> Result<Option<SubmissionRecord>, SessionError> {
+        if let Some(staged) = self.staged_submissions.get(&id) {
+            return Ok(Some(staged.clone()));
+        }
+        Ok(self.inner.storage.get_submission(id)?)
+    }
+
     /// Creates or replaces a submission record.
     pub fn upsert_submission(&mut self, record: SubmissionRecord) -> Result<(), SessionError> {
         if record.id.get() > self.counters.last_submission_id {
             self.counters.last_submission_id = record.id.get();
         }
+        self.staged_submissions.insert(record.id, record.clone());
         self.touched_keys.insert(TouchKey::Submission(record.id));
         if let Some(ref req_id) = record.request_id {
             self.touched_keys

@@ -354,6 +354,71 @@ impl TaskScheduler {
         }
     }
 
+    /// Wakes `Sleeping` tasks matching `predicate` back to `Pending` (e.g., on registry reload or reopen,
+    /// `suspendable/spec.md §5.2`). Tasks whose `until` deadline already elapsed follow the expiry path.
+    pub async fn wake_sleeping_tasks<F>(&self, predicate: F) -> Result<usize, SessionError>
+    where
+        F: Fn(&TaskRecord, &JsonValue) -> bool + Send + 'static,
+    {
+        let now_ms = self.session.clock().now_ms();
+        let woken = self
+            .session
+            .commit(CommitOptions::default(), async move |tx| {
+                tx.write(move |w| {
+                    let tasks = w.collect_candidate_tasks()?;
+                    let mut count = 0usize;
+                    for mut rec in tasks {
+                        if rec.status != TaskStatus::Sleeping || rec.abort_requested {
+                            continue;
+                        }
+                        let mut env = TaskEnvelopeData::from_record(&rec)?;
+                        let TaskEnvelopeState::Sleeping {
+                            checkpoint,
+                            until,
+                            signals,
+                        } = env.state.clone()
+                        else {
+                            continue;
+                        };
+                        if !predicate(&rec, &checkpoint) {
+                            continue;
+                        }
+                        let wake = if until.is_some_and(|u| now_ms >= u) {
+                            if signals.is_empty() {
+                                Some(crate::WakeReason::Time)
+                            } else {
+                                for sig in &signals {
+                                    if !matches!(
+                                        env.get_signal_memo(&sig.signal, &sig.key)?,
+                                        Some(crate::SignalMemoEntry::Value { .. })
+                                    ) {
+                                        env.set_signal_memo(
+                                            &sig.signal,
+                                            &sig.key,
+                                            &crate::SignalMemoEntry::Expired { expired: true },
+                                        )?;
+                                    }
+                                }
+                                Some(crate::WakeReason::Expired)
+                            }
+                        } else {
+                            None
+                        };
+                        env.state = TaskEnvelopeState::Pending { checkpoint, wake };
+                        env.write_into(&mut rec)?;
+                        w.upsert_task(rec)?;
+                        count = count.saturating_add(1);
+                    }
+                    Ok(count)
+                })
+            })
+            .await?;
+        if woken > 0 {
+            let _wake = self.emit_wake_update().await?;
+        }
+        Ok(woken)
+    }
+
     /// Gracefully closes the scheduler, writing stopped running tasks back as `Pending` without
     /// incrementing `restarts` (`spec.md §5.1, §5.4`).
     pub async fn close(&self) -> Result<(), SessionError> {

@@ -1,10 +1,19 @@
 //! Hot-reloadable [`ExtensionRegistry`] resolving tools, sections, hooks, and custom tasks by name (`spec.md §7.1`).
 
-use pcode_extension::{ExtensionBundle, ExtensionHooks, PromptSectionHandler, ToolHandler};
-use pcode_harness_public::AgentState;
-use pcode_session::TaskRegistry;
+use pcode_delta::JsonValue;
+use pcode_extension::{
+    ExtensionBundle, ExtensionHooks, ExtensionTaskHandler, ExtensionTaskStep, PromptSectionHandler,
+    ToolHandler,
+};
+use pcode_harness_public::{AgentState, HarnessSettings};
+use pcode_session::{
+    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskHandler, TaskRecord,
+    TaskRegistry, TaskRuntime, WakeReason,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
+
+use crate::tasks::hook_ctx::ScopedTaskContext;
 
 /// Resolved tools, prompt sections, and hooks for one turn from a conversation's [`AgentState`].
 #[derive(Clone, Default)]
@@ -30,6 +39,111 @@ impl std::fmt::Debug for ResolvedAgent {
     }
 }
 
+struct ExtensionTaskAdapter {
+    inner: Arc<dyn ExtensionTaskHandler>,
+    session: Arc<Session>,
+    settings: HarnessSettings,
+}
+
+impl TaskHandler for ExtensionTaskAdapter {
+    fn kind(&self) -> &str {
+        self.inner.kind()
+    }
+
+    fn version(&self) -> u32 {
+        self.inner.version()
+    }
+
+    fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, SessionError> {
+        self.inner
+            .initial_checkpoint(input)
+            .map_err(|detail| SessionError::InvalidTaskState { detail })
+    }
+
+    fn run_phase<'a>(
+        &'a self,
+        task: &'a TaskRecord,
+        checkpoint: &'a JsonValue,
+        wake: Option<&'a WakeReason>,
+        runtime: &'a TaskRuntime,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        let handler = Arc::clone(&self.inner);
+        let session = Arc::clone(&self.session);
+        let settings = self.settings.clone();
+        Box::pin(async move {
+            let ctx = ScopedTaskContext {
+                session,
+                settings,
+                runtime,
+                call_id: String::new(),
+                wake: wake.cloned(),
+                checkpoint: Some(checkpoint.clone()),
+            };
+            let step = handler
+                .run_phase(&task.input, checkpoint, wake, &ctx)
+                .await
+                .map_err(|detail| SessionError::InvalidTaskState { detail })?;
+            let next_state = match step {
+                ExtensionTaskStep::Running { checkpoint } => NextTaskState::Running { checkpoint },
+                ExtensionTaskStep::Waiting {
+                    checkpoint,
+                    on,
+                    policy,
+                } => NextTaskState::Waiting {
+                    checkpoint,
+                    on,
+                    policy,
+                },
+                ExtensionTaskStep::Sleeping {
+                    checkpoint,
+                    until,
+                    signals,
+                } => NextTaskState::Sleeping {
+                    checkpoint,
+                    until,
+                    signals,
+                },
+                ExtensionTaskStep::Terminal { outcome } => NextTaskState::Terminal { outcome },
+            };
+            runtime
+                .commit(CommitOptions::default(), move |_w, _cur| {
+                    Ok(Some(next_state))
+                })
+                .await
+        })
+    }
+
+    fn run_abort<'a>(
+        &'a self,
+        task: &'a TaskRecord,
+        checkpoint: &'a JsonValue,
+        runtime: &'a TaskRuntime,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        let handler = Arc::clone(&self.inner);
+        let session = Arc::clone(&self.session);
+        let settings = self.settings.clone();
+        Box::pin(async move {
+            let ctx = ScopedTaskContext {
+                session,
+                settings,
+                runtime,
+                call_id: String::new(),
+                wake: None,
+                checkpoint: Some(checkpoint.clone()),
+            };
+            let outcome = handler
+                .run_abort(&task.input, checkpoint, &ctx)
+                .await
+                .map_err(|detail| SessionError::InvalidTaskState { detail })?;
+            runtime
+                .commit(CommitOptions::default(), move |_w, _cur| {
+                    Ok(Some(NextTaskState::Terminal { outcome }))
+                })
+                .await
+        })
+    }
+}
+
 #[derive(Default)]
 struct RegistryState {
     generation: u64,
@@ -37,10 +151,12 @@ struct RegistryState {
 }
 
 /// Thread-safe catalog of versioned [`ExtensionBundle`]s; updates apply only to new work/re-entries.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ExtensionRegistry {
     inner: Arc<RwLock<RegistryState>>,
+    session: Arc<Session>,
     task_registry: TaskRegistry,
+    settings: HarnessSettings,
 }
 
 impl std::fmt::Debug for ExtensionRegistry {
@@ -53,20 +169,38 @@ impl std::fmt::Debug for ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    /// Creates an empty extension registry backed by `task_registry`.
+    /// Creates an empty extension registry backed by `session`, `task_registry`, and `settings`.
     #[must_use]
-    pub fn new(task_registry: TaskRegistry) -> Self {
+    pub fn new(
+        session: Arc<Session>,
+        task_registry: TaskRegistry,
+        settings: HarnessSettings,
+    ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(RegistryState::default())),
+            session,
             task_registry,
+            settings,
         }
     }
 
-    /// Registers or hot-reloads an extension bundle, syncing its custom tasks into [`TaskRegistry`].
+    /// Returns the underlying [`TaskRegistry`] for validating custom hook task kinds.
+    #[must_use]
+    pub const fn task_registry(&self) -> &TaskRegistry {
+        &self.task_registry
+    }
+
+    /// Registers or hot-reloads an extension bundle, adapting its custom tasks into [`TaskRegistry`].
     pub fn register(&self, bundle: Arc<dyn ExtensionBundle>) {
         let meta = bundle.metadata();
-        for task_handler in bundle.tasks() {
-            self.task_registry.register(task_handler);
+        for ext_task in bundle.tasks() {
+            if !ext_task.kind().starts_with("pi.") {
+                self.task_registry.register(Arc::new(ExtensionTaskAdapter {
+                    inner: ext_task,
+                    session: Arc::clone(&self.session),
+                    settings: self.settings.clone(),
+                }));
+            }
         }
         if let Ok(mut guard) = self.inner.write() {
             guard.generation = guard.generation.saturating_add(1);

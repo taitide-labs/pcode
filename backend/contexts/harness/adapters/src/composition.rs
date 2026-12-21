@@ -4,7 +4,7 @@
 use pcode_backend_core::Clock;
 use pcode_delta::JsonValue;
 use pcode_extension::ExtensionBundle;
-use pcode_harness_domain::{HarnessError, UsageState};
+use pcode_harness_domain::{HarnessError, TASK_TOOL, UsageState};
 use pcode_harness_features::{
     CompactionTaskHandler, ExtensionRegistry, GenerationTaskHandler, HarnessCleanupHook,
     ModelProvider, ToolTaskHandler, commands, queries,
@@ -37,6 +37,10 @@ impl std::fmt::Debug for Harness {
     }
 }
 
+fn is_tool_parked_at_gate(task: &pcode_session::TaskRecord, checkpoint: &JsonValue) -> bool {
+    task.kind == TASK_TOOL && checkpoint.get("phase").and_then(JsonValue::as_str) == Some("call")
+}
+
 impl Harness {
     /// Opens a [`Harness`] over `storage`, registering all three built-in tasks (`pi.generation`,
     /// `pi.tool`, `pi.compaction`) and the [`HarnessCleanupHook`].
@@ -56,7 +60,11 @@ impl Harness {
             },
         )?);
         let task_registry = TaskRegistry::new();
-        let extensions = ExtensionRegistry::new(task_registry.clone());
+        let extensions = ExtensionRegistry::new(
+            Arc::clone(&session),
+            task_registry.clone(),
+            settings.clone(),
+        );
 
         task_registry.register(Arc::new(GenerationTaskHandler::new(
             Arc::clone(&session),
@@ -92,14 +100,31 @@ impl Harness {
         })
     }
 
-    /// Registers or hot-reloads an external [`ExtensionBundle`] (`ADR-0004`).
+    /// Registers an external [`ExtensionBundle`] (`ADR-0004`).
     pub fn register_extension(&self, bundle: Arc<dyn ExtensionBundle>) {
         self.extensions.register(bundle);
     }
 
-    /// Unregisters an extension by name.
-    pub fn unregister_extension(&self, name: &str) {
+    /// Hot-reloads an [`ExtensionBundle`] and wakes any `pi.tool` calls parked at `beforeTool` gates
+    /// so updated gates re-evaluate immediately (`suspendable/spec.md §5.2`).
+    pub async fn reload_extension(
+        &self,
+        bundle: Arc<dyn ExtensionBundle>,
+    ) -> Result<usize, HarnessError> {
+        self.extensions.register(bundle);
+        Ok(self
+            .scheduler
+            .wake_sleeping_tasks(is_tool_parked_at_gate)
+            .await?)
+    }
+
+    /// Unregisters an extension by name and wakes any `pi.tool` calls parked at `beforeTool` gates.
+    pub async fn unregister_extension(&self, name: &str) -> Result<usize, HarnessError> {
         self.extensions.unregister(name);
+        Ok(self
+            .scheduler
+            .wake_sleeping_tasks(is_tool_parked_at_gate)
+            .await?)
     }
 
     /// Returns the underlying [`Session`].
@@ -114,9 +139,15 @@ impl Harness {
         &self.scheduler
     }
 
-    /// Reconciles surviving running tasks after a host crash/reopen.
+    /// Reconciles surviving running tasks after a host crash/reopen and wakes tool calls parked
+    /// at `beforeTool` gates (`suspendable/spec.md §5.2`).
     pub async fn reconcile_on_open(&self) -> Result<(), HarnessError> {
-        Ok(self.scheduler.reconcile_on_open().await?)
+        self.scheduler.reconcile_on_open().await?;
+        let _woken = self
+            .scheduler
+            .wake_sleeping_tasks(is_tool_parked_at_gate)
+            .await?;
+        Ok(())
     }
 
     /// Creates a new Harness conversation with all built-in documents.

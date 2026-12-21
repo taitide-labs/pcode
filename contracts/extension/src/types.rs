@@ -1,7 +1,7 @@
-//! Pure protocol DTOs for versioned extensions, tools, hooks, and prompt sections (`ADR-0004`).
+//! Pure protocol DTOs for versioned extensions, tools, hooks, prompt sections, and custom tasks (`ADR-0004`).
 
+use pcode_contracts_core::{ConversationId, EntryId, JoinPolicy, SignalKey, TaskId, TaskOutcome};
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_session::{ConversationId, EntryId, JoinPolicy, SignalKey, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -89,6 +89,27 @@ pub enum ToolExecutionOutput {
     },
     /// Tool parked without holding a process invocation.
     Park(ToolPark),
+}
+
+/// Next durable state returned by an [`crate::ExtensionTaskHandler`] phase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionTaskStep {
+    /// Advance to a new checkpoint while continuing to run.
+    Running { checkpoint: JsonValue },
+    /// Park waiting on target tasks.
+    Waiting {
+        checkpoint: JsonValue,
+        on: Vec<TaskId>,
+        policy: JoinPolicy,
+    },
+    /// Park sleeping on a deadline and/or signals.
+    Sleeping {
+        checkpoint: JsonValue,
+        until: Option<u64>,
+        signals: Vec<SignalKey>,
+    },
+    /// Finalize task outcome.
+    Terminal { outcome: TaskOutcome },
 }
 
 /// Decision returned by a `beforeTool` gate hook (`suspendable/spec.md §5`).

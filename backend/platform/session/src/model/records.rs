@@ -103,23 +103,7 @@ pub struct EntryDraft {
     pub by_task_id: Option<TaskId>,
 }
 
-/// Persisted lifecycle state discriminant of a durable task (`spec.md §5`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TaskStatus {
-    /// Created and ready for scheduler reservation.
-    Pending,
-    /// Reserved and running a phase handler off the commit line.
-    Running,
-    /// Parked waiting for other tasks to reach terminal state.
-    Waiting,
-    /// Parked waiting for time and/or external signals.
-    Sleeping,
-    /// Outcome recorded, holding until ordinary owned children finish.
-    Completing,
-    /// Final immutable result receipt.
-    Terminal,
-}
+pub use pcode_contracts_core::TaskStatus;
 
 /// Durable task record envelope persisted atomically by [`crate::Storage`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

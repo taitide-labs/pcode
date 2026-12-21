@@ -2,8 +2,6 @@
 
 use pcode_delta::{JsonObject, JsonValue};
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -14,8 +12,7 @@ use crate::{
     detect_wait_cycle, has_live_ordinary_owned_work,
 };
 
-/// Boxed `Send` future alias used by object-safe [`TaskHandler`] traits.
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub use pcode_contracts_core::BoxFuture;
 
 /// Business-agnostic durable task state-machine definition (`spec.md §5.1`).
 pub trait TaskHandler: Send + Sync {

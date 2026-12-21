@@ -2412,6 +2412,12 @@ version = "0.1.0"
 [[package]]
 name = "pcode-contracts-core"
 version = "0.1.0"
+dependencies = [
+ "pcode-delta",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "pcode-delta"
@@ -2428,8 +2434,8 @@ dependencies = [
 name = "pcode-extension"
 version = "0.1.0"
 dependencies = [
+ "pcode-contracts-core",
  "pcode-delta",
- "pcode-session",
  "serde",
  "serde_json",
 ]
@@ -2502,6 +2508,7 @@ name = "pcode-session"
 version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
+ "pcode-contracts-core",
  "pcode-delta",
  "serde",
  "serde_json",

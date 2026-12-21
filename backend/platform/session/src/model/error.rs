@@ -146,6 +146,10 @@ pub enum SessionError {
     #[error("task {} is not terminal", id.get())]
     TaskNotTerminal { id: TaskId },
 
+    /// Underlying shared contract validation or migration error.
+    #[error("contract error: {0}")]
+    Contract(#[from] pcode_contracts_core::ContractError),
+
     /// Underlying JSON delta error.
     #[error("delta error: {0}")]
     Delta(#[from] DeltaError),

@@ -44,6 +44,7 @@ serde = { version = "1.0.230", default-features = false, features = ["std", "der
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 pcode-backend-core = { path = "backend/platform/core", default-features = false }
 pcode-backend-infra = { path = "backend/platform/infra", default-features = false }
+pcode-contracts-core = { path = "contracts/core", default-features = false }
 pcode-delta = { path = "contracts/delta", default-features = false }
 pcode-extension = { path = "contracts/extension", default-features = false }
 pcode-harness-domain = { path = "backend/contexts/harness/domain", default-features = false }

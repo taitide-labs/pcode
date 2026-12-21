@@ -1,15 +1,16 @@
-//! Pure protocol traits implemented by zero-intrusion external extensions (`ADR-0004`).
+//! Pure runtime-free protocol traits implemented by zero-intrusion external extensions (`ADR-0004`).
 
-use pcode_delta::{JsonObject, JsonValue};
-use pcode_session::{
-    BoxFuture, ConversationId, DocumentAddress, EntryId, SessionError, SignalSpec, SignalState,
-    TaskHandler, TaskId,
+use pcode_contracts_core::{
+    BoxFuture, ConversationId, DocumentAddress, EntryId, SignalSpec, SignalState, SubmissionId,
+    TaskId, TaskOutcome, WakeReason,
 };
+use pcode_delta::{JsonObject, JsonValue};
 use std::sync::Arc;
 
 use crate::{
     AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeToolDecision, ExtensionMetadata,
-    HookTaskRequest, PromptInput, ToolDescriptor, ToolExecutionOutput, YieldHookDecision,
+    ExtensionTaskStep, HookTaskRequest, PromptInput, ToolDescriptor, ToolExecutionOutput,
+    YieldHookDecision,
 };
 
 /// Read-only / controlled host context passed to hooks (never exposes raw `Session::commit`, `suspendable/spec.md §5.3`).
@@ -28,20 +29,20 @@ pub trait HookContext: Send + Sync {
         &'a self,
         spec: &'a SignalSpec,
         key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<SignalState>, SessionError>>;
+    ) -> BoxFuture<'a, Result<Option<SignalState>, String>>;
 
     /// Reads or inserts a first-writer-wins memo on the current task (e.g., fixing gate deadlines).
     fn memo_put<'a>(
         &'a self,
         name: &'a str,
         candidate: JsonValue,
-    ) -> BoxFuture<'a, Result<JsonValue, SessionError>>;
+    ) -> BoxFuture<'a, Result<JsonValue, String>>;
 
     /// Reads an immutable committed snapshot of a document.
     fn snapshot_doc<'a>(
         &'a self,
         address: &'a DocumentAddress,
-    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, SessionError>>;
+    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, String>>;
 }
 
 /// Execution context passed to [`ToolHandler::execute`] and [`ToolHandler::cancel`].
@@ -50,7 +51,7 @@ pub trait ToolExecutionContext: HookContext {
     fn call_id(&self) -> &str;
 
     /// Optional wake reason when resumed from a [`crate::ToolPark`].
-    fn wake(&self) -> Option<&pcode_session::WakeReason>;
+    fn wake(&self) -> Option<&WakeReason>;
 
     /// Optional checkpoint payload carried across a [`crate::ToolPark`].
     fn checkpoint(&self) -> Option<&JsonValue>;
@@ -59,7 +60,7 @@ pub trait ToolExecutionContext: HookContext {
     fn create_owned_conversation<'a>(
         &'a self,
         agent_patch: Option<JsonObject>,
-    ) -> BoxFuture<'a, Result<ConversationId, SessionError>>;
+    ) -> BoxFuture<'a, Result<ConversationId, String>>;
 
     /// Submits a user input to a target conversation (optionally notifying this task via signal upon settlement).
     fn submit_input<'a>(
@@ -67,7 +68,53 @@ pub trait ToolExecutionContext: HookContext {
         target_conversation_id: ConversationId,
         content: String,
         notify_key: Option<String>,
-    ) -> BoxFuture<'a, Result<pcode_session::SubmissionId, SessionError>>;
+    ) -> BoxFuture<'a, Result<SubmissionId, String>>;
+}
+
+/// Runtime surface exposed to custom durable [`ExtensionTaskHandler`]s without depending on `pcode-session`.
+pub trait ExtensionTaskRuntime: HookContext {
+    /// Reads a committed memo by name without writing.
+    fn memo_get<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<JsonValue>, String>>;
+
+    /// Submits a steering user input to the task's conversation (used by `afterTools` tasks).
+    fn submit_steer<'a>(&'a self, content: String) -> BoxFuture<'a, Result<SubmissionId, String>>;
+}
+
+/// Contract for custom durable extension tasks (e.g., `onYield` review, `afterTools` gate, `afterRun` delivery).
+pub trait ExtensionTaskHandler: Send + Sync {
+    /// Unique non-`pi.*` task kind name.
+    fn kind(&self) -> &str;
+
+    /// Positive schema version.
+    fn version(&self) -> u32;
+
+    /// Computes initial checkpoint JSON from durable task `input`.
+    fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, String>;
+
+    /// Runs one phase off the Session commit line and returns the next durable [`ExtensionTaskStep`].
+    fn run_phase<'a>(
+        &'a self,
+        input: &'a JsonValue,
+        checkpoint: &'a JsonValue,
+        wake: Option<&'a WakeReason>,
+        runtime: &'a dyn ExtensionTaskRuntime,
+    ) -> BoxFuture<'a, Result<ExtensionTaskStep, String>>;
+
+    /// Runs the durable abort handler and returns the final [`TaskOutcome`].
+    fn run_abort<'a>(
+        &'a self,
+        input: &'a JsonValue,
+        checkpoint: &'a JsonValue,
+        runtime: &'a dyn ExtensionTaskRuntime,
+    ) -> BoxFuture<'a, Result<TaskOutcome, String>> {
+        let _ = (input, checkpoint, runtime);
+        Box::pin(async {
+            Ok(TaskOutcome::Aborted {
+                reason: Some("aborted".to_owned()),
+                result: None,
+            })
+        })
+    }
 }
 
 /// Contract implemented by every external or built-in tool (`spec.md §7.3`).
@@ -189,7 +236,7 @@ pub trait ExtensionBundle: Send + Sync {
     }
 
     /// Custom durable task definitions exported by this extension.
-    fn tasks(&self) -> Vec<Arc<dyn TaskHandler>> {
+    fn tasks(&self) -> Vec<Arc<dyn ExtensionTaskHandler>> {
         Vec::new()
     }
 }

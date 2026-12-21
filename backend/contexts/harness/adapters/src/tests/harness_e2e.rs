@@ -119,7 +119,7 @@ impl ExtensionHooks for ApprovalGateHooks {
                         signals: vec![sig_key],
                     })
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(err),
             }
         })
     }

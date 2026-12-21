@@ -106,28 +106,7 @@ pub enum DocumentScopeKind {
     Task,
 }
 
-/// Normalized scope identity for addressing a live document incarnation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
-pub enum DocumentScopeKey {
-    /// Session scope.
-    Session,
-    /// Specific conversation scope.
-    Conversation(ConversationId),
-    /// Specific task scope.
-    Task(TaskId),
-}
-
-/// Unique live address of a document (`kind + scope + optional family key`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct DocumentAddress {
-    /// Stable document definition kind name (e.g., `pi.live`, `pi.inbox`).
-    pub kind: String,
-    /// Owning scope key.
-    pub scope: DocumentScopeKey,
-    /// Optional family member key.
-    pub key: Option<String>,
-}
+pub use pcode_contracts_core::{DocumentAddress, DocumentScopeKey};
 
 /// Payload used when creating or copying a new document incarnation in storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

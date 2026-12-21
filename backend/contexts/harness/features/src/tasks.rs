@@ -2,7 +2,7 @@
 
 mod compaction;
 mod generation;
-mod hook_ctx;
+pub(crate) mod hook_ctx;
 mod tool;
 
 pub use compaction::CompactionTaskHandler;
