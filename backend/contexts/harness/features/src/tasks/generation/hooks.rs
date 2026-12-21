@@ -10,18 +10,6 @@ use pcode_session::{
 
 use crate::ResolvedAgent;
 
-pub(super) fn extract_task_ids(checkpoint: &JsonValue, field: &str) -> Vec<TaskId> {
-    checkpoint
-        .get(field)
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_u64().and_then(TaskId::new))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 pub(super) fn create_hook_child_tasks(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,

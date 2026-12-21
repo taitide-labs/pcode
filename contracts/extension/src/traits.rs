@@ -1,4 +1,4 @@
-//! Pure runtime-free protocol traits implemented by zero-intrusion external extensions (`ADR-0004`).
+//! Versioned runtime-free traits implemented by external extensions (`ADR-0004`).
 
 use pcode_contracts_core::{
     BoxFuture, ConversationId, DocumentAddress, EntryId, SignalSpec, SignalState, SubmissionId,
@@ -8,61 +8,73 @@ use pcode_delta::{JsonObject, JsonValue};
 use std::sync::Arc;
 
 use crate::{
-    AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeToolDecision, ExtensionMetadata,
-    ExtensionTaskStep, HookTaskRequest, PromptInput, ToolDescriptor, ToolExecutionOutput,
-    YieldHookDecision,
+    AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeCompactDecision,
+    BeforeCompactInput, BeforeToolDecision, ExtensionMetadata, ExtensionTaskStep, HookTaskRequest,
+    PromptInput, ToolDescriptor, ToolExecutionOutput, YieldHookDecision,
 };
 
-/// Read-only / controlled host context passed to hooks (never exposes raw `Session::commit`, `suspendable/spec.md §5.3`).
+/// Scoped, runtime-free context exposed to extension lifecycle hooks (`spec.md §7.2`).
 pub trait HookContext: Send + Sync {
-    /// Conversation owning the current task.
+    /// Current conversation identifier.
     fn conversation_id(&self) -> ConversationId;
 
-    /// Task currently invoking the hook.
+    /// Current executing task identifier.
     fn task_id(&self) -> TaskId;
 
-    /// Current deterministic or wall clock timestamp in epoch milliseconds.
+    /// Current deterministic or wall-clock epoch ms.
     fn now_ms(&self) -> u64;
 
-    /// Reads a committed signal value or expiry marker on the current task.
+    /// Reads and migrates the committed state of signal `(spec, key)` in this task.
     fn read_signal<'a>(
         &'a self,
         spec: &'a SignalSpec,
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<SignalState>, String>>;
 
-    /// Reads or inserts a first-writer-wins memo on the current task (e.g., fixing gate deadlines).
+    /// Atomically fixes a first-write-wins memo value (e.g., deadline across restarts).
     fn memo_put<'a>(
         &'a self,
         name: &'a str,
         candidate: JsonValue,
     ) -> BoxFuture<'a, Result<JsonValue, String>>;
 
-    /// Reads an immutable committed snapshot of a document.
+    /// Reads a committed document snapshot at `address`.
     fn snapshot_doc<'a>(
         &'a self,
         address: &'a DocumentAddress,
     ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, String>>;
 }
 
-/// Execution context passed to [`ToolHandler::execute`] and [`ToolHandler::cancel`].
+/// Scoped context exposed to a running [`ToolHandler`] (`spec.md §8.5`, `suspendable/spec.md §4`).
 pub trait ToolExecutionContext: HookContext {
-    /// Model-assigned tool call identifier.
+    /// Current tool call ID from the assistant entry.
     fn call_id(&self) -> &str;
 
-    /// Optional wake reason when resumed from a [`crate::ToolPark`].
+    /// Wake reason if re-entering from a durable park (`Sleep` or `Wait`).
     fn wake(&self) -> Option<&WakeReason>;
 
-    /// Optional checkpoint payload carried across a [`crate::ToolPark`].
+    /// Saved tool checkpoint if re-entering from a durable park.
     fn checkpoint(&self) -> Option<&JsonValue>;
 
-    /// Creates a sub-conversation owned by this tool task (for Subagent extensions).
+    /// Returns true if the current tool invocation has been cancelled or ended.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    /// Streams incremental tool output into `pi.live` via a deferred commit (`spec.md §8.5`).
+    fn report_output<'a>(&'a self, chunk: String) -> BoxFuture<'a, Result<(), String>> {
+        drop(chunk);
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Creates a task-owned sub-conversation configured with `agent_patch` (for zero-process subagents).
     fn create_owned_conversation<'a>(
         &'a self,
         agent_patch: Option<JsonObject>,
     ) -> BoxFuture<'a, Result<ConversationId, String>>;
 
-    /// Submits a user input to a target conversation (optionally notifying this task via signal upon settlement).
+    /// Submits an input into `target_conversation_id` with optional `pi.submission-settled` notification
+    /// targeting the calling tool task under `notify_key`.
     fn submit_input<'a>(
         &'a self,
         target_conversation_id: ConversationId,
@@ -71,27 +83,27 @@ pub trait ToolExecutionContext: HookContext {
     ) -> BoxFuture<'a, Result<SubmissionId, String>>;
 }
 
-/// Runtime surface exposed to custom durable [`ExtensionTaskHandler`]s without depending on `pcode-session`.
+/// Scoped runtime exposed to an external [`ExtensionTaskHandler`] without exposing Session internals.
 pub trait ExtensionTaskRuntime: HookContext {
-    /// Reads a committed memo by name without writing.
+    /// Reads a previously fixed memo value without writing.
     fn memo_get<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<JsonValue>, String>>;
 
-    /// Submits a steering user input to the task's conversation (used by `afterTools` tasks).
+    /// Submits a steering input into this task's conversation.
     fn submit_steer<'a>(&'a self, content: String) -> BoxFuture<'a, Result<SubmissionId, String>>;
 }
 
-/// Contract for custom durable extension tasks (e.g., `onYield` review, `afterTools` gate, `afterRun` delivery).
+/// Custom durable task state machine contributed by an external extension (`spec.md §5.1`).
 pub trait ExtensionTaskHandler: Send + Sync {
-    /// Unique non-`pi.*` task kind name.
+    /// Stable persisted task kind name (must not start with `pi.`).
     fn kind(&self) -> &str;
 
-    /// Positive schema version.
+    /// Positive task definition version.
     fn version(&self) -> u32;
 
     /// Computes initial checkpoint JSON from durable task `input`.
     fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, String>;
 
-    /// Runs one phase off the Session commit line and returns the next durable [`ExtensionTaskStep`].
+    /// Executes one phase step and returns the next durable state transition.
     fn run_phase<'a>(
         &'a self,
         input: &'a JsonValue,
@@ -100,14 +112,13 @@ pub trait ExtensionTaskHandler: Send + Sync {
         runtime: &'a dyn ExtensionTaskRuntime,
     ) -> BoxFuture<'a, Result<ExtensionTaskStep, String>>;
 
-    /// Runs the durable abort handler and returns the final [`TaskOutcome`].
+    /// Executes durable abort cleanup and returns the terminal outcome.
     fn run_abort<'a>(
         &'a self,
-        input: &'a JsonValue,
-        checkpoint: &'a JsonValue,
-        runtime: &'a dyn ExtensionTaskRuntime,
+        _input: &'a JsonValue,
+        _checkpoint: &'a JsonValue,
+        _runtime: &'a dyn ExtensionTaskRuntime,
     ) -> BoxFuture<'a, Result<TaskOutcome, String>> {
-        let _ = (input, checkpoint, runtime);
         Box::pin(async {
             Ok(TaskOutcome::Aborted {
                 reason: Some("aborted".to_owned()),
@@ -117,115 +128,103 @@ pub trait ExtensionTaskHandler: Send + Sync {
     }
 }
 
-/// Contract implemented by every external or built-in tool (`spec.md §7.3`).
+/// External model-callable tool implementation (`spec.md §7.3, §8.5`).
 pub trait ToolHandler: Send + Sync {
-    /// Returns static tool metadata, schema, and replay safety policy.
+    /// Static descriptor published to the model and prompt diff engine.
     fn descriptor(&self) -> ToolDescriptor;
 
-    /// Validates raw JSON arguments before `beforeTool` gates and execution.
-    fn validate_arguments(&self, args: &JsonObject) -> Result<(), String> {
-        let _ = args;
-        Ok(())
-    }
-
-    /// Executes the tool off the Session commit line, returning a final result or a zero-process park.
+    /// Executes or resumes this tool call off the Session commit line.
     fn execute<'a>(
         &'a self,
-        args: &'a JsonObject,
+        arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>>;
-
-    /// Idempotent cancellation hook run when a parked tool is aborted or interrupted after wake.
-    fn cancel<'a>(
-        &'a self,
-        args: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        let _ = (args, ctx);
-        Box::pin(async { Ok(()) })
-    }
 }
 
-/// Contract for a named dynamic system prompt section (`spec.md §7.4`).
+/// Contributed system prompt section (`spec.md §7.4`).
 pub trait PromptSectionHandler: Send + Sync {
-    /// Unique section key (also used as XML tag when [`Self::tagged`] is true).
+    /// Unique section key in the active system prompt map.
     fn key(&self) -> &str;
 
-    /// Whether to wrap rendered text in `<key>\n...\n</key>` (default true).
+    /// If true, wraps rendered content in `<key>...</key>` tags.
     fn tagged(&self) -> bool {
-        true
+        false
     }
 
-    /// Renders section text for the current turn, or returns `None` to omit/remove it.
+    /// Renders section text for the current turn, or `None` to omit/remove it.
     fn render<'a>(&'a self, input: &'a PromptInput) -> BoxFuture<'a, Option<String>>;
 }
 
-/// Lifecycle hooks provided by an extension (`spec.md §7.2`, `suspendable/spec.md §5–§6`).
+/// Lifecycle hooks implemented by an extension bundle (`spec.md §7.2`, `suspendable/spec.md §5–§6`).
 pub trait ExtensionHooks: Send + Sync {
-    /// Gate run before intent commit on every tool call (re-runs on every wake and reload).
+    /// Gate invoked before a tool executes; may allow, block, or park in `Sleeping`.
     fn before_tool<'a>(
         &'a self,
-        tool_name: &'a str,
-        args: &'a JsonObject,
-        ctx: &'a dyn HookContext,
+        _tool_name: &'a str,
+        _arguments: &'a JsonObject,
+        _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<BeforeToolDecision, String>> {
-        let _ = (tool_name, args, ctx);
         Box::pin(async { Ok(BeforeToolDecision::Allow { arguments: None }) })
     }
 
-    /// Hook run on every tool result before committing the `pi.tool-result` entry.
+    /// Hook invoked after a tool executes and before its `pi.toolResult` entry is committed.
     fn after_tool<'a>(
         &'a self,
-        input: &'a AfterToolInput,
-        ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<AfterToolDecision, String>> {
-        let _ = (input, ctx);
-        Box::pin(async { Ok(AfterToolDecision::default()) })
-    }
-
-    /// Hook run after a complete tool round finishes.
-    fn after_tools<'a>(
-        &'a self,
-        assistant_entry: EntryId,
-        result_entries: &'a [EntryId],
-        ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<AfterToolsDecision, String>> {
-        let _ = (assistant_entry, result_entries, ctx);
-        Box::pin(async { Ok(AfterToolsDecision::default()) })
-    }
-
-    /// Hook run before a `stop` answer settles inputs; first non-`None` decision wins.
-    fn on_yield<'a>(
-        &'a self,
-        answer_text: &'a str,
-        ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, String>> {
-        let _ = (answer_text, ctx);
+        _input: &'a AfterToolInput,
+        _ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Result<Option<AfterToolDecision>, String>> {
         Box::pin(async { Ok(None) })
     }
 
-    /// Hook run after a run's inputs settled `done` to request post-run tasks.
+    /// Hook invoked after a tool round finishes.
+    fn after_tools<'a>(
+        &'a self,
+        _assistant_entry: EntryId,
+        _result_entries: &'a [EntryId],
+        _ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Result<AfterToolsDecision, String>> {
+        Box::pin(async { Ok(AfterToolsDecision::default()) })
+    }
+
+    /// Hook invoked when the model produces a non-tool answer (`onYield`).
+    fn on_yield<'a>(
+        &'a self,
+        _answer_text: &'a str,
+        _ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Hook invoked after a run answers to spawn post-run drain tasks (`afterRun`).
     fn after_run<'a>(
         &'a self,
-        answer_entry: EntryId,
-        ctx: &'a dyn HookContext,
+        _answer_entry: EntryId,
+        _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<Vec<HookTaskRequest>, String>> {
-        let _ = (answer_entry, ctx);
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Hook invoked during `pi.compaction` `select` before calling the summarization model (`spec.md §8.7`).
+    fn before_compact<'a>(
+        &'a self,
+        _input: &'a BeforeCompactInput,
+        _ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Result<Option<BeforeCompactDecision>, String>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
-/// Complete versioned extension bundle registered by name into the Harness (`spec.md §7.1`).
+/// Top-level zero-intrusion extension bundle registered with the Harness (`ADR-0004`).
 pub trait ExtensionBundle: Send + Sync {
     /// Extension identity and version.
     fn metadata(&self) -> ExtensionMetadata;
 
-    /// Tools exported by this extension.
+    /// Tools contributed by this extension.
     fn tools(&self) -> Vec<Arc<dyn ToolHandler>> {
         Vec::new()
     }
 
-    /// Dynamic prompt sections exported by this extension.
+    /// Prompt sections contributed by this extension.
     fn sections(&self) -> Vec<Arc<dyn PromptSectionHandler>> {
         Vec::new()
     }
@@ -235,7 +234,7 @@ pub trait ExtensionBundle: Send + Sync {
         None
     }
 
-    /// Custom durable task definitions exported by this extension.
+    /// Custom durable task definitions contributed by this extension.
     fn tasks(&self) -> Vec<Arc<dyn ExtensionTaskHandler>> {
         Vec::new()
     }

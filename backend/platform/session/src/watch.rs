@@ -78,6 +78,28 @@ impl DocumentWatch {
         }
     }
 
+    /// Non-blocking poll for the next already-buffered frame without awaiting.
+    pub fn try_next_frame(&mut self) -> Option<Result<WatchFrame, WatchEnd>> {
+        if let Some(end) = &self.ended {
+            return Some(Err(end.clone()));
+        }
+        match self.rx.try_recv() {
+            Ok(WatchEvent::Frame(frame)) => {
+                self.current = Arc::clone(&frame.value);
+                Some(Ok(frame))
+            }
+            Ok(WatchEvent::End(end)) => {
+                self.ended = Some(end.clone());
+                Some(Err(end))
+            }
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.ended = Some(WatchEnd::Ended);
+                Some(Err(WatchEnd::Ended))
+            }
+        }
+    }
+
     /// Idempotently closes this watch receiver.
     pub fn stop(&mut self) -> WatchEnd {
         self.rx.close();

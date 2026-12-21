@@ -474,6 +474,23 @@ impl TaskRuntime {
         }
     }
 
+    /// Executes a deferred progress commit eligible for memory-buffered group commit (`spec.md §4.1`).
+    pub async fn commit_deferred<F>(&self, within_ms: u64, change: F) -> Result<(), SessionError>
+    where
+        F: FnOnce(&mut WriteTx<'_>, &TaskRecord) -> Result<(), SessionError> + Send + 'static,
+    {
+        self.commit(
+            CommitOptions {
+                persistence: Persistence::Deferred { within_ms },
+            },
+            move |w, cur| {
+                change(w, cur)?;
+                Ok(None)
+            },
+        )
+        .await
+    }
+
     /// Commits a durable time-only sleep until `until` epoch ms (`spec.md §5.6`).
     pub async fn sleep_until(&self, until: u64, checkpoint: JsonValue) -> Result<(), SessionError> {
         self.commit(CommitOptions::default(), move |_tx, _cur| {

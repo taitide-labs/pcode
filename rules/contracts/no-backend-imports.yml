@@ -1,0 +1,19 @@
+id: contracts-no-backend-imports
+language: rust
+severity: error
+message: "纯协议契约层禁止反向依赖 backend/* 或运行时 crate，请将共享原语放入 contracts/core"
+files:
+  - "contracts/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\b(pcode_session|pcode_backend_|pcode_harness_)\\b"
+    - kind: scoped_identifier
+      regex: "^(pcode_session|pcode_backend_|pcode_harness_)[a-z0-9_]*::"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end

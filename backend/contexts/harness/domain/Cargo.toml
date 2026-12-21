@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 pcode-delta.workspace = true
+pcode-extension.workspace = true
 pcode-harness-public.workspace = true
 pcode-session.workspace = true
 serde.workspace = true

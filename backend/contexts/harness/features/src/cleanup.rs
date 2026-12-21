@@ -1,21 +1,46 @@
 //! Harness implementation of [`pcode_session::TaskCleanupHook`] for scheduler-written
 //! `Faulted` and `Orphaned` outcomes (`spec.md §5.4`, `suspendable/spec.md §6`).
 
-use pcode_delta::JsonValue;
 use pcode_harness_domain::{
-    CompactionFailure, DOC_LIVE, LiveState, RunFailure, TASK_COMPACTION, TASK_GENERATION,
-    TASK_TOOL, ToolSlotStatus, live_doc_spec,
+    CompactionFailure, CompactionTaskInput, DOC_LIVE, LiveState, RunFailure, TASK_COMPACTION,
+    TASK_GENERATION, TASK_TOOL, ToolSlotStatus, live_doc_spec,
 };
+use pcode_harness_public::{CompactionReason, RunFailureReason};
 use pcode_session::{
     SessionError, SubmissionStatus, TaskCleanupHook, TaskOutcome, TaskRecord, WriteTx,
 };
 
-use crate::doc_ops::{conv_doc_addr, replace_doc_typed, settle_submission};
+use crate::doc_ops::{read_candidate_doc_typed, settle_submission, write_doc_diff};
 
 /// Cleans up `pi.live` run/tool/compaction control and settles active run submissions when the
 /// scheduler faults or orphans a built-in Harness task.
 #[derive(Debug, Default)]
 pub struct HarnessCleanupHook;
+
+fn classify_outcome(outcome: &TaskOutcome) -> Option<(RunFailureReason, Option<String>)> {
+    match outcome {
+        TaskOutcome::Faulted { error } => {
+            let is_restart_limit = error
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(pcode_delta::JsonValue::as_str)
+                == Some("restart_limit");
+            let reason = if is_restart_limit {
+                RunFailureReason::RestartLimit
+            } else {
+                RunFailureReason::Faulted
+            };
+            Some((reason, Some(error.message.clone())))
+        }
+        TaskOutcome::Orphaned { reason } => {
+            Some((RunFailureReason::Orphaned, Some(reason.clone())))
+        }
+        TaskOutcome::Completed { .. }
+        | TaskOutcome::Failed { .. }
+        | TaskOutcome::Aborted { .. } => None,
+    }
+}
 
 impl TaskCleanupHook for HarnessCleanupHook {
     fn on_scheduler_terminal(
@@ -30,26 +55,18 @@ impl TaskCleanupHook for HarnessCleanupHook {
         ) {
             return Ok(());
         }
-        let addr = conv_doc_addr(task.conversation_id, DOC_LIVE);
-        let Some(live_obj) = tx.read_candidate_doc(&addr)? else {
+        let Some((reason, detail)) = classify_outcome(outcome) else {
             return Ok(());
         };
-        let mut live: LiveState =
-            serde_json::from_value(JsonValue::Object(live_obj)).unwrap_or_default();
-
-        let (reason, detail) = match outcome {
-            TaskOutcome::Faulted { error } => ("faulted".to_owned(), Some(error.message.clone())),
-            TaskOutcome::Orphaned { reason } => (reason.clone(), Some(reason.clone())),
-            TaskOutcome::Completed { .. }
-            | TaskOutcome::Failed { .. }
-            | TaskOutcome::Aborted { .. } => return Ok(()),
-        };
+        let cid = task.conversation_id;
+        let mut live: LiveState = read_candidate_doc_typed(tx, cid, DOC_LIVE)?;
         let now_ms = task.ended_at.unwrap_or(0);
 
         if task.kind == TASK_GENERATION {
             if live.run.as_ref().is_some_and(|r| r.task_id == task.id)
                 && let Some(run) = live.run.take()
             {
+                let inputs = run.inputs.clone();
                 if let Some(answer_eid) = run.yield_answer {
                     for sid in run.inputs {
                         if let Some(sub) = tx.read_candidate_submission(sid)? {
@@ -71,37 +88,52 @@ impl TaskCleanupHook for HarnessCleanupHook {
                                 sub,
                                 SubmissionStatus::Unanswered,
                                 None,
-                                Some(&reason),
+                                Some(reason.as_str()),
                                 now_ms,
                             )?;
                         }
                     }
                     if !run.after_run {
-                        live.run_failure = Some(RunFailure { reason, detail });
+                        live.run_failure = Some(RunFailure {
+                            task_id: task.id,
+                            inputs,
+                            reason,
+                            detail,
+                            first_entry: run.first_entry,
+                        });
                     }
                 }
                 live.generation_message = None;
                 live.tools.clear();
-                replace_doc_typed(tx, task.conversation_id, &live_doc_spec(), &live)?;
+                write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
             }
         } else if task.kind == TASK_TOOL {
             let mut changed = false;
             for slot in &mut live.tools {
-                if slot.task_id == task.id {
+                if slot.task_id == Some(task.id) {
                     slot.status = ToolSlotStatus::Done;
                     changed = true;
                 }
             }
             if changed {
-                replace_doc_typed(tx, task.conversation_id, &live_doc_spec(), &live)?;
+                write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
             }
         } else if task.kind == TASK_COMPACTION {
-            live.compactions.retain(|&id| id != task.id);
+            let removed = live.remove_compaction(task.id);
+            let trigger = removed
+                .map(|c| c.trigger)
+                .or_else(|| {
+                    CompactionTaskInput::from_json(&task.input)
+                        .ok()
+                        .map(|inp| inp.reason)
+                })
+                .unwrap_or(CompactionReason::Manual);
             live.compaction_failure = Some(CompactionFailure {
-                reason: reason.clone(),
-                detail: detail.unwrap_or(reason),
+                task_id: task.id,
+                trigger,
+                error: detail.unwrap_or_else(|| reason.as_str().to_owned()),
             });
-            replace_doc_typed(tx, task.conversation_id, &live_doc_spec(), &live)?;
+            write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
         }
         Ok(())
     }

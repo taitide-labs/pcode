@@ -1,9 +1,9 @@
-//! Vertical slices (CQRS commands & queries), built-in tasks (`generation`, `tool`, `compaction`),
-//! and hot-reloadable [`ExtensionRegistry`] of the Harness bounded context.
+//! CQRS vertical slices, ports, extension registry, cleanup hook, and built-in durable tasks
+//! (`pi.generation` v3, `pi.tool` v5, `pi.compaction` v1) for the Harness bounded context.
 
 pub mod cleanup;
 pub mod commands;
-pub(crate) mod doc_ops;
+pub mod doc_ops;
 pub mod ports;
 pub mod queries;
 pub mod registry;
@@ -11,7 +11,7 @@ pub mod tasks;
 
 pub use cleanup::HarnessCleanupHook;
 pub use ports::{
-    ModelProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ModelUsage,
+    ModelProvider, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink, ModelUsage,
 };
 pub use registry::{ExtensionRegistry, ResolvedAgent};
 pub use tasks::{CompactionTaskHandler, GenerationTaskHandler, ToolTaskHandler};

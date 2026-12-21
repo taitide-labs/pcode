@@ -14,9 +14,9 @@ use pcode_harness_public::{
     HarnessSettings, SubmitDraft, SubmitOutcome, TaskGraph,
 };
 use pcode_session::{
-    ConversationId, ConversationOwnership, DerivedContext, EntryId, SchedulerOptions, Session,
-    SessionOptions, SignalDeliveryResult, SignalSpec, Storage, TaskId, TaskOutcome, TaskRegistry,
-    TaskScheduler, Wake,
+    ConversationId, ConversationOwnership, DerivedContext, DocumentWatch, EntryId,
+    SchedulerOptions, Session, SessionOptions, SignalDeliveryResult, SignalSpec, Storage, TaskId,
+    TaskOutcome, TaskRegistry, TaskScheduler, Wake,
 };
 use std::sync::Arc;
 
@@ -56,7 +56,7 @@ impl Harness {
                 clock,
                 read_only: false,
                 document_retention_ms: 600_000,
-                default_persist_within_ms: 1_000,
+                default_persist_within_ms: settings.stream_persist_within_ms,
             },
         )?);
         let task_registry = TaskRegistry::new();
@@ -80,6 +80,7 @@ impl Harness {
         task_registry.register(Arc::new(CompactionTaskHandler::new(
             Arc::clone(&session),
             provider,
+            extensions.clone(),
             settings.clone(),
         )));
 
@@ -139,8 +140,8 @@ impl Harness {
         &self.scheduler
     }
 
-    /// Reconciles surviving running tasks after a host crash/reopen and wakes tool calls parked
-    /// at `beforeTool` gates (`suspendable/spec.md §5.2`).
+    /// Reconciles surviving running/abandoned tasks after a host crash/reopen and wakes tool calls
+    /// parked at `beforeTool` gates (`suspendable/spec.md §5.2`).
     pub async fn reconcile_on_open(&self) -> Result<(), HarnessError> {
         self.scheduler.reconcile_on_open().await?;
         let _woken = self
@@ -251,6 +252,23 @@ impl Harness {
         window: ConversationWindow,
     ) -> Result<ConversationView, HarnessError> {
         queries::conversation_view(&self.session, conversation_id, window).await
+    }
+
+    /// Subscribes to incremental `pcode-delta` frames on `pi.live` (`spec.md §9`).
+    pub async fn watch_live(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<DocumentWatch, HarnessError> {
+        queries::watch_live(&self.session, conversation_id).await
+    }
+
+    /// Subscribes to incremental `pcode-delta` frames on any conversation document kind.
+    pub async fn watch_conversation_doc(
+        &self,
+        conversation_id: ConversationId,
+        kind: &str,
+    ) -> Result<DocumentWatch, HarnessError> {
+        queries::watch_conversation_doc(&self.session, conversation_id, kind).await
     }
 
     /// Reads the live [`TaskGraph`] projection (`spec.md §9.4`).

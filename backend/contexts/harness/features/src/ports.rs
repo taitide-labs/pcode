@@ -1,74 +1,83 @@
-//! Outbound port traits decouple Harness workflows from concrete model HTTP providers.
+//! Outbound ports implemented by adapters (e.g., LLM providers or deterministic test fakes).
 
-use pcode_delta::{JsonObject, JsonValue};
+use pcode_delta::JsonValue;
 use pcode_extension::ToolDescriptor;
-use pcode_harness_domain::HarnessError;
+use pcode_harness_domain::{AssistantStopReason, ModelToolCall};
 use pcode_session::BoxFuture;
-use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use thiserror::Error;
 
-/// Tool call emitted by a model response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelToolCall {
-    /// Model-assigned call identifier.
-    pub id: String,
-    /// Tool name.
-    pub name: String,
-    /// Structured JSON object arguments.
-    pub arguments: JsonObject,
+/// Structured error taxonomy returned by a [`ModelProvider`] (`spec.md §8.3`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ModelProviderError {
+    /// Transient failure (rate limit, 5xx, network timeout) eligible for durable backoff retry.
+    #[error("retryable model error: {detail}")]
+    Retryable { detail: String },
+    /// Prompt exceeded model context window; triggers automatic blocking compaction once per generation.
+    #[error("context overflow: {detail}")]
+    ContextOverflow { detail: String },
+    /// Non-retryable provider or configuration failure.
+    #[error("fatal model error: {detail}")]
+    Fatal { detail: String },
 }
 
-/// Stop reason reported by a model response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ModelStopReason {
-    /// Final answer complete.
-    Stop,
-    /// Response cut off by output token budget.
-    Length,
-    /// Response issued tool calls requiring a tool round.
-    ToolUse,
-}
-
-/// Token spend reported by one model response.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Token spend reported by a [`ModelProvider`] response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModelUsage {
-    /// Input/prompt tokens.
+    /// Prompt/input tokens consumed.
     pub input_tokens: u64,
-    /// Output/completion tokens.
+    /// Completion/output tokens generated.
     pub output_tokens: u64,
 }
 
-/// Provider-agnostic model request built by `pi.generation` or `pi.compaction`.
+/// Request handed to a [`ModelProvider`] during `pi.generation` or `pi.compaction`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRequest {
-    /// Target model reference string (e.g., `mock/default`).
+    /// Resolved model reference string (e.g., `anthropic/claude-sonnet-4`).
     pub model: String,
-    /// Ordered derived model messages.
+    /// Derived model context messages in transcript order.
     pub messages: Vec<JsonValue>,
     /// Offered tool descriptors for this turn.
     pub tools: Vec<ToolDescriptor>,
 }
 
-/// Provider-agnostic model response returned by [`ModelProvider::complete`].
+/// Response returned by a [`ModelProvider`] turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelResponse {
-    /// Assistant response text content.
+    /// Assistant text content (may be empty when issuing tool calls).
     pub content: String,
-    /// Tool calls issued in this response (non-empty when `stop_reason == ToolUse`).
+    /// Tool calls emitted by the model.
     pub tool_calls: Vec<ModelToolCall>,
-    /// Stop classification.
-    pub stop_reason: ModelStopReason,
-    /// Billed token usage.
+    /// Terminal stop reason for this turn.
+    pub stop_reason: AssistantStopReason,
+    /// Token spend for this request.
     pub usage: ModelUsage,
 }
 
-/// Outbound port implemented by concrete LLM providers or deterministic test fakes.
+/// Async sink receiving incremental assistant text chunks during streaming generation.
+pub type ModelStreamSink = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Outbound port for executing model completions off the Session commit line.
 pub trait ModelProvider: Send + Sync {
-    /// Executes one model completion off the Session commit line.
+    /// Executes one non-streaming model completion request.
     fn complete<'a>(
         &'a self,
         request: &'a ModelRequest,
-    ) -> BoxFuture<'a, Result<ModelResponse, HarnessError>>;
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>>;
+
+    /// Executes a streaming model completion, invoking `on_chunk` for each incremental text delta.
+    /// Defaults to delegating to [`Self::complete`].
+    fn complete_streaming<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        on_chunk: ModelStreamSink,
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
+        Box::pin(async move {
+            let response = self.complete(request).await?;
+            if !response.content.is_empty() {
+                on_chunk(response.content.clone()).await;
+            }
+            Ok(response)
+        })
+    }
 }

@@ -19,6 +19,17 @@ pub enum QueueMode {
     All,
 }
 
+/// Execution strategy for multiple tool calls returned in one assistant turn (`spec.md §8.5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolExecutionMode {
+    /// Spawn all tool calls in the round concurrently and wait with `AllSettled`.
+    #[default]
+    Parallel,
+    /// Spawn and wait for one tool call at a time in call order.
+    Sequential,
+}
+
 /// Admission policy when submitting an input to a busy conversation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +76,105 @@ pub enum AfterFailedRunPolicy {
     Continue,
     /// Settle queued inputs as `unanswered` (`run_failed`), preserving queued writes.
     Withdraw,
+}
+
+/// Closed taxonomy of reasons a run ended without answering (`spec.md §8.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunFailureReason {
+    /// Model request failed after retries, or required blocking compaction failed.
+    ModelError,
+    /// No model is configured or available.
+    NoModel,
+    /// Conversation or run task was aborted.
+    Aborted,
+    /// A queued reset started a new context at `postTools` before answering.
+    Reset,
+    /// Run task faulted unrecoverably or storage rejected its commit.
+    Faulted,
+    /// Run task was aborted while no registered handler could execute it.
+    Orphaned,
+    /// Host stopped mid-request more times than retry policy allows.
+    Interrupted,
+    /// Generation task hit `restart_limit` consecutive restarts without durable progress.
+    RestartLimit,
+    /// Active context did not end in a user message or tool result.
+    NothingToAnswer,
+    /// Tool rounds reached `max_turns`; a `Continue` submission can resume.
+    TurnLimit,
+}
+
+impl RunFailureReason {
+    /// Returns the canonical snake_case wire tag used in submission settlement metadata.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelError => "model_error",
+            Self::NoModel => "no_model",
+            Self::Aborted => "aborted",
+            Self::Reset => "reset",
+            Self::Faulted => "faulted",
+            Self::Orphaned => "orphaned",
+            Self::Interrupted => "interrupted",
+            Self::RestartLimit => "restart_limit",
+            Self::NothingToAnswer => "nothing_to_answer",
+            Self::TurnLimit => "turn_limit",
+        }
+    }
+}
+
+/// Durable backoff retry policy for transient model provider errors (`spec.md §8.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetrySettings {
+    /// Maximum retry attempts after an initial retryable failure (`0` disables retries).
+    pub max_retries: u32,
+    /// Initial backoff delay in milliseconds (doubles each attempt).
+    pub base_delay_ms: u64,
+    /// Upper bound on backoff delay in milliseconds.
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetrySettings {
+    fn default() -> Self {
+        Self {
+            max_retries: 2,
+            base_delay_ms: 1_000,
+            max_delay_ms: 30_000,
+        }
+    }
+}
+
+impl RetrySettings {
+    /// Computes deterministic exponential backoff delay for zero-based `attempt`.
+    #[must_use]
+    pub fn delay_ms(&self, attempt: u32) -> u64 {
+        let shift = attempt.min(16);
+        let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+        self.base_delay_ms
+            .saturating_mul(factor)
+            .min(self.max_delay_ms)
+    }
+}
+
+/// Automatic and manual compaction token thresholds (`spec.md §8.7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionSettings {
+    /// Recent token budget preserved verbatim when selecting a compaction cut.
+    pub keep_recent_tokens: usize,
+    /// Optional token threshold at which `pi.generation` triggers blocking compaction before a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_tokens: Option<usize>,
+}
+
+impl Default for CompactionSettings {
+    fn default() -> Self {
+        Self {
+            keep_recent_tokens: 20_000,
+            threshold_tokens: None,
+        }
+    }
 }
 
 /// Optional notification target delivered `pi.submission-settled` when a submission settles.
@@ -200,7 +310,7 @@ pub struct AgentState {
     pub cwd: Option<String>,
 }
 
-/// Runtime Harness settings controlling queue drainage, retries, and compaction defaults.
+/// Runtime Harness settings controlling queue drainage, retries, streaming, and compaction defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessSettings {
@@ -208,14 +318,20 @@ pub struct HarnessSettings {
     pub steering_mode: QueueMode,
     /// Follow-up item selection mode at final boundaries.
     pub follow_up_mode: QueueMode,
+    /// Tool round execution strategy (`Parallel` or `Sequential`).
+    pub tool_execution_mode: ToolExecutionMode,
     /// Handling of queued inputs after a failed run.
     pub after_failed_run: AfterFailedRunPolicy,
     /// Default model when `pi.agent.model` is unset.
     pub default_model: String,
     /// Default max turns per run when `pi.agent.max_turns` is unset.
     pub default_max_turns: u32,
-    /// Token budget kept verbatim during compaction range selection.
-    pub compaction_keep_recent_tokens: usize,
+    /// Retry backoff policy for transient model failures.
+    pub retry: RetrySettings,
+    /// Automatic and manual compaction settings.
+    pub compaction: CompactionSettings,
+    /// Flush window in milliseconds for deferred streaming progress commits to `pi.live`.
+    pub stream_persist_within_ms: u64,
     /// Consecutive host-crash restart limit.
     pub restart_limit: Option<u32>,
 }
@@ -225,10 +341,13 @@ impl Default for HarnessSettings {
         Self {
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
+            tool_execution_mode: ToolExecutionMode::Parallel,
             after_failed_run: AfterFailedRunPolicy::Keep,
             default_model: "default/model".to_owned(),
             default_max_turns: 16,
-            compaction_keep_recent_tokens: 20_000,
+            retry: RetrySettings::default(),
+            compaction: CompactionSettings::default(),
+            stream_persist_within_ms: 500,
             restart_limit: Some(5),
         }
     }
@@ -246,6 +365,18 @@ pub enum CompactionReason {
     Overflow,
 }
 
+impl CompactionReason {
+    /// Returns the canonical wire string for hook inputs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Threshold => "threshold",
+            Self::Overflow => "overflow",
+        }
+    }
+}
+
 /// Result receipt of a `pi.compaction` task (`spec.md §8.7`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -256,6 +387,9 @@ pub struct CompactionResult {
     /// Submission ID when placed as a passive write submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<SubmissionId>,
+    /// True if compaction was declined or discarded due to a newer active range head.
+    #[serde(default)]
+    pub skipped: bool,
 }
 
 /// Sliding window parameters for [`ConversationView`] (`spec.md §9.3`).

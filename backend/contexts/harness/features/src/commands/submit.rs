@@ -1,10 +1,10 @@
 //! Submission admission, idempotency deduplication (`harness:INV-01`), display-only write fast path
-//! (`harness:INV-02`), and deterministic boundary placement (`spec.md §6`).
+//! (`harness:INV-02`), and atomic in-transaction boundary placement (`spec.md §6`).
 
 use pcode_harness_domain::{
-    BoundaryKind, DOC_INBOX, DOC_LIVE, HarnessError, InboxState, LiveState, RunState,
-    decode_entry_draft, encode_entry_draft, has_queued_reset, inbox_doc_spec,
-    is_display_only_write, is_stale_head_write, live_doc_spec, select_boundary,
+    BoundaryKind, HarnessError, InboxState, LiveState, RunState, decode_entry_draft,
+    encode_entry_draft, has_queued_reset, inbox_doc_spec, is_display_only_write,
+    is_stale_head_write, live_doc_spec, select_boundary,
 };
 use pcode_harness_public::{
     HarnessSettings, InboxItem, OnAbortPolicy, SubmissionNotify, SubmitDraft, SubmitOutcome,
@@ -18,8 +18,9 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 use crate::doc_ops::{
-    active_range_start_from_visible, append_user_input_entry, conv_doc_addr, load_visible_entries,
-    read_live_and_inbox, replace_doc_typed, settle_submission, spawn_generation_task,
+    active_range_start_from_visible, append_user_input_entry, load_candidate_submissions,
+    load_visible_entries, read_candidate_live_and_inbox, settle_submission, spawn_generation_task,
+    write_doc_diff,
 };
 
 fn draft_kind_tag(draft: &SubmitDraft) -> &'static str {
@@ -53,8 +54,6 @@ pub struct BoundaryParams<'a> {
     pub boundary: BoundaryKind,
     /// Active Harness queue settings.
     pub settings: &'a HarnessSettings,
-    /// Preloaded submission records for inbox items.
-    pub submissions: &'a BTreeMap<SubmissionId, SubmissionRecord>,
     /// Current clock timestamp in epoch ms.
     pub now_ms: u64,
     /// Optional writing task ID.
@@ -71,26 +70,17 @@ pub struct BoundaryApplied {
     pub placed_reset: bool,
 }
 
-/// Applies `boundary` against `inbox`, updating `pi.inbox`, appending entries, and settling writes.
-pub fn apply_boundary_in_tx(
+fn place_selected_writes(
     w: &mut WriteTx<'_>,
-    inbox: &mut InboxState,
+    writes: Vec<InboxItem>,
+    subs: &BTreeMap<SubmissionId, SubmissionRecord>,
     active_range_start: &mut Option<EntryId>,
     params: &BoundaryParams<'_>,
-) -> Result<BoundaryApplied, SessionError> {
-    let selection = select_boundary(
-        inbox,
-        params.boundary,
-        params.settings.steering_mode,
-        params.settings.follow_up_mode,
-    );
-    inbox.items = selection.remaining;
-    replace_doc_typed(w, params.conversation_id, &inbox_doc_spec(), inbox)?;
-
+) -> Result<(Option<EntryId>, bool), SessionError> {
     let mut first_entry_id = None;
     let mut placed_reset = false;
 
-    for write_item in selection.writes {
+    for write_item in writes {
         let InboxItem::Write { id, entry } = write_item else {
             continue;
         };
@@ -98,7 +88,7 @@ pub fn apply_boundary_in_tx(
             continue;
         };
         draft.by_task_id = draft.by_task_id.or(params.by_task_id);
-        let sub_rec = params.submissions.get(&id).cloned();
+        let sub_rec = subs.get(&id).cloned();
 
         if is_stale_head_write(draft.head, *active_range_start) {
             if let Some(sub) = sub_rec {
@@ -141,8 +131,18 @@ pub fn apply_boundary_in_tx(
         }
     }
 
+    Ok((first_entry_id, placed_reset))
+}
+
+fn place_selected_users(
+    w: &mut WriteTx<'_>,
+    user_items: Vec<InboxItem>,
+    subs: &BTreeMap<SubmissionId, SubmissionRecord>,
+    params: &BoundaryParams<'_>,
+    first_entry_id: &mut Option<EntryId>,
+) -> Result<Vec<SubmissionId>, SessionError> {
     let mut placed_user_ids = Vec::new();
-    for user_item in selection.user_items {
+    for user_item in user_items {
         let (id, content, entry_kind, entry_data) = match user_item {
             InboxItem::Steer {
                 id,
@@ -169,34 +169,50 @@ pub fn apply_boundary_in_tx(
             params.by_task_id,
         )?;
         if first_entry_id.is_none() {
-            first_entry_id = Some(eid);
+            *first_entry_id = Some(eid);
         }
-        if let Some(mut sub) = params.submissions.get(&id).cloned() {
+        if let Some(mut sub) = subs.get(&id).cloned() {
             sub.status = SubmissionStatus::Placed;
             w.upsert_submission(sub)?;
         }
         placed_user_ids.push(id);
     }
+    Ok(placed_user_ids)
+}
+
+/// Applies `boundary` against the latest candidate `pi.inbox` inside [`WriteTx`] (zero lost updates).
+pub fn apply_boundary_in_tx(
+    w: &mut WriteTx<'_>,
+    inbox: &mut InboxState,
+    active_range_start: &mut Option<EntryId>,
+    params: &BoundaryParams<'_>,
+) -> Result<BoundaryApplied, SessionError> {
+    let selection = select_boundary(
+        inbox,
+        params.boundary,
+        params.settings.steering_mode,
+        params.settings.follow_up_mode,
+    );
+    let needed_ids = selection
+        .writes
+        .iter()
+        .chain(selection.user_items.iter())
+        .map(InboxItem::submission_id);
+    let subs = load_candidate_submissions(w, needed_ids)?;
+
+    inbox.items = selection.remaining;
+    write_doc_diff(w, params.conversation_id, &inbox_doc_spec(), inbox)?;
+
+    let (mut first_entry_id, placed_reset) =
+        place_selected_writes(w, selection.writes, &subs, active_range_start, params)?;
+    let placed_user_ids =
+        place_selected_users(w, selection.user_items, &subs, params, &mut first_entry_id)?;
 
     Ok(BoundaryApplied {
         placed_user_ids,
         first_entry_id,
         placed_reset,
     })
-}
-
-async fn load_inbox_submissions(
-    tx: &pcode_session::ReadTx<'_>,
-    inbox: &InboxState,
-) -> Result<BTreeMap<SubmissionId, SubmissionRecord>, SessionError> {
-    let mut map = BTreeMap::new();
-    for item in &inbox.items {
-        let id = item.submission_id();
-        if let Some(sub) = tx.submission(id).await? {
-            map.insert(id, sub);
-        }
-    }
-    Ok(map)
 }
 
 fn validate_draft(draft: &SubmitDraft) -> Result<(), HarnessError> {
@@ -222,13 +238,12 @@ struct AdmitContext<'a> {
     conversation_id: ConversationId,
     live: &'a mut LiveState,
     inbox: &'a mut InboxState,
-    existing_subs: &'a BTreeMap<SubmissionId, SubmissionRecord>,
     settings: &'a HarnessSettings,
     active_start: &'a mut Option<EntryId>,
     now_ms: u64,
 }
 
-/// Admits an Input, Write, or Continue submission with idempotency and boundary rules (`spec.md §6`).
+/// Admits an Input, Write, or Continue submission with idempotency and atomic in-tx RMW (`spec.md §6`).
 pub async fn submit(
     session: &Session,
     settings: &HarnessSettings,
@@ -267,64 +282,63 @@ pub async fn submit(
                 })));
             }
 
-            let live_doc = tx
-                .find_doc(&conv_doc_addr(conversation_id, DOC_LIVE))
-                .await?;
-            let inbox_doc = tx
-                .find_doc(&conv_doc_addr(conversation_id, DOC_INBOX))
-                .await?;
-            let (mut live, mut inbox) = read_live_and_inbox(live_doc.as_ref(), inbox_doc.as_ref());
-            let subs = load_inbox_submissions(&tx, &inbox).await?;
-
             tx.write(move |w| {
+                let (mut live, mut inbox) = read_candidate_live_and_inbox(w, conversation_id)?;
                 let mut ctx = AdmitContext {
                     conversation_id,
                     live: &mut live,
                     inbox: &mut inbox,
-                    existing_subs: &subs,
                     settings: &settings_owned,
                     active_start: &mut active_start,
                     now_ms,
                 };
-                match draft {
-                    SubmitDraft::Continue { request_id, notify } => {
-                        admit_continue(w, &mut ctx, request_id, notify.as_ref())
-                    }
-                    SubmitDraft::Write {
-                        draft,
-                        request_id,
-                        notify,
-                    } => admit_write(w, &mut ctx, draft, request_id, notify.as_ref()),
-                    SubmitDraft::Input {
-                        content,
-                        request_id,
-                        when_busy,
-                        when_idle,
-                        on_abort,
-                        entry_kind,
-                        entry_data,
-                        notify,
-                    } => admit_input(
-                        w,
-                        &mut ctx,
-                        InputPayload {
-                            content,
-                            request_id,
-                            when_busy,
-                            when_idle,
-                            on_abort,
-                            entry_kind,
-                            entry_data,
-                            notify,
-                        },
-                    ),
-                }
+                admit_in_tx(w, &mut ctx, draft)
             })
         })
         .await?
 }
 
-struct InputPayload {
+fn admit_in_tx(
+    w: &mut WriteTx<'_>,
+    ctx: &mut AdmitContext<'_>,
+    draft: SubmitDraft,
+) -> Result<Result<SubmitOutcome, HarnessError>, SessionError> {
+    match draft {
+        SubmitDraft::Input {
+            content,
+            request_id,
+            when_busy,
+            when_idle,
+            on_abort,
+            entry_kind,
+            entry_data,
+            notify,
+        } => admit_input_in_tx(
+            w,
+            ctx,
+            InputDraftParams {
+                content,
+                request_id,
+                when_busy,
+                when_idle,
+                on_abort,
+                entry_kind,
+                entry_data,
+                notify,
+            },
+        ),
+        SubmitDraft::Write {
+            draft: entry_draft,
+            request_id,
+            notify,
+        } => admit_write_in_tx(w, ctx, entry_draft, request_id, notify.as_ref()),
+        SubmitDraft::Continue { request_id, notify } => {
+            admit_continue_in_tx(w, ctx, request_id, notify.as_ref())
+        }
+    }
+}
+
+struct InputDraftParams {
     content: String,
     request_id: Option<String>,
     when_busy: WhenBusy,
@@ -335,7 +349,237 @@ struct InputPayload {
     notify: Option<SubmissionNotify>,
 }
 
-fn admit_continue(
+fn admit_busy_input_in_tx(
+    w: &mut WriteTx<'_>,
+    ctx: &mut AdmitContext<'_>,
+    params: InputDraftParams,
+) -> Result<Result<SubmitOutcome, HarnessError>, SessionError> {
+    if params.when_busy == WhenBusy::Reject {
+        return Ok(Err(HarnessError::ConversationBusy {
+            conversation_id: ctx.conversation_id,
+        }));
+    }
+    let sid = w.alloc_submission_id()?;
+    w.upsert_submission(SubmissionRecord {
+        id: sid,
+        conversation_id: ctx.conversation_id,
+        request_id: params.request_id,
+        kind: "input".to_owned(),
+        status: SubmissionStatus::Queued,
+        data: submission_data(params.notify.as_ref()),
+    })?;
+    let item = match params.when_busy {
+        WhenBusy::Steer => InboxItem::Steer {
+            id: sid,
+            content: params.content,
+            entry_kind: params.entry_kind,
+            entry_data: params.entry_data,
+            on_abort: params.on_abort,
+        },
+        WhenBusy::FollowUp | WhenBusy::Reject => InboxItem::FollowUp {
+            id: sid,
+            content: params.content,
+            entry_kind: params.entry_kind,
+            entry_data: params.entry_data,
+            on_abort: params.on_abort,
+        },
+    };
+    ctx.inbox.items.push(item);
+    write_doc_diff(w, ctx.conversation_id, &inbox_doc_spec(), ctx.inbox)?;
+    Ok(Ok(SubmitOutcome {
+        submission_id: sid,
+        status: SubmissionStatus::Queued,
+        deduplicated: false,
+        entry_id: None,
+        run_task_id: None,
+    }))
+}
+
+fn admit_idle_behind_inbox_in_tx(
+    w: &mut WriteTx<'_>,
+    ctx: &mut AdmitContext<'_>,
+    sid: SubmissionId,
+    params: InputDraftParams,
+) -> Result<SubmitOutcome, SessionError> {
+    w.upsert_submission(SubmissionRecord {
+        id: sid,
+        conversation_id: ctx.conversation_id,
+        request_id: params.request_id,
+        kind: "input".to_owned(),
+        status: SubmissionStatus::Queued,
+        data: submission_data(params.notify.as_ref()),
+    })?;
+    ctx.inbox.items.push(InboxItem::FollowUp {
+        id: sid,
+        content: params.content,
+        entry_kind: params.entry_kind,
+        entry_data: params.entry_data,
+        on_abort: params.on_abort,
+    });
+    let applied = apply_boundary_in_tx(
+        w,
+        ctx.inbox,
+        ctx.active_start,
+        &BoundaryParams {
+            conversation_id: ctx.conversation_id,
+            boundary: BoundaryKind::Final,
+            settings: ctx.settings,
+            now_ms: ctx.now_ms,
+            by_task_id: None,
+        },
+    )?;
+    let run_task_id = if applied.placed_user_ids.is_empty() {
+        None
+    } else {
+        let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
+        ctx.live.run = Some(RunState {
+            task_id: gen_id,
+            inputs: applied.placed_user_ids.clone(),
+            turns: 0,
+            first_entry: applied.first_entry_id,
+            yield_answer: None,
+            after_run: false,
+        });
+        ctx.live.run_failure = None;
+        write_doc_diff(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
+        Some(gen_id)
+    };
+    let status = if applied.placed_user_ids.contains(&sid) {
+        SubmissionStatus::Placed
+    } else {
+        SubmissionStatus::Queued
+    };
+    Ok(SubmitOutcome {
+        submission_id: sid,
+        status,
+        deduplicated: false,
+        entry_id: applied.first_entry_id,
+        run_task_id,
+    })
+}
+
+fn admit_input_in_tx(
+    w: &mut WriteTx<'_>,
+    ctx: &mut AdmitContext<'_>,
+    params: InputDraftParams,
+) -> Result<Result<SubmitOutcome, HarnessError>, SessionError> {
+    if ctx.live.run.is_some() {
+        return admit_busy_input_in_tx(w, ctx, params);
+    }
+    if params.when_idle == WhenIdle::Reject {
+        return Ok(Err(HarnessError::ConversationIdle {
+            conversation_id: ctx.conversation_id,
+        }));
+    }
+
+    let sid = w.alloc_submission_id()?;
+    if !ctx.inbox.items.is_empty() {
+        return Ok(Ok(admit_idle_behind_inbox_in_tx(w, ctx, sid, params)?));
+    }
+
+    w.upsert_submission(SubmissionRecord {
+        id: sid,
+        conversation_id: ctx.conversation_id,
+        request_id: params.request_id,
+        kind: "input".to_owned(),
+        status: SubmissionStatus::Placed,
+        data: submission_data(params.notify.as_ref()),
+    })?;
+    let eid = append_user_input_entry(
+        w,
+        ctx.conversation_id,
+        &params.content,
+        params.entry_kind,
+        params.entry_data,
+        None,
+    )?;
+    let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
+    ctx.live.run = Some(RunState {
+        task_id: gen_id,
+        inputs: vec![sid],
+        turns: 0,
+        first_entry: Some(eid),
+        yield_answer: None,
+        after_run: false,
+    });
+    ctx.live.run_failure = None;
+    write_doc_diff(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
+
+    Ok(Ok(SubmitOutcome {
+        submission_id: sid,
+        status: SubmissionStatus::Placed,
+        deduplicated: false,
+        entry_id: Some(eid),
+        run_task_id: Some(gen_id),
+    }))
+}
+
+fn admit_write_in_tx(
+    w: &mut WriteTx<'_>,
+    ctx: &mut AdmitContext<'_>,
+    entry_draft: EntryDraft,
+    request_id: Option<String>,
+    notify: Option<&SubmissionNotify>,
+) -> Result<Result<SubmitOutcome, HarnessError>, SessionError> {
+    let sid = w.alloc_submission_id()?;
+    let busy = ctx.live.run.is_some();
+    let display_fast_path = is_display_only_write(&entry_draft) && !has_queued_reset(ctx.inbox);
+    let can_land_now = !busy || display_fast_path;
+
+    let sub = SubmissionRecord {
+        id: sid,
+        conversation_id: ctx.conversation_id,
+        request_id,
+        kind: "write".to_owned(),
+        status: SubmissionStatus::Queued,
+        data: submission_data(notify),
+    };
+
+    if can_land_now {
+        if is_stale_head_write(entry_draft.head, *ctx.active_start) {
+            settle_submission(
+                w,
+                sub,
+                SubmissionStatus::Unanswered,
+                None,
+                Some("stale"),
+                ctx.now_ms,
+            )?;
+            return Ok(Ok(SubmitOutcome {
+                submission_id: sid,
+                status: SubmissionStatus::Unanswered,
+                deduplicated: false,
+                entry_id: None,
+                run_task_id: None,
+            }));
+        }
+        let eid = w.append_entry(ctx.conversation_id, entry_draft)?;
+        settle_submission(w, sub, SubmissionStatus::Done, Some(eid), None, ctx.now_ms)?;
+        return Ok(Ok(SubmitOutcome {
+            submission_id: sid,
+            status: SubmissionStatus::Done,
+            deduplicated: false,
+            entry_id: Some(eid),
+            run_task_id: None,
+        }));
+    }
+
+    w.upsert_submission(sub)?;
+    ctx.inbox.items.push(InboxItem::Write {
+        id: sid,
+        entry: encode_entry_draft(&entry_draft),
+    });
+    write_doc_diff(w, ctx.conversation_id, &inbox_doc_spec(), ctx.inbox)?;
+    Ok(Ok(SubmitOutcome {
+        submission_id: sid,
+        status: SubmissionStatus::Queued,
+        deduplicated: false,
+        entry_id: None,
+        run_task_id: None,
+    }))
+}
+
+fn admit_continue_in_tx(
     w: &mut WriteTx<'_>,
     ctx: &mut AdmitContext<'_>,
     request_id: Option<String>,
@@ -346,281 +590,33 @@ fn admit_continue(
             conversation_id: ctx.conversation_id,
         }));
     }
-    let sub_id = w.alloc_submission_id()?;
+    let sid = w.alloc_submission_id()?;
     w.upsert_submission(SubmissionRecord {
-        id: sub_id,
+        id: sid,
         conversation_id: ctx.conversation_id,
         request_id,
         kind: "continue".to_owned(),
         status: SubmissionStatus::Placed,
         data: submission_data(notify),
     })?;
-
-    let applied = if ctx.inbox.items.is_empty() {
-        BoundaryApplied {
-            placed_user_ids: Vec::new(),
-            first_entry_id: None,
-            placed_reset: false,
-        }
-    } else {
-        apply_boundary_in_tx(
-            w,
-            ctx.inbox,
-            ctx.active_start,
-            &BoundaryParams {
-                conversation_id: ctx.conversation_id,
-                boundary: BoundaryKind::Final,
-                settings: ctx.settings,
-                submissions: ctx.existing_subs,
-                now_ms: ctx.now_ms,
-                by_task_id: None,
-            },
-        )?
-    };
-    let mut run_inputs = applied.placed_user_ids;
-    run_inputs.push(sub_id);
+    let carried_first = ctx.live.run_failure.as_ref().and_then(|f| f.first_entry);
     let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
     ctx.live.run = Some(RunState {
         task_id: gen_id,
-        inputs: run_inputs,
+        inputs: vec![sid],
         turns: 0,
-        first_entry: applied.first_entry_id,
+        first_entry: carried_first,
         yield_answer: None,
         after_run: false,
     });
     ctx.live.run_failure = None;
-    replace_doc_typed(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
+    write_doc_diff(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
+
     Ok(Ok(SubmitOutcome {
-        submission_id: sub_id,
+        submission_id: sid,
         status: SubmissionStatus::Placed,
         deduplicated: false,
-        entry_id: applied.first_entry_id,
+        entry_id: None,
         run_task_id: Some(gen_id),
-    }))
-}
-
-fn start_run_in_tx(
-    w: &mut WriteTx<'_>,
-    ctx: &mut AdmitContext<'_>,
-    inputs: Vec<SubmissionId>,
-    first_entry: Option<EntryId>,
-) -> Result<TaskId, SessionError> {
-    let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
-    ctx.live.run = Some(RunState {
-        task_id: gen_id,
-        inputs,
-        turns: 0,
-        first_entry,
-        yield_answer: None,
-        after_run: false,
-    });
-    ctx.live.run_failure = None;
-    replace_doc_typed(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
-    Ok(gen_id)
-}
-
-fn drain_idle_inbox(
-    w: &mut WriteTx<'_>,
-    ctx: &mut AdmitContext<'_>,
-    new_sub: SubmissionRecord,
-) -> Result<(BoundaryApplied, Option<TaskId>), SessionError> {
-    let mut merged = ctx.existing_subs.clone();
-    merged.insert(new_sub.id, new_sub);
-    let applied = apply_boundary_in_tx(
-        w,
-        ctx.inbox,
-        ctx.active_start,
-        &BoundaryParams {
-            conversation_id: ctx.conversation_id,
-            boundary: BoundaryKind::Final,
-            settings: ctx.settings,
-            submissions: &merged,
-            now_ms: ctx.now_ms,
-            by_task_id: None,
-        },
-    )?;
-    let run_id = if applied.placed_user_ids.is_empty() {
-        None
-    } else {
-        Some(start_run_in_tx(
-            w,
-            ctx,
-            applied.placed_user_ids.clone(),
-            applied.first_entry_id,
-        )?)
-    };
-    Ok((applied, run_id))
-}
-
-fn admit_input(
-    w: &mut WriteTx<'_>,
-    ctx: &mut AdmitContext<'_>,
-    payload: InputPayload,
-) -> Result<Result<SubmitOutcome, HarnessError>, SessionError> {
-    let busy = ctx.live.run.is_some();
-    if busy && matches!(payload.when_busy, WhenBusy::Reject) {
-        return Ok(Err(HarnessError::ConversationBusy {
-            conversation_id: ctx.conversation_id,
-        }));
-    }
-    if !busy && matches!(payload.when_idle, WhenIdle::Reject) {
-        return Ok(Err(HarnessError::ConversationIdle {
-            conversation_id: ctx.conversation_id,
-        }));
-    }
-    let sub_id = w.alloc_submission_id()?;
-    if !busy && ctx.inbox.items.is_empty() {
-        let eid = append_user_input_entry(
-            w,
-            ctx.conversation_id,
-            &payload.content,
-            payload.entry_kind,
-            payload.entry_data,
-            None,
-        )?;
-        w.upsert_submission(SubmissionRecord {
-            id: sub_id,
-            conversation_id: ctx.conversation_id,
-            request_id: payload.request_id,
-            kind: "input".to_owned(),
-            status: SubmissionStatus::Placed,
-            data: submission_data(payload.notify.as_ref()),
-        })?;
-        let gen_id = start_run_in_tx(w, ctx, vec![sub_id], Some(eid))?;
-        return Ok(Ok(SubmitOutcome {
-            submission_id: sub_id,
-            status: SubmissionStatus::Placed,
-            deduplicated: false,
-            entry_id: Some(eid),
-            run_task_id: Some(gen_id),
-        }));
-    }
-
-    let sub = SubmissionRecord {
-        id: sub_id,
-        conversation_id: ctx.conversation_id,
-        request_id: payload.request_id,
-        kind: "input".to_owned(),
-        status: SubmissionStatus::Queued,
-        data: submission_data(payload.notify.as_ref()),
-    };
-    w.upsert_submission(sub.clone())?;
-    let item = match payload.when_busy {
-        WhenBusy::Steer => InboxItem::Steer {
-            id: sub_id,
-            content: payload.content,
-            entry_kind: payload.entry_kind,
-            entry_data: payload.entry_data,
-            on_abort: payload.on_abort,
-        },
-        WhenBusy::FollowUp | WhenBusy::Reject => InboxItem::FollowUp {
-            id: sub_id,
-            content: payload.content,
-            entry_kind: payload.entry_kind,
-            entry_data: payload.entry_data,
-            on_abort: payload.on_abort,
-        },
-    };
-    ctx.inbox.items.push(item);
-
-    if !busy {
-        let (applied, run_id) = drain_idle_inbox(w, ctx, sub)?;
-        let status = if applied.placed_user_ids.contains(&sub_id) {
-            SubmissionStatus::Placed
-        } else {
-            SubmissionStatus::Queued
-        };
-        return Ok(Ok(SubmitOutcome {
-            submission_id: sub_id,
-            status,
-            deduplicated: false,
-            entry_id: applied.first_entry_id,
-            run_task_id: run_id,
-        }));
-    }
-
-    replace_doc_typed(w, ctx.conversation_id, &inbox_doc_spec(), ctx.inbox)?;
-    Ok(Ok(SubmitOutcome {
-        submission_id: sub_id,
-        status: SubmissionStatus::Queued,
-        deduplicated: false,
-        entry_id: None,
-        run_task_id: None,
-    }))
-}
-
-fn admit_write(
-    w: &mut WriteTx<'_>,
-    ctx: &mut AdmitContext<'_>,
-    draft: EntryDraft,
-    request_id: Option<String>,
-    notify: Option<&SubmissionNotify>,
-) -> Result<Result<SubmitOutcome, HarnessError>, SessionError> {
-    let busy = ctx.live.run.is_some();
-    let sub_id = w.alloc_submission_id()?;
-    let immediate_display = is_display_only_write(&draft) && !has_queued_reset(ctx.inbox);
-    let immediate_idle = !busy && ctx.inbox.items.is_empty();
-    let sub = SubmissionRecord {
-        id: sub_id,
-        conversation_id: ctx.conversation_id,
-        request_id,
-        kind: "write".to_owned(),
-        status: SubmissionStatus::Queued,
-        data: submission_data(notify),
-    };
-
-    if immediate_display || immediate_idle {
-        if is_stale_head_write(draft.head, *ctx.active_start) {
-            settle_submission(
-                w,
-                sub,
-                SubmissionStatus::Unanswered,
-                None,
-                Some("stale"),
-                ctx.now_ms,
-            )?;
-            return Ok(Ok(SubmitOutcome {
-                submission_id: sub_id,
-                status: SubmissionStatus::Unanswered,
-                deduplicated: false,
-                entry_id: None,
-                run_task_id: None,
-            }));
-        }
-        let eid = w.append_entry(ctx.conversation_id, draft)?;
-        settle_submission(w, sub, SubmissionStatus::Done, Some(eid), None, ctx.now_ms)?;
-        return Ok(Ok(SubmitOutcome {
-            submission_id: sub_id,
-            status: SubmissionStatus::Done,
-            deduplicated: false,
-            entry_id: Some(eid),
-            run_task_id: None,
-        }));
-    }
-
-    w.upsert_submission(sub.clone())?;
-    ctx.inbox.items.push(InboxItem::Write {
-        id: sub_id,
-        entry: encode_entry_draft(&draft),
-    });
-
-    if !busy {
-        let (applied, run_task_id) = drain_idle_inbox(w, ctx, sub)?;
-        return Ok(Ok(SubmitOutcome {
-            submission_id: sub_id,
-            status: SubmissionStatus::Done,
-            deduplicated: false,
-            entry_id: applied.first_entry_id,
-            run_task_id,
-        }));
-    }
-
-    replace_doc_typed(w, ctx.conversation_id, &inbox_doc_spec(), ctx.inbox)?;
-    Ok(Ok(SubmitOutcome {
-        submission_id: sub_id,
-        status: SubmissionStatus::Queued,
-        deduplicated: false,
-        entry_id: None,
-        run_task_id: None,
     }))
 }

@@ -120,20 +120,25 @@ fn handle_storage_outcome(
             }
         }
         CommitOutcome::Refused { stored, refused } => {
+            let mut requeue = Vec::new();
             for (idx, item) in items.into_iter().enumerate() {
                 if idx < stored
                     && let Some(seq) = receipt_for(idx)
                 {
                     publish_single(&mut guard, item, seq);
                 } else if idx == stored {
+                    let _removed = guard.in_flight_keys.remove(&item.batch_id);
+                    guard.doc_cache.clear();
                     let _sent = item
                         .done_tx
                         .send(Err(SessionError::Refused(refused.clone())));
                 } else {
-                    let _sent = item.done_tx.send(Err(SessionError::SessionFailed));
+                    requeue.push(item);
                 }
             }
-            fail_remaining_queue(&mut guard, refused.to_string());
+            for item in requeue.into_iter().rev() {
+                guard.pending_batches.push_front(item);
+            }
         }
     }
 

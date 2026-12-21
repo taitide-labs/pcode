@@ -1,25 +1,28 @@
-//! Shared durable helpers for reading/writing built-in Harness documents, visible transcripts,
-//! submission settlement + `pi.submission-settled` notification, and usage accounting.
+//! Atomic in-transaction document RMW helpers (`pcode-delta` fine-grained key diffs, zero lost
+//! updates), visible transcript loading, submission settlement, and usage accounting.
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_domain::{
-    DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_USER, InboxState, LiveState,
-    TASK_GENERATION, UsageCounters, UsageState, agent_doc_spec, inbox_doc_spec, live_doc_spec,
-    provider_doc_spec, submission_settled_signal_spec, usage_doc_spec,
+    DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_USER, GenerationCheckpoint,
+    InboxState, LiveState, ModelMessage, TASK_GENERATION, UsageCounters, UsageState,
+    agent_doc_spec, inbox_doc_spec, live_doc_spec, provider_doc_spec,
+    submission_settled_signal_spec, usage_doc_spec,
 };
 use pcode_harness_public::{AgentState, SubmissionNotify};
 use pcode_session::{
     ConversationDocPolicy, ConversationId, DocumentAddress, DocumentScope, DocumentScopeKey,
     DocumentSpec, EntryDraft, EntryId, EntryQuery, EntryRecord, LatestForkPolicy,
-    RewindableForkPolicy, ScanOrder, Session, SessionError, SubmissionRecord, SubmissionStatus,
-    TaskCreateOptions, TaskId, TaskOwnership, WriteTx, visible_entries,
+    RewindableForkPolicy, ScanOrder, Session, SessionError, SubmissionId, SubmissionRecord,
+    SubmissionStatus, TaskCreateOptions, TaskId, TaskOwnership, WriteTx, visible_entries,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> DocumentAddress {
+/// Builds the canonical conversation-scoped [`DocumentAddress`].
+#[must_use]
+pub fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> DocumentAddress {
     DocumentAddress {
         kind: kind.to_owned(),
         scope: DocumentScopeKey::Conversation(conversation_id),
@@ -27,6 +30,7 @@ pub(crate) fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> Docu
     }
 }
 
+/// Creates the 5 built-in documents for a new or forked conversation.
 pub(crate) fn create_builtin_docs_for_new_conversation(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
@@ -65,6 +69,7 @@ pub(crate) fn create_builtin_docs_for_new_conversation(
     Ok(())
 }
 
+/// Reads a published typed snapshot outside a transaction (for read-only queries and off-line prep).
 pub(crate) async fn read_doc_typed<T: DeserializeOwned + Default>(
     session: &Session,
     conversation_id: ConversationId,
@@ -81,7 +86,23 @@ pub(crate) async fn read_doc_typed<T: DeserializeOwned + Default>(
     })
 }
 
-pub(crate) fn replace_doc_typed<T: Serialize>(
+/// Reads the latest candidate typed document directly inside [`WriteTx`] (immune to lost updates).
+pub(crate) fn read_candidate_doc_typed<T: DeserializeOwned + Default>(
+    w: &WriteTx<'_>,
+    conversation_id: ConversationId,
+    kind: &str,
+) -> Result<T, SessionError> {
+    let addr = conv_doc_addr(conversation_id, kind);
+    let Some(obj) = w.read_candidate_doc(&addr)? else {
+        return Ok(T::default());
+    };
+    serde_json::from_value(JsonValue::Object(obj)).map_err(|err| SessionError::InvalidTaskState {
+        detail: format!("failed to decode candidate `{kind}`: {err}"),
+    })
+}
+
+/// Writes `value` into `spec` using fine-grained top-level key diffs (`pcode-delta` Set/Delete ops).
+pub(crate) fn write_doc_diff<T: Serialize>(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
     spec: &DocumentSpec,
@@ -107,6 +128,41 @@ pub(crate) fn replace_doc_typed<T: Serialize>(
     })
 }
 
+/// Atomically reads the latest candidate `spec` document inside [`WriteTx`], mutates it via `f`,
+/// and commits only the changed keys via `pcode-delta`.
+pub(crate) fn mutate_doc_in_tx<T, R, F>(
+    w: &mut WriteTx<'_>,
+    conversation_id: ConversationId,
+    spec: &DocumentSpec,
+    f: F,
+) -> Result<R, SessionError>
+where
+    T: DeserializeOwned + Serialize + Default,
+    F: FnOnce(&mut T) -> Result<R, SessionError>,
+{
+    let mut state: T = read_candidate_doc_typed(w, conversation_id, &spec.kind)?;
+    let out = f(&mut state)?;
+    write_doc_diff(w, conversation_id, spec, &state)?;
+    Ok(out)
+}
+
+/// Loads all candidate submissions referenced by `ids` directly inside [`WriteTx`].
+pub(crate) fn load_candidate_submissions(
+    w: &WriteTx<'_>,
+    ids: impl IntoIterator<Item = SubmissionId>,
+) -> Result<BTreeMap<SubmissionId, SubmissionRecord>, SessionError> {
+    let mut map = BTreeMap::new();
+    for id in ids {
+        if !map.contains_key(&id)
+            && let Some(sub) = w.read_candidate_submission(id)?
+        {
+            map.insert(id, sub);
+        }
+    }
+    Ok(map)
+}
+
+/// Loads all visible transcript entries for `conversation_id` across its fork chain.
 pub(crate) async fn load_visible_entries(
     session: &Session,
     conversation_id: ConversationId,
@@ -159,6 +215,8 @@ pub(crate) async fn load_visible_entries(
     Ok(vis)
 }
 
+/// Finds the newest active range head marker across visible entries.
+#[must_use]
 pub(crate) fn active_range_start_from_visible(visible: &[EntryRecord]) -> Option<EntryId> {
     visible.iter().rev().find_map(|e| e.head)
 }
@@ -168,6 +226,7 @@ pub(crate) fn extract_notify(data: &JsonValue) -> Option<SubmissionNotify> {
         .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
+/// Settles one submission record and atomically delivers `pi.submission-settled` if `notify` is set.
 pub(crate) fn settle_submission(
     w: &mut WriteTx<'_>,
     mut record: SubmissionRecord,
@@ -203,6 +262,7 @@ pub(crate) fn settle_submission(
     Ok(())
 }
 
+/// Appends a strongly-typed user input entry to `conversation_id`.
 pub(crate) fn append_user_input_entry(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
@@ -211,11 +271,14 @@ pub(crate) fn append_user_input_entry(
     entry_data: Option<JsonValue>,
     by_task_id: Option<TaskId>,
 ) -> Result<EntryId, SessionError> {
+    let msg = ModelMessage::User {
+        content: content.to_owned(),
+    };
     w.append_entry(
         conversation_id,
         EntryDraft {
             kind: entry_kind.unwrap_or_else(|| ENTRY_USER.to_owned()),
-            model: Some(vec![json!({ "role": "user", "content": content })]),
+            model: Some(vec![msg.to_json()]),
             data: entry_data,
             head: None,
             edits: Vec::new(),
@@ -224,15 +287,23 @@ pub(crate) fn append_user_input_entry(
     )
 }
 
+/// Spawns a new conversation-owned `pi.generation` v3 task starting at `GenerationCheckpoint::Prepare`.
 pub(crate) fn spawn_generation_task(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
 ) -> Result<TaskId, SessionError> {
+    let cp = GenerationCheckpoint::Prepare {
+        attempt: 0,
+        compacted: None,
+        overflow: None,
+        threshold: false,
+    }
+    .to_json()?;
     w.create_task(
         TASK_GENERATION,
         3,
         json!({}),
-        json!({ "phase": "prepare", "attempt": 0 }),
+        cp,
         &TaskCreateOptions {
             ownership: TaskOwnership::Conversation,
             conversation_id,
@@ -242,23 +313,27 @@ pub(crate) fn spawn_generation_task(
     )
 }
 
-pub(crate) fn record_model_usage(
+/// Atomically increments `pi.usage` inside [`WriteTx`] without clobbering concurrent turns.
+pub(crate) fn record_model_usage_in_tx(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
-    usage: &mut UsageState,
     model_key: &str,
     input_tokens: u64,
     output_tokens: u64,
 ) -> Result<(), SessionError> {
-    let entry = usage.models.entry(model_key.to_owned()).or_default();
-    entry.add_assign(UsageCounters {
-        input_tokens,
-        output_tokens,
-        calls: 1,
-    });
-    replace_doc_typed(w, conversation_id, &usage_doc_spec(), usage)
+    let key = model_key.to_owned();
+    mutate_doc_in_tx::<UsageState, _, _>(w, conversation_id, &usage_doc_spec(), move |usage| {
+        let entry = usage.models.entry(key).or_default();
+        entry.add_assign(UsageCounters {
+            input_tokens,
+            output_tokens,
+            calls: 1,
+        });
+        Ok(())
+    })
 }
 
+/// Reads all 5 built-in documents into a map for [`pcode_harness_public::ConversationView`].
 pub(crate) async fn read_builtin_docs_map(
     session: &Session,
     conversation_id: ConversationId,
@@ -273,19 +348,12 @@ pub(crate) async fn read_builtin_docs_map(
     Ok(docs)
 }
 
-pub(crate) fn parse_doc_or_default<T: DeserializeOwned + Default>(
-    doc: Option<&pcode_session::StoredDocument>,
-) -> T {
-    doc.and_then(|d| serde_json::from_value(JsonValue::Object(d.value.clone())).ok())
-        .unwrap_or_default()
-}
-
-pub(crate) fn read_live_and_inbox(
-    live_doc: Option<&pcode_session::StoredDocument>,
-    inbox_doc: Option<&pcode_session::StoredDocument>,
-) -> (LiveState, InboxState) {
-    (
-        parse_doc_or_default(live_doc),
-        parse_doc_or_default(inbox_doc),
-    )
+/// Reads candidate `(LiveState, InboxState)` inside [`WriteTx`].
+pub(crate) fn read_candidate_live_and_inbox(
+    w: &WriteTx<'_>,
+    conversation_id: ConversationId,
+) -> Result<(LiveState, InboxState), SessionError> {
+    let live: LiveState = read_candidate_doc_typed(w, conversation_id, DOC_LIVE)?;
+    let inbox: InboxState = read_candidate_doc_typed(w, conversation_id, DOC_INBOX)?;
+    Ok((live, inbox))
 }

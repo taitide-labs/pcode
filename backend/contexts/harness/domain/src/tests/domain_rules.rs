@@ -1,214 +1,365 @@
-//! Intent-driven tests for Harness pure domain rules (`harness:INV-02, INV-05, INV-06, INV-07`).
+//! Pure domain unit tests for Harness inbox boundaries, prompt diff, compaction cut, checkpoints, and messages.
 
 use crate::{
-    BoundaryKind, InboxState, compute_system_prompt_diff, estimate_message_tokens,
-    has_queued_reset, is_display_only_write, is_stale_head_write, select_boundary,
-    select_compaction_range, withdraw_on_abort,
+    AssistantStopReason, BoundaryKind, CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_TOOL_RESULT,
+    ENTRY_USER, GenerationCheckpoint, InboxState, ModelMessage, ModelToolCall, ToolCheckpoint,
+    compute_system_prompt_diff, is_display_only_write, is_stale_head_write, messages_before_cut,
+    select_boundary, select_compaction_range, should_trigger_threshold_compaction,
+    withdraw_on_abort,
 };
-use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode};
+use pcode_delta::{JsonObject, JsonValue};
+use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, RetrySettings};
 use pcode_session::{
-    ContextEdit, DerivedContext, EntryContribution, EntryDraft, EntryHead, EntryId, SubmissionId,
+    ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId, TaskId,
+    derive_context,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
-
-fn eid(raw: u64) -> EntryId {
-    EntryId::new(raw).unwrap_or_else(|| unreachable!())
-}
 
 fn sid(raw: u64) -> SubmissionId {
     SubmissionId::new(raw).unwrap_or_else(|| unreachable!())
 }
 
-#[test]
-fn display_only_write_and_queued_reset_rules() {
-    let display_only = EntryDraft {
-        kind: "app.note".to_owned(),
-        model: None,
-        data: Some(json!({"info": "hi"})),
+fn eid(raw: u64) -> EntryId {
+    EntryId::new(raw).unwrap_or_else(|| unreachable!())
+}
+
+fn cid(raw: u64) -> ConversationId {
+    ConversationId::new(raw).unwrap_or_else(|| unreachable!())
+}
+
+fn tid(raw: u64) -> TaskId {
+    TaskId::new(raw).unwrap_or_else(|| unreachable!())
+}
+
+fn make_entry(id: u64, kind: &str, msg: &ModelMessage) -> EntryRecord {
+    EntryRecord {
+        id: eid(id),
+        conversation_id: cid(1),
+        kind: kind.to_owned(),
+        model: Some(vec![msg.to_json()]),
+        data: None,
         head: None,
         edits: Vec::new(),
         by_task_id: None,
-    };
-    assert!(is_display_only_write(&display_only));
-
-    let with_empty_model = EntryDraft {
-        model: Some(Vec::new()),
-        ..display_only.clone()
-    };
-    assert!(!is_display_only_write(&with_empty_model));
-
-    let with_head = EntryDraft {
-        head: Some(EntryHead::SelfEntry),
-        ..display_only.clone()
-    };
-    assert!(!is_display_only_write(&with_head));
-
-    let with_edit = EntryDraft {
-        edits: vec![ContextEdit::Omit { target: eid(1) }],
-        ..display_only
-    };
-    assert!(!is_display_only_write(&with_edit));
-
-    let inbox_with_reset = InboxState {
-        items: vec![InboxItem::Write {
-            id: sid(1),
-            entry: json!({"kind": "pi.reset", "head": "self"})
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-        }],
-    };
-    assert!(has_queued_reset(&inbox_with_reset));
-    assert!(!has_queued_reset(&InboxState::default()));
+    }
 }
 
 #[test]
-fn boundary_selection_stale_head_and_abort_withdrawal() {
+fn checkpoints_and_model_messages_roundtrip_strictly() {
+    let gen_cp = GenerationCheckpoint::Tools {
+        assistant: eid(42),
+        tools: vec![tid(10)],
+        pending: vec!["c2".to_owned()],
+        offered_tools: vec!["read".to_owned()],
+    };
+    let encoded = gen_cp.to_json();
+    assert!(encoded.is_ok());
+    if let Ok(val) = encoded {
+        assert_eq!(val.get("phase").and_then(JsonValue::as_str), Some("tools"));
+        assert_eq!(GenerationCheckpoint::from_json(&val), Ok(gen_cp));
+    }
+
+    let tool_cp = ToolCheckpoint::Call;
+    if let Ok(val) = tool_cp.to_json() {
+        assert_eq!(ToolCheckpoint::from_json(&val), Ok(tool_cp));
+    }
+
+    let comp_cp = CompactionCheckpoint::Summarize {
+        tail: eid(99),
+        first_kept: eid(50),
+        attempt: 1,
+    };
+    if let Ok(val) = comp_cp.to_json() {
+        assert_eq!(CompactionCheckpoint::from_json(&val), Ok(comp_cp));
+    }
+
+    let msg = ModelMessage::Assistant {
+        stop_reason: AssistantStopReason::ToolUse,
+        content: String::new(),
+        tool_calls: vec![ModelToolCall {
+            id: "call_1".to_owned(),
+            name: "read".to_owned(),
+            arguments: JsonObject::new(),
+        }],
+    };
+    assert_eq!(ModelMessage::from_json(&msg.to_json()), Some(msg));
+}
+
+#[test]
+fn retry_settings_exponential_backoff_caps_at_max() {
+    let policy = RetrySettings {
+        max_retries: 4,
+        base_delay_ms: 1_000,
+        max_delay_ms: 5_000,
+    };
+    assert_eq!(policy.delay_ms(0), 1_000);
+    assert_eq!(policy.delay_ms(1), 2_000);
+    assert_eq!(policy.delay_ms(2), 4_000);
+    assert_eq!(policy.delay_ms(3), 5_000);
+    assert_eq!(policy.delay_ms(20), 5_000);
+}
+
+#[test]
+fn post_tools_boundary_selects_writes_and_steers_leaving_follow_ups() {
     let inbox = InboxState {
         items: vec![
-            InboxItem::Steer {
+            InboxItem::Write {
                 id: sid(1),
-                content: "s1".to_owned(),
+                entry: JsonObject::new(),
+            },
+            InboxItem::FollowUp {
+                id: sid(2),
+                content: "later".to_owned(),
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Withdraw,
             },
-            InboxItem::Write {
-                id: sid(2),
-                entry: json!({"kind": "app.log", "data": {"x": 1}})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-            },
             InboxItem::Steer {
                 id: sid(3),
-                content: "s2".to_owned(),
+                content: "first steer".to_owned(),
+                entry_kind: None,
+                entry_data: None,
+                on_abort: OnAbortPolicy::Withdraw,
+            },
+            InboxItem::Steer {
+                id: sid(4),
+                content: "second steer".to_owned(),
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Keep,
             },
-            InboxItem::FollowUp {
-                id: sid(4),
-                content: "f1".to_owned(),
-                entry_kind: None,
-                entry_data: None,
-                on_abort: OnAbortPolicy::Withdraw,
-            },
         ],
     };
 
-    let post_tools = select_boundary(
+    let sel_one = select_boundary(
         &inbox,
         BoundaryKind::PostTools,
         QueueMode::OneAtATime,
         QueueMode::OneAtATime,
     );
-    assert_eq!(post_tools.writes.len(), 1);
-    assert_eq!(post_tools.user_items.len(), 1);
+    assert_eq!(sel_one.writes.len(), 1);
+    assert_eq!(sel_one.user_items.len(), 1);
     assert_eq!(
-        post_tools.user_items.first().map(InboxItem::submission_id),
-        Some(sid(1))
+        sel_one.user_items.first().map(InboxItem::submission_id),
+        Some(sid(3))
     );
-    assert_eq!(post_tools.remaining.len(), 2);
-    assert!(!post_tools.selected_reset);
+    assert_eq!(sel_one.remaining.len(), 2);
 
-    let final_all = select_boundary(&inbox, BoundaryKind::Final, QueueMode::All, QueueMode::All);
-    assert_eq!(final_all.writes.len(), 1);
-    assert_eq!(final_all.user_items.len(), 3);
-    assert!(final_all.remaining.is_empty());
-
-    let (withdrawn, retained) = withdraw_on_abort(&inbox);
-    let withdrawn_ids: Vec<SubmissionId> = withdrawn.iter().map(InboxItem::submission_id).collect();
-    let retained_ids: Vec<SubmissionId> = retained.iter().map(InboxItem::submission_id).collect();
-    assert_eq!(withdrawn_ids, vec![sid(1), sid(4)]);
-    assert_eq!(retained_ids, vec![sid(2), sid(3)]);
-
-    assert!(!is_stale_head_write(
-        Some(EntryHead::SelfEntry),
-        Some(eid(10))
-    ));
-    assert!(is_stale_head_write(
-        Some(EntryHead::Entry(eid(5))),
-        Some(eid(10))
-    ));
-    assert!(!is_stale_head_write(
-        Some(EntryHead::Entry(eid(10))),
-        Some(eid(10))
-    ));
-    assert!(!is_stale_head_write(None, Some(eid(10))));
+    let sel_all = select_boundary(
+        &inbox,
+        BoundaryKind::PostTools,
+        QueueMode::All,
+        QueueMode::OneAtATime,
+    );
+    assert_eq!(sel_all.user_items.len(), 2);
+    assert_eq!(sel_all.remaining.len(), 1);
+    assert_eq!(
+        sel_all.remaining.first().map(InboxItem::submission_id),
+        Some(sid(2))
+    );
 }
 
 #[test]
-fn system_prompt_diff_preserves_cache_stability() {
-    let mut prev_sec = BTreeMap::new();
-    prev_sec.insert("base".to_owned(), "You are PCode.".to_owned());
-    prev_sec.insert("old".to_owned(), "drop me".to_owned());
-
-    let mut prev_tools = BTreeMap::new();
-    prev_tools.insert("read".to_owned(), json!({"name": "read", "version": 1}));
-
-    let same = compute_system_prompt_diff(&prev_sec, &prev_sec, &prev_tools, &prev_tools);
-    assert!(same.is_empty());
-
-    let mut next_sec = BTreeMap::new();
-    next_sec.insert("base".to_owned(), "You are PCode.".to_owned());
-    next_sec.insert("cwd".to_owned(), "/repo".to_owned());
-
-    let mut next_tools = BTreeMap::new();
-    next_tools.insert("read".to_owned(), json!({"name": "read", "version": 2}));
-
-    let diff = compute_system_prompt_diff(&prev_sec, &next_sec, &prev_tools, &next_tools);
-    assert!(!diff.is_empty());
-    assert_eq!(
-        diff.set_sections.get("cwd").map(String::as_str),
-        Some("/repo")
-    );
-    assert!(!diff.set_sections.contains_key("base"));
-    assert_eq!(diff.removed_sections, vec!["old".to_owned()]);
-    assert!(diff.set_tools.contains_key("read"));
-}
-
-#[test]
-fn compaction_range_selection_never_splits_assistant_from_tool_results() {
-    let big_result = "x".repeat(400);
-    let m1 = json!({"role": "user", "content": "first question with enough content to summarize"});
-    let m2 = json!({"role": "assistant", "stopReason": "toolUse", "toolCalls": [{"id": "c1", "name": "read"}]});
-    let m3 = json!({"role": "toolResult", "toolCallId": "c1", "toolName": "read", "content": big_result, "isError": false});
-    let m4 = json!({"role": "assistant", "stopReason": "stop", "content": "final short reply"});
-
-    assert!(estimate_message_tokens(&m3) >= 100);
-
-    let ctx = DerivedContext {
-        head: None,
-        messages: vec![m1.clone(), m2.clone(), m3.clone(), m4.clone()],
-        contributions: vec![
-            EntryContribution {
-                entry_id: eid(1),
-                messages: vec![m1],
+fn final_boundary_drains_steers_before_follow_ups() {
+    let inbox = InboxState {
+        items: vec![
+            InboxItem::FollowUp {
+                id: sid(1),
+                content: "f1".to_owned(),
+                entry_kind: None,
+                entry_data: None,
+                on_abort: OnAbortPolicy::Withdraw,
             },
-            EntryContribution {
-                entry_id: eid(2),
-                messages: vec![m2],
-            },
-            EntryContribution {
-                entry_id: eid(3),
-                messages: vec![m3],
-            },
-            EntryContribution {
-                entry_id: eid(4),
-                messages: vec![m4],
+            InboxItem::Steer {
+                id: sid(2),
+                content: "s1".to_owned(),
+                entry_kind: None,
+                entry_data: None,
+                on_abort: OnAbortPolicy::Withdraw,
             },
         ],
     };
+    let sel = select_boundary(
+        &inbox,
+        BoundaryKind::Final,
+        QueueMode::OneAtATime,
+        QueueMode::OneAtATime,
+    );
+    assert_eq!(sel.user_items.len(), 2);
+    assert_eq!(
+        sel.user_items.first().map(InboxItem::submission_id),
+        Some(sid(1))
+    );
+    assert_eq!(
+        sel.user_items.get(1).map(InboxItem::submission_id),
+        Some(sid(2))
+    );
+    assert!(sel.remaining.is_empty());
+}
 
-    assert_eq!(select_compaction_range(&ctx, 10_000), None);
+#[test]
+fn abort_withdrawal_preserves_writes_and_keep_inputs() {
+    let inbox = InboxState {
+        items: vec![
+            InboxItem::Write {
+                id: sid(1),
+                entry: JsonObject::new(),
+            },
+            InboxItem::Steer {
+                id: sid(2),
+                content: "drop me".to_owned(),
+                entry_kind: None,
+                entry_data: None,
+                on_abort: OnAbortPolicy::Withdraw,
+            },
+            InboxItem::FollowUp {
+                id: sid(3),
+                content: "keep me".to_owned(),
+                entry_kind: None,
+                entry_data: None,
+                on_abort: OnAbortPolicy::Keep,
+            },
+        ],
+    };
+    let (withdrawn, retained) = withdraw_on_abort(&inbox);
+    assert_eq!(withdrawn.len(), 1);
+    assert_eq!(
+        withdrawn.first().map(InboxItem::submission_id),
+        Some(sid(2))
+    );
+    assert_eq!(retained.len(), 2);
+}
 
-    let selected = select_compaction_range(&ctx, 50);
-    assert!(selected.is_some());
-    if let Some(sel) = selected {
-        assert_eq!(sel.tail, eid(4));
-        assert_eq!(sel.first_kept, eid(4));
-        assert_eq!(sel.messages_to_summarize.len(), 3);
+#[test]
+fn display_only_write_and_stale_head_checks() {
+    let display_draft = EntryDraft {
+        kind: "app.note".to_owned(),
+        model: None,
+        data: Some(json!({"note": "hi"})),
+        head: None,
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    assert!(is_display_only_write(&display_draft));
+
+    let model_draft = EntryDraft {
+        kind: ENTRY_USER.to_owned(),
+        model: Some(vec![
+            ModelMessage::User {
+                content: "hi".to_owned(),
+            }
+            .to_json(),
+        ]),
+        data: None,
+        head: None,
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    assert!(!is_display_only_write(&model_draft));
+
+    assert!(is_stale_head_write(
+        Some(EntryHead::Entry(eid(5))),
+        Some(eid(8))
+    ));
+    assert!(!is_stale_head_write(
+        Some(EntryHead::Entry(eid(8))),
+        Some(eid(8))
+    ));
+    assert!(!is_stale_head_write(
+        Some(EntryHead::SelfEntry),
+        Some(eid(100))
+    ));
+}
+
+#[test]
+fn prompt_diff_tracks_changes_and_omits_unchanged_sections() {
+    let mut prev_s = BTreeMap::new();
+    prev_s.insert("base".to_owned(), "v1".to_owned());
+    prev_s.insert("old".to_owned(), "bye".to_owned());
+    let mut next_s = BTreeMap::new();
+    next_s.insert("base".to_owned(), "v1".to_owned());
+    next_s.insert("new".to_owned(), "hello".to_owned());
+
+    let diff = compute_system_prompt_diff(&prev_s, &next_s, &BTreeMap::new(), &BTreeMap::new());
+    assert!(!diff.is_empty());
+    assert_eq!(diff.set_sections.len(), 1);
+    assert_eq!(
+        diff.set_sections.get("new").map(String::as_str),
+        Some("hello")
+    );
+    assert_eq!(diff.removed_sections, vec!["old".to_owned()]);
+
+    let empty = compute_system_prompt_diff(&next_s, &next_s, &BTreeMap::new(), &BTreeMap::new());
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn compaction_never_cuts_between_assistant_and_tool_result_and_supports_o1_reextract() {
+    let entries = vec![
+        make_entry(
+            1,
+            ENTRY_USER,
+            &ModelMessage::User {
+                content: "A".repeat(400),
+            },
+        ),
+        make_entry(
+            2,
+            ENTRY_ASSISTANT,
+            &ModelMessage::Assistant {
+                stop_reason: AssistantStopReason::ToolUse,
+                content: "calling".to_owned(),
+                tool_calls: vec![ModelToolCall {
+                    id: "c1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: JsonObject::new(),
+                }],
+            },
+        ),
+        make_entry(
+            3,
+            ENTRY_USER,
+            &ModelMessage::User {
+                content: "interleaved steer".to_owned(),
+            },
+        ),
+        make_entry(
+            4,
+            ENTRY_TOOL_RESULT,
+            &ModelMessage::ToolResult {
+                call_id: "c1".to_owned(),
+                tool_name: "read".to_owned(),
+                content: "B".repeat(200),
+                is_error: false,
+            },
+        ),
+        make_entry(
+            5,
+            ENTRY_ASSISTANT,
+            &ModelMessage::Assistant {
+                stop_reason: AssistantStopReason::Stop,
+                content: "done".to_owned(),
+                tool_calls: Vec::new(),
+            },
+        ),
+    ];
+
+    let ctx = derive_context(&entries);
+    let sel = select_compaction_range(&ctx, 60);
+    assert!(sel.is_some());
+    if let Some(s) = sel {
+        assert_ne!(s.first_kept, eid(4));
+        assert_eq!(s.first_kept, eid(3));
+        assert_eq!(
+            messages_before_cut(&ctx, s.first_kept),
+            s.messages_to_summarize
+        );
     }
+    assert!(should_trigger_threshold_compaction(&ctx, 60, Some(50)));
+    assert!(!should_trigger_threshold_compaction(
+        &ctx,
+        60,
+        Some(100_000)
+    ));
 }

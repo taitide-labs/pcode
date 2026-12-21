@@ -1,44 +1,58 @@
-//! Durable `pi.live` run-control/progress state and `pi.usage` spend ledger models (`spec.md §8.2, §8.6`).
+//! Typed state models for `pi.live`, `pi.provider`, and `pi.usage` built-in documents (`spec.md §8.2, §8.6`).
 
-use pcode_delta::JsonValue;
+use pcode_harness_public::{CompactionReason, RunFailureReason};
 use pcode_session::{EntryId, SubmissionId, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Active run control block stored inside `pi.live.run` (`spec.md §6, §8.2`).
+/// Active run control record inside `pi.live.run` (`spec.md §8.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunState {
-    /// Generation task currently responsible for settling `inputs`.
+    /// Current `pi.generation` task responsible for settling `inputs`.
     pub task_id: TaskId,
-    /// Placed input/continue submission IDs owned by this run.
+    /// Placed user submissions that will settle when this run ends.
+    #[serde(default)]
     pub inputs: Vec<SubmissionId>,
-    /// Number of tool-calling turns executed so far in this run.
+    /// Tool rounds completed so far in this run (bounded by `max_turns`).
+    #[serde(default)]
     pub turns: u32,
-    /// First entry ID created for this run, if any.
+    /// First entry placed for this run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_entry: Option<EntryId>,
-    /// Set while the run answered and waits for `onYield` tasks (`suspendable/spec.md §6`).
+    /// Answer entry awaiting `onYield` review tasks before settling `inputs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yield_answer: Option<EntryId>,
-    /// Set while the run answered and waits for `afterRun` tasks (`spec.md §6`).
+    /// True once inputs are settled and the run is only draining `afterRun` tasks.
     #[serde(default)]
     pub after_run: bool,
 }
 
-/// Live lifecycle status of one tool call slot inside `pi.live.tools` (`suspendable/spec.md §7`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Live streaming assistant message draft persisted via deferred commits (`spec.md §8.2`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveGenerationMessage {
+    /// Model reference currently streaming.
+    pub model: String,
+    /// Accumulated streaming text content so far.
+    #[serde(default)]
+    pub content: String,
+}
+
+/// Execution status of one tool slot in `pi.live.tools` (`spec.md §8.5`, `suspendable/spec.md §4.2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolSlotStatus {
-    /// Created and awaiting reservation.
+    /// Waiting to start.
+    #[default]
     Pending,
-    /// Currently executing.
+    /// Executing off the commit line.
     Running,
-    /// Parked sleeping at a gate or in `execute()`.
+    /// Parked in `Sleeping` (gate or tool sleep).
     Sleeping,
-    /// Parked waiting on child tasks.
+    /// Parked in `Waiting` on child tasks.
     Waiting,
-    /// Settled.
+    /// Finished and committed its `pi.toolResult` (or faulted/orphaned).
     Done,
 }
 
@@ -46,81 +60,155 @@ pub enum ToolSlotStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSlot {
-    /// Backing `pi.tool` task ID.
-    pub task_id: TaskId,
-    /// Model-assigned call ID.
+    /// Backing `pi.tool` task ID (`None` if not yet spawned in a sequential round).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    /// Model call ID.
     pub call_id: String,
-    /// Tool name.
+    /// Invoked tool name.
     pub tool_name: String,
-    /// Current slot lifecycle status.
-    pub status: ToolSlotStatus,
-    /// Streamed partial output text (cleared while parked).
+    /// Current slot status.
     #[serde(default)]
+    pub status: ToolSlotStatus,
+    /// True when the model called a tool name not offered in the turn's request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unoffered: bool,
+    /// Retained streaming output text (cleared while parked).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output: String,
-    /// Optional result entry ID once settled.
+    /// Committed `pi.toolResult` entry ID once finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_entry_id: Option<EntryId>,
 }
 
-/// Recorded run failure metadata shown until the next run starts (`spec.md §8.2`).
+/// Durable retry window recorded on a live compaction status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionRetry {
+    /// Timestamp when backoff started (epoch ms).
+    pub from: u64,
+    /// Timestamp when next attempt is due (epoch ms).
+    pub at: u64,
+    /// Transient error text from the previous attempt.
+    pub error: String,
+}
+
+/// Live presentation of one active `pi.compaction` task (`spec.md §8.7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionStatus {
+    /// Backing `pi.compaction` task ID.
+    pub task_id: TaskId,
+    /// What triggered this compaction.
+    pub trigger: CompactionReason,
+    /// True when a `pi.generation` task owns and waits on this compaction.
+    pub blocking: bool,
+    /// Current attempt counter (starts at 1).
+    pub attempt: u32,
+    /// Optional backoff window before the next attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<CompactionRetry>,
+}
+
+/// Summary of the most recent failed run (`spec.md §8.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunFailure {
-    /// Machine-readable reason (`model_error`, `interrupted`, `restart_limit`, `turn_limit`, etc.).
-    pub reason: String,
-    /// Optional diagnostic detail text.
+    /// Task that ended the failed run.
+    pub task_id: TaskId,
+    /// Placed inputs settled as `unanswered`.
+    #[serde(default)]
+    pub inputs: Vec<SubmissionId>,
+    /// Closed canonical failure reason.
+    pub reason: RunFailureReason,
+    /// Optional human-readable diagnostic detail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// First entry of the failed run (carried forward on `Continue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_entry: Option<EntryId>,
 }
 
-/// Recorded compaction failure metadata (`spec.md §8.7`).
+/// Summary of the most recent failed compaction (`spec.md §8.7`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionFailure {
-    /// Failure reason.
-    pub reason: String,
-    /// Diagnostic detail.
-    pub detail: String,
+    /// Failed compaction task ID.
+    pub task_id: TaskId,
+    /// What triggered the failed compaction.
+    pub trigger: CompactionReason,
+    /// Failure or orphan message.
+    pub error: String,
 }
 
-/// Full persisted shape of `pi.live` (`spec.md §8.2`).
+/// Strongly-typed `pi.live` document state (`spec.md §8.2`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveState {
-    /// Present iff the conversation is busy.
+    /// Active run control record (`None` when idle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunState>,
-    /// Streamed partial assistant message during an active model request.
+    /// Streaming assistant message draft (`None` when not actively generating).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation_message: Option<JsonValue>,
-    /// Tool call slots for the current tool round.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generation_message: Option<LiveGenerationMessage>,
+    /// Active tool round slots.
+    #[serde(default)]
     pub tools: Vec<ToolSlot>,
-    /// Active compaction task IDs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub compactions: Vec<TaskId>,
-    /// Last run failure, cleared when a subsequent run starts.
+    /// Live compaction tasks currently in flight.
+    #[serde(default)]
+    pub compactions: Vec<CompactionStatus>,
+    /// Most recent run failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_failure: Option<RunFailure>,
-    /// Last compaction failure.
+    /// Most recent compaction failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_failure: Option<CompactionFailure>,
 }
 
-/// Aggregated token counters for one model or tool (`spec.md §8.6`).
+impl LiveState {
+    /// Inserts or updates a live compaction entry by `status.task_id`.
+    pub fn upsert_compaction(&mut self, status: CompactionStatus) {
+        if let Some(existing) = self
+            .compactions
+            .iter_mut()
+            .find(|c| c.task_id == status.task_id)
+        {
+            *existing = status;
+        } else {
+            self.compactions.push(status);
+        }
+    }
+
+    /// Removes and returns a live compaction status by `task_id`.
+    pub fn remove_compaction(&mut self, task_id: TaskId) -> Option<CompactionStatus> {
+        let pos = self.compactions.iter().position(|c| c.task_id == task_id)?;
+        Some(self.compactions.remove(pos))
+    }
+}
+
+/// Strongly-typed `pi.provider` document state (`spec.md §8.3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderState {
+    /// Stable provider correlation/session ID reused across model turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// Cumulative token counters for one model (`spec.md §8.6`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageCounters {
-    /// Prompt / input tokens.
+    /// Cumulative input/prompt tokens.
     pub input_tokens: u64,
-    /// Completion / output tokens.
+    /// Cumulative output/completion tokens.
     pub output_tokens: u64,
-    /// Number of billed calls.
+    /// Cumulative completed requests.
     pub calls: u64,
 }
 
 impl UsageCounters {
-    /// Adds `other` counters saturating on overflow.
+    /// Adds `other` counters into `self` with saturating arithmetic.
     pub const fn add_assign(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
@@ -128,14 +216,11 @@ impl UsageCounters {
     }
 }
 
-/// Per-conversation spend ledger stored in `pi.usage` (`spec.md §8.6`).
+/// Strongly-typed `pi.usage` durable spend ledger (`spec.md §8.6`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageState {
-    /// Model spend keyed by `provider/model`.
+    /// Spend totals keyed by model reference string.
     #[serde(default)]
     pub models: BTreeMap<String, UsageCounters>,
-    /// Tool spend keyed by tool name.
-    #[serde(default)]
-    pub tools: BTreeMap<String, UsageCounters>,
 }

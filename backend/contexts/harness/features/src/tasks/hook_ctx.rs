@@ -3,6 +3,7 @@
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{ExtensionTaskRuntime, HookContext, ToolExecutionContext};
+use pcode_harness_domain::{LiveState, live_doc_spec};
 use pcode_harness_public::{
     AgentState, HarnessSettings, OnAbortPolicy, SubmissionNotify, SubmitDraft, WhenBusy, WhenIdle,
 };
@@ -13,6 +14,7 @@ use pcode_session::{
 use std::sync::Arc;
 
 use crate::commands;
+use crate::doc_ops::mutate_doc_in_tx;
 
 pub(crate) struct ScopedTaskContext<'a> {
     pub(crate) session: Arc<Session>,
@@ -86,6 +88,31 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
 
     fn checkpoint(&self) -> Option<&JsonValue> {
         self.checkpoint.as_ref()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.runtime.is_cancelled()
+    }
+
+    fn report_output<'a>(&'a self, chunk: String) -> BoxFuture<'a, Result<(), String>> {
+        let cid = self.runtime.conversation_id();
+        let tid = self.runtime.task_id();
+        let within_ms = self.settings.stream_persist_within_ms;
+        Box::pin(async move {
+            self.runtime
+                .commit_deferred(within_ms, move |w, _cur| {
+                    mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                        for slot in &mut live.tools {
+                            if slot.task_id == Some(tid) {
+                                slot.output.push_str(&chunk);
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .await
+                .map_err(|err| err.to_string())
+        })
     }
 
     fn create_owned_conversation<'a>(

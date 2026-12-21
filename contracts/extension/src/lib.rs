@@ -1,19 +1,19 @@
-//! Runtime-free versioned extension contract (`ADR-0004`) with zero dependency on `backend/*`.
+//! Pure versioned Extension Contract for zero-intrusion Harness extensions (`ADR-0004`).
 
 mod traits;
 mod types;
 
 pub use pcode_contracts_core::{
-    BoxFuture, ContractError, ConversationId, DocumentAddress, DocumentScopeKey, EntryId,
-    JoinPolicy, SignalKey, SignalMigrateFn, SignalSpec, SignalState, SignalValidateFn,
-    SubmissionId, TaskId, TaskOutcome, TaskOutcomeError, WakeReason,
+    BoxFuture, ConversationId, DocumentAddress, DocumentScopeKey, EntryId, JoinPolicy, SignalKey,
+    SignalSpec, SignalState, SubmissionId, TaskId, TaskOutcome, TaskOutcomeError, WakeReason,
 };
 pub use traits::{
     ExtensionBundle, ExtensionHooks, ExtensionTaskHandler, ExtensionTaskRuntime, HookContext,
     PromptSectionHandler, ToolExecutionContext, ToolHandler,
 };
 pub use types::{
-    AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeToolDecision, ExtensionMetadata,
-    ExtensionTaskStep, HookTaskRequest, PromptInput, ReplayPolicy, ToolControl, ToolDescriptor,
-    ToolExecutionOutput, ToolPark, YieldHookDecision,
+    AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeCompactDecision,
+    BeforeCompactInput, BeforeToolDecision, ExtensionMetadata, ExtensionTaskStep, HookTaskRequest,
+    PromptInput, ReplayPolicy, ToolControl, ToolDescriptor, ToolExecutionOutput, ToolPark,
+    YieldHookDecision,
 };

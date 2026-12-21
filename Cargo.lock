@@ -2404,6 +2404,16 @@ dependencies = [
 [[package]]
 name = "pcode-backend-runtime"
 version = "0.1.0"
+dependencies = [
+ "pcode-backend-core",
+ "pcode-backend-infra",
+ "pcode-extension",
+ "pcode-harness-adapters",
+ "pcode-harness-domain",
+ "pcode-harness-features",
+ "pcode-harness-public",
+ "pcode-session",
+]
 
 [[package]]
 name = "pcode-backend-transports"
@@ -2461,6 +2471,7 @@ name = "pcode-harness-domain"
 version = "0.1.0"
 dependencies = [
  "pcode-delta",
+ "pcode-extension",
  "pcode-harness-public",
  "pcode-session",
  "serde",
@@ -2479,6 +2490,7 @@ dependencies = [
  "pcode-session",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

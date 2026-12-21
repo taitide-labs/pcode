@@ -92,20 +92,31 @@ pub(super) async fn reconcile_on_open(
     cleanup_hook: Option<&Arc<dyn TaskCleanupHook>>,
 ) -> Result<(), SessionError> {
     let tasks = session.scan_all_tasks().await?;
-    let running_tasks: Vec<TaskRecord> = tasks
+    let live_tasks: Vec<TaskRecord> = tasks
         .into_iter()
-        .filter(|t| t.status == TaskStatus::Running)
+        .filter(|t| !matches!(t.status, TaskStatus::Completing | TaskStatus::Terminal))
         .collect();
 
-    if !running_tasks.is_empty() {
+    if !live_tasks.is_empty() {
         session
             .commit(CommitOptions::default(), async move |tx| {
                 tx.write(move |w| {
-                    for mut rec in running_tasks {
+                    for mut rec in live_tasks {
                         let mut env = TaskEnvelopeData::from_record(&rec)?;
+                        let mut dirty = false;
                         if let TaskEnvelopeState::Running { checkpoint, wake } = env.state {
                             env.state = TaskEnvelopeState::Pending { checkpoint, wake };
-                            rec.restarts = rec.restarts.saturating_add(1);
+                            if !env.abandon_on_restart {
+                                rec.restarts = rec.restarts.saturating_add(1);
+                            }
+                            dirty = true;
+                        }
+                        if env.abandon_on_restart && !rec.abort_requested {
+                            rec.abort_requested = true;
+                            env.abort_reason = Some(crate::AbortReason::Restart);
+                            dirty = true;
+                        }
+                        if dirty {
                             env.write_into(&mut rec)?;
                             w.upsert_task(rec)?;
                         }
@@ -186,16 +197,16 @@ pub(super) async fn reconcile_graph(
                 }
 
                 let updated_tasks = w.collect_candidate_tasks()?;
-                for rec in updated_tasks {
+                for rec in &updated_tasks {
                     if rec.status != TaskStatus::Completing {
                         continue;
                     }
-                    if has_live_ordinary_owned_work(rec.id, &tasks, &convs) {
+                    if has_live_ordinary_owned_work(rec.id, &updated_tasks, &convs) {
                         continue;
                     }
-                    let env = TaskEnvelopeData::from_record(&rec)?;
+                    let env = TaskEnvelopeData::from_record(rec)?;
                     if let TaskEnvelopeState::Completing { outcome } = env.state {
-                        write_scheduler_outcome(w, rec, outcome, now_ms, hook.as_ref())?;
+                        write_scheduler_outcome(w, rec.clone(), outcome, now_ms, hook.as_ref())?;
                         changed = true;
                     }
                 }
