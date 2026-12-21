@@ -512,7 +512,52 @@ impl Session {
         &self.inner.options.clock
     }
 
-    pub(crate) async fn scan_all_tasks(&self) -> Result<Vec<crate::TaskRecord>, SessionError> {
+    /// Reads a committed conversation record by ID through `KeyTouchGate`.
+    pub async fn get_conversation(
+        &self,
+        id: crate::ConversationId,
+    ) -> Result<Option<crate::ConversationRecord>, SessionError> {
+        self.inner.check_open()?;
+        self.inner.wait_for_key(&TouchKey::Conversation(id)).await?;
+        Ok(self.inner.storage.get_conversation(id)?)
+    }
+
+    /// Reads a committed entry record by ID through `KeyTouchGate`.
+    pub async fn get_entry(
+        &self,
+        id: crate::EntryId,
+    ) -> Result<Option<crate::EntryRecord>, SessionError> {
+        self.inner.check_open()?;
+        self.inner.wait_for_key(&TouchKey::Entry(id)).await?;
+        Ok(self.inner.storage.get_entry(id)?)
+    }
+
+    /// Reads a committed submission record by ID through `KeyTouchGate`.
+    pub async fn get_submission(
+        &self,
+        id: crate::SubmissionId,
+    ) -> Result<Option<crate::SubmissionRecord>, SessionError> {
+        self.inner.check_open()?;
+        self.inner.wait_for_key(&TouchKey::Submission(id)).await?;
+        Ok(self.inner.storage.get_submission(id)?)
+    }
+
+    /// Scans entries matching `query` with cursor pagination after ensuring pending writes published.
+    pub async fn scan_entries(
+        &self,
+        query: &crate::EntryQuery,
+        limit: usize,
+        cursor: Option<crate::Cursor>,
+    ) -> Result<crate::Page<crate::EntryRecord>, SessionError> {
+        self.inner.check_open()?;
+        self.inner
+            .wait_for_key(&TouchKey::ConversationTail(query.conversation_id))
+            .await?;
+        Ok(self.inner.storage.scan_entries(query, limit, cursor)?)
+    }
+
+    /// Scans all committed task records across the Session.
+    pub async fn scan_all_tasks(&self) -> Result<Vec<crate::TaskRecord>, SessionError> {
         self.inner.check_open()?;
         self.inner.wait_for_all_published().await?;
         let mut out = Vec::new();
@@ -531,7 +576,8 @@ impl Session {
         Ok(out)
     }
 
-    pub(crate) async fn scan_all_conversations(
+    /// Scans all committed conversation records across the Session.
+    pub async fn scan_all_conversations(
         &self,
     ) -> Result<Vec<crate::ConversationRecord>, SessionError> {
         self.inner.check_open()?;
@@ -553,7 +599,8 @@ impl Session {
         Ok(out)
     }
 
-    pub(crate) async fn get_task_published(
+    /// Reads a committed task record by ID through `KeyTouchGate`.
+    pub async fn get_task_published(
         &self,
         id: crate::TaskId,
     ) -> Result<Option<crate::TaskRecord>, SessionError> {

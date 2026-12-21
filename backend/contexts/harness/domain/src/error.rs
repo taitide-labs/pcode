@@ -33,8 +33,4 @@ pub enum HarnessError {
     /// Underlying durable Session error.
     #[error("session error: {0}")]
     Session(#[from] SessionError),
-
-    /// Placeholder error during Stage 3 test-first red phase.
-    #[error("harness not implemented")]
-    NotImplemented,
 }

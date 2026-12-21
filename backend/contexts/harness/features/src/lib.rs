@@ -3,6 +3,7 @@
 
 pub mod cleanup;
 pub mod commands;
+pub(crate) mod doc_ops;
 pub mod ports;
 pub mod queries;
 pub mod registry;

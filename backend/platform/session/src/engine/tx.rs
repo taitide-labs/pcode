@@ -822,6 +822,35 @@ impl WriteTx<'_> {
         Ok(())
     }
 
+    /// Allocates a fresh globally unique [`SubmissionId`] within this transaction.
+    pub fn alloc_submission_id(&mut self) -> Result<SubmissionId, SessionError> {
+        let next = self.counters.last_submission_id.saturating_add(1);
+        let Some(id) = SubmissionId::new(next) else {
+            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: "submission id overflow".to_owned(),
+            }));
+        };
+        self.counters.last_submission_id = next;
+        Ok(id)
+    }
+
+    /// Resolves the live [`DocumentId`] currently occupying `address` (including staged creates).
+    pub fn find_doc_id(
+        &self,
+        address: &DocumentAddress,
+    ) -> Result<Option<DocumentId>, SessionError> {
+        for (doc_id, cached) in &self.staged_docs {
+            if cached.address == *address {
+                return Ok(if cached.retired { None } else { Some(*doc_id) });
+            }
+        }
+        Ok(self
+            .inner
+            .storage
+            .find_document_by_address(address, DocumentPoint::Current)?
+            .map(|d| d.record.id))
+    }
+
     /// Creates or replaces a submission record.
     pub fn upsert_submission(&mut self, record: SubmissionRecord) -> Result<(), SessionError> {
         if record.id.get() > self.counters.last_submission_id {

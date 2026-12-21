@@ -37,6 +37,34 @@ pub fn compute_system_prompt_diff(
     prev_tools: &BTreeMap<String, JsonValue>,
     next_tools: &BTreeMap<String, JsonValue>,
 ) -> PromptDiff {
-    let _ = (prev_sections, next_sections, prev_tools, next_tools);
-    PromptDiff::default()
+    let mut set_sections = BTreeMap::new();
+    for (k, v) in next_sections {
+        if prev_sections.get(k) != Some(v) {
+            set_sections.insert(k.clone(), v.clone());
+        }
+    }
+    let removed_sections: Vec<String> = prev_sections
+        .keys()
+        .filter(|k| !next_sections.contains_key(*k))
+        .cloned()
+        .collect();
+
+    let mut set_tools = BTreeMap::new();
+    for (k, v) in next_tools {
+        if prev_tools.get(k) != Some(v) {
+            set_tools.insert(k.clone(), v.clone());
+        }
+    }
+    let removed_tools: Vec<String> = prev_tools
+        .keys()
+        .filter(|k| !next_tools.contains_key(*k))
+        .cloned()
+        .collect();
+
+    PromptDiff {
+        set_sections,
+        removed_sections,
+        set_tools,
+        removed_tools,
+    }
 }

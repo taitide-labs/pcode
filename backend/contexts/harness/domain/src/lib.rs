@@ -12,8 +12,9 @@ mod tests;
 pub use compaction::{CompactionSelection, estimate_message_tokens, select_compaction_range};
 pub use error::HarnessError;
 pub use inbox::{
-    BoundaryKind, BoundarySelection, InboxState, has_queued_reset, is_display_only_write,
-    is_stale_head_write, select_boundary, withdraw_on_abort,
+    BoundaryKind, BoundarySelection, InboxState, decode_entry_draft, encode_entry_draft,
+    has_queued_reset, is_display_only_write, is_stale_head_write, select_boundary,
+    withdraw_on_abort,
 };
 pub use live::{
     CompactionFailure, LiveState, RunFailure, RunState, ToolSlot, ToolSlotStatus, UsageCounters,
