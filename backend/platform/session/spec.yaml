@@ -1,0 +1,57 @@
+kind: PlatformEngine
+engine: Session
+alias: 持久会话引擎
+subdomain: DurableExecution
+responsibility: 提供业务无关的五原语单写原子事务引擎，支持不可变转录、版本化文档、结构化并发任务与零进程挂起。
+
+glossary:
+  Session: "持久会话实例; 独占单写提交线并管理会话、条目、文档与任务状态。"
+  Seq: "单调提交序号; 严格递增的逻辑提交边界，决定历史版本与分叉切点。"
+  Conversation: "会话转录作用域; 承载不可变条目序列，严格分离历史父子树与运行所有权树。"
+  Entry: "不可变条目; 写入后永不修改或复用标识的转录记录，可携带 head 或 edits。"
+  Head: "逻辑截断头; 条目上指向新活跃起点的指针，用于逻辑截断上下文而不删除历史。"
+  ContextEdit: "上下文覆写; 追加式声明对历史目标条目的 omit 或 replace。"
+  Document: "状态文档; 挂接于会话或任务作用域的严格 JSON 文档，以 Base 与增量 Op 持久化。"
+  DocumentScope: "文档作用域; 标识文档归属于单个会话或单个任务，任务级文档随终结退役。"
+  DocumentForkPolicy: "分叉复制策略; 决定分叉会话如何继承父文档（current、initial、asOf）。"
+  Task: "持久任务; 按阶段检查点推进的有限状态机，重启后自最后已提交检查点恢复。"
+  TaskState: "任务持久状态; Pending、Running、Waiting、Sleeping、Completing、Terminal 六态。"
+  TaskCheckpoint: "任务检查点; 阶段名与小型 JSON 载荷，随推进原子落盘并在终态清除。"
+  Memo: "任务备忘; 活任务信封内先写者胜的小型持久键值，随终态清除。"
+  OwnershipTree: "运行所有权树; 由任务与其受控子会话、子任务构成的活跃工作拓扑。"
+  JoinPolicy: "等待汇合策略; 任务等待多个目标任务终结的规则（FailFast、AllSettled、Any）。"
+  Signal: "结构化信号; 由外部按版本化 Schema 投递给活任务指定等待键的 JSON 事实。"
+  SignalKey: "信号等待键; 标识单次等待的（signal_name, key）二元组，遵循单键单等。"
+  WakeReason: "唤醒原因; 挂起任务重入运行的原因（Time、Expired、Signal、Tasks）。"
+  Wake: "宿主唤醒状态; 汇总当前是否存在活跃工作与最早休眠截止时间。"
+
+invariants:
+  - id: INV-01
+    name: atomic_commit
+    rule: "单次 Session 提交跨 Conversation、Entry、Document、Task 与 Submission 全有或全无。"
+  - id: INV-02
+    name: line_order_publication
+    rule: "普通提交仅在存储回执确认落盘后按提交线序发布；未落盘的失败提交零发布。"
+  - id: INV-03
+    name: deferred_commit_scope
+    rule: "仅允许显式标记且仅改动既有 latest/initial 会话文档的提交先于落盘被观察。"
+  - id: INV-04
+    name: out_of_line_effects
+    rule: "模型、工具、网络、进程与人工交互绝不在事务回调内执行。"
+  - id: INV-05
+    name: immutable_entries_and_ids
+    rule: "已提交的 Entry 与全部全局 ID 永久不可变且永不复用。"
+  - id: INV-06
+    name: no_unpublished_observation
+    rule: "回调首次接触未发布提交写入的键时必须等待该提交落盘并发布。"
+  - id: INV-07
+    name: fatal_storage_failure
+    rule: "任何未知存储错误或批次拒绝立即致命关闭当前 Session，仅保留已落盘前缀，必须重开恢复。"
+  - id: INV-08
+    name: structured_concurrency_closure
+    rule: "仍有普通活跃子工作的任务必须保持 Completing 直到排空；等待关系严禁成环。"
+
+non_goals:
+  - "不感知 LLM、Prompt、Tool、Compaction 或任何 Agent 领域概念。"
+  - "不支持多写端离线 CRDT 合并或跨文档 SQL 翻译。"
+  - "不强制终止同进程内不响应取消信号的扩展代码。"

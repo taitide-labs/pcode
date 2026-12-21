@@ -1,0 +1,34 @@
+kind: ContextMap
+domain: PCode
+alias: PCode 持久代理平台
+
+subdomains:
+  - name: DurableExecution
+    alias: 通用持久执行底座
+    type: Generic
+    engines:
+      - name: Session
+        spec: backend/platform/session/spec.yaml
+        event_model: docs/models/harness
+
+  - name: AgentOrchestration
+    alias: 代理执行编排
+    type: Core
+    contexts:
+      - name: Harness
+        spec: backend/contexts/harness/context.yaml
+        event_model: docs/models/harness
+
+external_systems:
+  - name: ModelProvider
+    alias: 外部模型服务商
+  - name: ExtensionRuntime
+    alias: 外置扩展运行时
+  - name: ExternalNotifier
+    alias: 外部回调与宿主唤醒时钟
+
+relationships:
+  - Session [U, OHS, PL] -> [D, CF] Harness
+  - ModelProvider [U] -> [D, ACL] Harness
+  - ExtensionRuntime [U] -> [D, ACL] Harness
+  - ExternalNotifier [U] -> [D, ACL] Session
