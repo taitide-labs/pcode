@@ -6,6 +6,8 @@ pub mod inbox;
 pub mod live;
 pub mod primitives;
 pub mod prompt;
+#[cfg(test)]
+mod tests;
 
 pub use compaction::{CompactionSelection, estimate_message_tokens, select_compaction_range};
 pub use error::HarnessError;

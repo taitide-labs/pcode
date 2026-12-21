@@ -46,7 +46,6 @@ pcode-backend-core = { path = "backend/platform/core", default-features = false 
 pcode-backend-infra = { path = "backend/platform/infra", default-features = false }
 pcode-delta = { path = "contracts/delta", default-features = false }
 pcode-extension = { path = "contracts/extension", default-features = false }
-pcode-harness-adapters = { path = "backend/contexts/harness/adapters", default-features = false }
 pcode-harness-domain = { path = "backend/contexts/harness/domain", default-features = false }
 pcode-harness-features = { path = "backend/contexts/harness/features", default-features = false }
 pcode-harness-public = { path = "backend/contexts/harness/public", default-features = false }
