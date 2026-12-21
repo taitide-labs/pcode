@@ -1,0 +1,19 @@
+id: platform-session-no-std-io
+language: rust
+severity: error
+message: "Session 持久执行内核禁止直接调用标准库 I/O，请通过 Storage/Clock Outbound Port 注入"
+files:
+  - "backend/platform/session/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\bstd::(fs|net|process)\\b"
+    - kind: scoped_identifier
+      regex: "^std::(fs|net|process)::"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end

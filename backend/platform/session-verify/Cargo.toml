@@ -1,0 +1,15 @@
+[package]
+name = "pcode-session-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+pcode-backend-core.workspace = true
+pcode-backend-infra.workspace = true
+pcode-delta.workspace = true
+pcode-session.workspace = true

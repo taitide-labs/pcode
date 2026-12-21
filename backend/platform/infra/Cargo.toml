@@ -7,3 +7,8 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+pcode-backend-core.workspace = true
+pcode-session.workspace = true
+rusqlite.workspace = true
