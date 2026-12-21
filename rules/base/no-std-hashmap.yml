@@ -1,0 +1,20 @@
+id: no-std-hashmap
+language: rust
+severity: error
+message: "契约与后端内核禁止使用随机迭代序的 std::collections::{HashMap, HashSet}，请改用确定性有序的 BTreeMap/BTreeSet 或 IndexMap/IndexSet 以保证仿真复现与提示缓存稳定"
+files:
+  - "contracts/**/*.rs"
+  - "backend/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\bstd::collections::(\\{[^}]*\\bHash(Map|Set)\\b|Hash(Map|Set)\\b)"
+    - kind: scoped_identifier
+      regex: "^std::collections::Hash(Map|Set)$"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end
