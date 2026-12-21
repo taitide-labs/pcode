@@ -108,7 +108,7 @@ pub enum DocumentScopeKind {
 
 /// Normalized scope identity for addressing a live document incarnation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
 pub enum DocumentScopeKey {
     /// Session scope.
     Session,

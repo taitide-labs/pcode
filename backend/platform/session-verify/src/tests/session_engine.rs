@@ -129,6 +129,10 @@ impl Storage for FaultyStorage {
         self.inner.get_entry(id)
     }
 
+    fn get_entry_seq(&self, id: EntryId) -> Result<Option<Seq>, StorageError> {
+        self.inner.get_entry_seq(id)
+    }
+
     fn scan_entries(
         &self,
         query: &EntryQuery,
@@ -392,6 +396,7 @@ async fn group_commit_coalesces_batches_and_fatal_storage_error_closes_session()
         assert!(matches!(h1.await, Ok(Ok(_))));
         assert!(matches!(h2.await, Ok(Ok(_))));
         assert!(matches!(h3.await, Ok(Ok(_))));
+        assert!(faulty.max_batch_seen.load(Ordering::SeqCst) >= 2);
 
         faulty.fail_next_commit.store(true, Ordering::SeqCst);
         let failed = s
@@ -419,6 +424,62 @@ async fn group_commit_coalesces_batches_and_fatal_storage_error_closes_session()
             })
             .await;
         assert!(matches!(next_cid, Ok(id) if id.get() >= 4));
+    }
+}
+
+#[tokio::test]
+async fn key_touch_gate_blocks_reader_until_unpublished_commit_is_published() {
+    let faulty = Arc::new(FaultyStorage::new());
+    let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    if let Ok(mut slot) = faulty.entered_first_commit.lock() {
+        *slot = Some(enter_tx);
+    }
+    if let Ok(mut slot) = faulty.block_first_commit.lock() {
+        *slot = Some(release_rx);
+    }
+
+    let clock = Arc::new(SimClock::new(3_000));
+    let opened = Session::open(
+        Arc::clone(&faulty) as Arc<dyn Storage>,
+        make_options(clock, false),
+    );
+    assert!(opened.is_ok());
+    if let Ok(session) = opened {
+        let s = Arc::new(session);
+        let s_writer = Arc::clone(&s);
+        let writer = tokio::spawn(async move {
+            s_writer
+                .commit(CommitOptions::default(), async move |tx| {
+                    tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
+                })
+                .await
+        });
+
+        let entered = tokio::task::spawn_blocking(move || enter_rx.recv()).await;
+        assert!(entered.is_ok());
+
+        let saw_after_release = Arc::new(AtomicBool::new(false));
+        let saw_clone = Arc::clone(&saw_after_release);
+        let s_reader = Arc::clone(&s);
+        let reader = tokio::spawn(async move {
+            s_reader
+                .commit(CommitOptions::default(), async move |tx| {
+                    let cid = pcode_session::ROOT_CONVERSATION_ID;
+                    let found = tx.conversation(cid).await?;
+                    saw_clone.store(found.is_some(), Ordering::SeqCst);
+                    Ok(tx.read_only(found.is_some()))
+                })
+                .await
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!saw_after_release.load(Ordering::SeqCst));
+        let _released = release_tx.send(());
+
+        assert!(matches!(writer.await, Ok(Ok(_))));
+        assert!(matches!(reader.await, Ok(Ok(true))));
+        assert!(saw_after_release.load(Ordering::SeqCst));
     }
 }
 

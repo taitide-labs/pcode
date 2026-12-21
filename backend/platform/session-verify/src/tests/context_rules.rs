@@ -270,4 +270,182 @@ fn baseline_system_message_moves_to_front_while_mid_conversation_system_stays_in
             Some("system")
         ]
     );
+    assert_eq!(ctx.contributions.len(), 4);
+    assert_eq!(ctx.contributions.first().map(|c| c.entry_id), Some(eid(2)));
+}
+
+#[test]
+fn post_head_baseline_system_hoists_while_edited_system_and_older_heads_follow_spec() {
+    let mut old_head = mk_entry(
+        1,
+        1,
+        "pi.compaction",
+        Some(vec![json!({"role":"user","content":"stale_head"})]),
+    );
+    old_head.head = Some(eid(1));
+    let e2 = mk_entry(
+        2,
+        1,
+        "pi.assistant",
+        Some(vec![
+            json!({"role":"assistant","stopReason":"stop","content":"a_before_sys"}),
+        ]),
+    );
+    let e3 = mk_entry(
+        3,
+        1,
+        "pi.system",
+        Some(vec![json!({"role":"system","content":"post_head_base"})]),
+    );
+    let mut new_head = mk_entry(
+        4,
+        1,
+        "pi.compaction",
+        Some(vec![json!({"role":"user","content":"active_head"})]),
+    );
+    new_head.head = Some(eid(1));
+
+    let ctx = derive_context(&[old_head.clone(), e2.clone(), e3.clone(), new_head.clone()]);
+    let contents: Vec<Option<&str>> = ctx
+        .messages
+        .iter()
+        .map(|m| m.get("content").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            Some("post_head_base"),
+            Some("active_head"),
+            Some("a_before_sys")
+        ]
+    );
+
+    let mut edit_sys = mk_entry(5, 1, "app.edit", None);
+    edit_sys.edits = vec![ContextEdit::Replace {
+        target: eid(3),
+        messages: vec![json!({"role":"system","content":"edited_sys"})],
+    }];
+    let ctx_edited = derive_context(&[old_head, e2, e3, new_head, edit_sys]);
+    let edited_contents: Vec<Option<&str>> = ctx_edited
+        .messages
+        .iter()
+        .map(|m| m.get("content").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(
+        edited_contents,
+        vec![
+            Some("active_head"),
+            Some("a_before_sys"),
+            Some("edited_sys")
+        ]
+    );
+}
+
+#[test]
+fn custom_system_hoists_only_when_preceded_solely_by_user_and_multi_msg_contributions_group() {
+    let e1 = mk_entry(
+        1,
+        1,
+        "pi.user",
+        Some(vec![
+            json!({"role":"user","content":"u1"}),
+            json!({"role":"user","content":"u2"}),
+        ]),
+    );
+    let e2 = mk_entry(
+        2,
+        1,
+        "app.custom",
+        Some(vec![json!({"role":"system","content":"custom_sys"})]),
+    );
+    let ctx_user_only = derive_context(&[e1.clone(), e2.clone()]);
+    assert_eq!(
+        ctx_user_only
+            .messages
+            .first()
+            .and_then(|m| m.get("content")),
+        Some(&json!("custom_sys"))
+    );
+    assert_eq!(ctx_user_only.contributions.len(), 2);
+    assert_eq!(
+        ctx_user_only.contributions.get(1).map(|c| c.messages.len()),
+        Some(2)
+    );
+
+    let e_asst = mk_entry(
+        2,
+        1,
+        "pi.assistant",
+        Some(vec![
+            json!({"role":"assistant","stopReason":"stop","content":"a1"}),
+        ]),
+    );
+    let e_sys = mk_entry(
+        3,
+        1,
+        "app.custom",
+        Some(vec![json!({"role":"system","content":"mid_sys"})]),
+    );
+    let ctx_after_asst = derive_context(&[e1, e_asst, e_sys]);
+    assert_eq!(
+        ctx_after_asst
+            .messages
+            .last()
+            .and_then(|m| m.get("content")),
+        Some(&json!("mid_sys"))
+    );
+}
+
+#[test]
+fn back_to_back_tool_calling_assistants_keep_their_own_results_isolated() {
+    let a1 = mk_entry(
+        1,
+        1,
+        "pi.assistant",
+        Some(vec![json!({
+            "role": "assistant",
+            "stopReason": "toolUse",
+            "toolCalls": [{"id": "c1", "name": "read"}]
+        })]),
+    );
+    let a2 = mk_entry(
+        2,
+        1,
+        "pi.assistant",
+        Some(vec![json!({
+            "role": "assistant",
+            "stopReason": "toolUse",
+            "toolCalls": [{"id": "c2", "name": "edit"}]
+        })]),
+    );
+    let r2 = mk_entry(
+        3,
+        1,
+        "pi.tool-result",
+        Some(vec![json!({
+            "role": "toolResult",
+            "toolCallId": "c2",
+            "toolName": "edit",
+            "content": "ok2",
+            "isError": false
+        })]),
+    );
+    let ctx = derive_context(&[a1, a2, r2]);
+    assert_eq!(ctx.messages.len(), 4);
+    assert_eq!(
+        ctx.messages.get(1).and_then(|m| m.get("toolCallId")),
+        Some(&json!("c1"))
+    );
+    assert_eq!(
+        ctx.messages.get(1).and_then(|m| m.get("isError")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        ctx.messages.get(3).and_then(|m| m.get("toolCallId")),
+        Some(&json!("c2"))
+    );
+    assert_eq!(
+        ctx.messages.get(3).and_then(|m| m.get("isError")),
+        Some(&json!(false))
+    );
 }

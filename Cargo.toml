@@ -16,7 +16,7 @@ members = [
   "backend/platform/infra",
   "backend/runtime",
   "backend/transports",
-  "apps/app", "contracts/delta",
+  "apps/app",
 ]
 
 [workspace.package]
@@ -37,7 +37,6 @@ insta = { version = "1.49.0", default-features = false, features = ["json"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
-indexmap = { version = "2.15.0", default-features = false, features = ["std", "serde"] }
 pcode-backend-core = { path = "backend/platform/core", default-features = false }
 pcode-backend-infra = { path = "backend/platform/infra", default-features = false }
 pcode-delta = { path = "contracts/delta", default-features = false }

@@ -188,6 +188,9 @@ pub trait Storage: Send + Sync {
     /// Looks up an entry by ID.
     fn get_entry(&self, id: EntryId) -> Result<Option<EntryRecord>, StorageError>;
 
+    /// Returns the commit sequence number at which entry `id` was stored.
+    fn get_entry_seq(&self, id: EntryId) -> Result<Option<Seq>, StorageError>;
+
     /// Scans entries within one conversation with cursor pagination.
     fn scan_entries(
         &self,

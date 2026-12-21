@@ -66,10 +66,6 @@ pub enum StorageError {
     /// Persisted data could not be decoded or violated storage integrity.
     #[error("corrupted storage data: {detail}")]
     Corrupted { detail: String },
-
-    /// Placeholder error during test-first red phase.
-    #[error("storage not implemented")]
-    NotImplemented,
 }
 
 /// Errors returned by [`crate::Session`] APIs.
@@ -129,8 +125,4 @@ pub enum SessionError {
     /// Underlying JSON delta error.
     #[error("delta error: {0}")]
     Delta(#[from] DeltaError),
-
-    /// Placeholder error during test-first red phase.
-    #[error("session not implemented")]
-    NotImplemented,
 }

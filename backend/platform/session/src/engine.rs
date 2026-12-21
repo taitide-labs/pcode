@@ -1,16 +1,26 @@
 //! Single-writer Session engine with Group Commit, Key Touch Gate, Deferred Commit, and two-phase Typestate Tx.
 
-use indexmap::IndexMap;
-use pcode_backend_core::Clock;
-use pcode_delta::{Change, JsonObject, Tracker};
-use std::marker::PhantomData;
-use std::sync::Arc;
+mod flusher;
+mod state;
+mod tx;
 
+use pcode_backend_core::Clock;
+use pcode_delta::{JsonObject, Op, PendingOps, PendingTake};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::watch::{CommitEvent, WatchEvent};
 use crate::{
-    CommitObservation, ConversationId, ConversationOwnership, ConversationRecord, DocumentAddress,
-    DocumentId, DocumentScope, DocumentSpec, DocumentWatch, EntryDraft, EntryId, EntryRecord,
-    SessionError, Storage, StoredDocument, SubmissionId, SubmissionRecord, TaskId, TaskRecord,
+    CheckpointInfo, CommitObservation, DocumentAddress, DocumentContent, DocumentPoint,
+    DocumentWatch, SessionError, Storage, StorageWrite, WatchEnd, WatchFrame,
 };
+
+use self::state::{
+    CachedDoc, DeferredDoc, DocWatchUpdate, EngineState, QueuedCommit, SessionInner, StagedAction,
+    StagedDocChange,
+};
+pub use self::tx::{CommitDecision, ReadTx, WriteTx};
 
 /// Durability timing requested for one [`Session::commit`] call (`spec.md §4.1`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -55,216 +65,220 @@ impl std::fmt::Debug for SessionOptions {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TouchKey {
     /// Conversation metadata record.
-    Conversation(ConversationId),
+    Conversation(crate::ConversationId),
     /// Entry record.
-    Entry(EntryId),
+    Entry(crate::EntryId),
     /// Newest entries tail of a conversation.
-    ConversationTail(ConversationId),
+    ConversationTail(crate::ConversationId),
     /// Live document address.
     DocumentAddress(DocumentAddress),
     /// Specific document incarnation.
-    DocumentId(DocumentId),
+    DocumentId(crate::DocumentId),
     /// Task record.
-    Task(TaskId),
+    Task(crate::TaskId),
     /// Submission record.
-    Submission(SubmissionId),
+    Submission(crate::SubmissionId),
     /// Conversation-scoped submission idempotency key.
-    RequestId(ConversationId, String),
+    RequestId(crate::ConversationId, String),
     /// Global barrier key touched by unkeyed scans.
     All,
 }
 
-/// Sealed outcome produced by a two-phase transaction callback (`ADR-0003`).
-#[expect(dead_code, reason = "consumed by Session::commit in Commit 3")]
-#[derive(Debug)]
-pub struct CommitDecision<R> {
-    pub(crate) output: R,
-    pub(crate) staged_docs: IndexMap<DocumentId, JsonObject>,
-}
-
-/// Phase-1 async read handle (`ADR-0003`): supports keyed reads through `KeyTouchGate` and no writes.
-#[derive(Debug)]
-pub struct ReadTx<'tx> {
-    _marker: PhantomData<&'tx ()>,
-}
-
-impl<'tx> ReadTx<'tx> {
-    /// Reads a conversation record by ID.
-    pub async fn conversation(
-        &self,
-        id: ConversationId,
-    ) -> Result<Option<ConversationRecord>, SessionError> {
-        let _unused = id;
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Reads an entry record by ID.
-    pub async fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>, SessionError> {
-        let _unused = id;
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Reads a task record by ID.
-    pub async fn task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
-        let _unused = id;
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Reads a submission record by ID.
-    pub async fn submission(
-        &self,
-        id: SubmissionId,
-    ) -> Result<Option<SubmissionRecord>, SessionError> {
-        let _unused = id;
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Reads a submission by conversation-scoped idempotency request ID.
-    pub async fn submission_by_request_id(
-        &self,
-        conversation_id: ConversationId,
-        request_id: &str,
-    ) -> Result<Option<SubmissionRecord>, SessionError> {
-        let _unused = (conversation_id, request_id);
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Reads an existing live document at `address` without creating it.
-    pub async fn find_doc(
-        &self,
-        address: &DocumentAddress,
-    ) -> Result<Option<StoredDocument>, SessionError> {
-        let _unused = address;
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Consumes the read phase and enters the strictly synchronous write phase (`ADR-0003`).
-    pub fn write<R, F>(self, f: F) -> Result<CommitDecision<R>, SessionError>
-    where
-        F: FnOnce(&mut WriteTx<'tx>) -> Result<R, SessionError>,
-    {
-        let mut w = WriteTx {
-            _marker: PhantomData,
-        };
-        let output = f(&mut w)?;
-        Ok(CommitDecision {
-            output,
-            staged_docs: IndexMap::new(),
-        })
-    }
-
-    /// Finishes the transaction with no writes.
-    #[must_use]
-    pub fn read_only<R>(self, output: R) -> CommitDecision<R> {
-        CommitDecision {
-            output,
-            staged_docs: IndexMap::new(),
-        }
-    }
-}
-
-/// Phase-2 strictly synchronous write handle (`ADR-0003`): cannot `.await` or read table rows.
-#[derive(Debug)]
-pub struct WriteTx<'tx> {
-    _marker: PhantomData<&'tx ()>,
-}
-
-impl WriteTx<'_> {
-    /// Allocates and creates a new conversation record.
-    pub fn create_conversation(
-        &mut self,
-        ownership: ConversationOwnership,
-    ) -> Result<ConversationId, SessionError> {
-        let _unused = ownership;
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Forks a parent conversation at `at_entry_id`, copying parent documents per fork policy.
-    pub fn fork_conversation(
-        &mut self,
-        parent_id: ConversationId,
-        at_entry_id: EntryId,
-        ownership: ConversationOwnership,
-    ) -> Result<ConversationId, SessionError> {
-        let _unused = (parent_id, at_entry_id, ownership);
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Appends an immutable entry to `conversation_id`.
-    pub fn append_entry(
-        &mut self,
-        conversation_id: ConversationId,
-        draft: EntryDraft,
-    ) -> Result<EntryId, SessionError> {
-        let _unused = (conversation_id, draft);
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Creates or replaces a task record.
-    pub fn upsert_task(&mut self, record: TaskRecord) -> Result<(), SessionError> {
-        let _unused = record;
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Creates or replaces a submission record.
-    pub fn upsert_submission(&mut self, record: SubmissionRecord) -> Result<(), SessionError> {
-        let _unused = record;
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Explicitly creates a document incarnation at `scope` (with optional family `key`).
-    pub fn create_doc(
-        &mut self,
-        spec: &DocumentSpec,
-        scope: DocumentScope,
-        key: Option<String>,
-    ) -> Result<DocumentId, SessionError> {
-        let _unused = (spec, scope, key);
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Mutates a live document through a scoped [`Change`] tracker draft.
-    pub fn change_doc<F>(
-        &mut self,
-        id: DocumentId,
-        spec: &DocumentSpec,
-        edit: F,
-    ) -> Result<(), SessionError>
-    where
-        F: FnOnce(&mut Change<'_>) -> Result<(), SessionError>,
-    {
-        let tracker = Tracker::new(pcode_delta::JsonValue::Object(spec.initial.clone()));
-        let mut draft = tracker.begin_change();
-        let _unused = (id, edit(&mut draft)?);
-        Err(SessionError::NotImplemented)
-    }
-
-    /// Retires an existing live document incarnation.
-    pub fn retire_doc(&mut self, id: DocumentId) -> Result<(), SessionError> {
-        let _unused = id;
-        Err(SessionError::NotImplemented)
-    }
-}
-
 /// Open durable Session owning one mutation line over a [`Storage`] backend.
 pub struct Session {
-    storage: Arc<dyn Storage>,
-    options: SessionOptions,
+    inner: Arc<SessionInner>,
 }
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
-            .field("options", &self.options)
+            .field("options", &self.inner.options)
             .finish_non_exhaustive()
     }
+}
+
+fn content_from_pending(
+    version: u32,
+    current_value: &JsonObject,
+    pending_ops: &mut PendingOps,
+    deltas_since_base: usize,
+    checkpoint_when: &crate::CheckpointFn,
+) -> (DocumentContent, usize) {
+    match pending_ops.take() {
+        PendingTake::Replace => (
+            DocumentContent::Base {
+                version,
+                value: current_value.clone(),
+            },
+            0,
+        ),
+        PendingTake::Ops(ops) => {
+            let info = CheckpointInfo { deltas_since_base };
+            if checkpoint_when(current_value, &ops, info) {
+                (
+                    DocumentContent::Base {
+                        version,
+                        value: current_value.clone(),
+                    },
+                    0,
+                )
+            } else {
+                (
+                    DocumentContent::Delta { version, ops },
+                    deltas_since_base.saturating_add(1),
+                )
+            }
+        }
+    }
+}
+
+fn apply_deferred_change(state: &mut EngineState, change: StagedDocChange, deadline_ms: u64) {
+    let next_arc = Arc::clone(&change.next_value);
+    let address = change.address.clone();
+    let frame_ops = change.ops.clone();
+
+    if let Some(existing) = state.deferred_docs.get_mut(&change.id) {
+        existing.pending_ops.push(&change.ops);
+        existing.current_value = Arc::clone(&next_arc);
+        existing.deadline_ms = existing.deadline_ms.min(deadline_ms);
+    } else {
+        let mut pending_ops = PendingOps::new();
+        pending_ops.push(&change.ops);
+        state.deferred_by_addr.insert(address.clone(), change.id);
+        state.deferred_docs.insert(
+            change.id,
+            DeferredDoc {
+                id: change.id,
+                address: address.clone(),
+                version: change.version,
+                disk_deltas_since_base: change.deltas_since_base,
+                current_value: Arc::clone(&next_arc),
+                pending_ops,
+                checkpoint_when: change.checkpoint_when,
+                deadline_ms,
+            },
+        );
+    }
+
+    state.doc_cache.insert(
+        change.id,
+        CachedDoc {
+            address: address.clone(),
+            scope: change.scope,
+            version: change.version,
+            value: Arc::clone(&next_arc),
+            deltas_since_base: change.deltas_since_base,
+            retired: false,
+        },
+    );
+
+    state.notify_doc_watch(
+        &address,
+        &WatchFrame {
+            value: next_arc,
+            ops: frame_ops,
+            retired: false,
+        },
+    );
+}
+
+fn materialize_immediate_actions(
+    state: &mut EngineState,
+    actions: Vec<StagedAction>,
+) -> (Vec<StorageWrite>, Vec<DocWatchUpdate>) {
+    let mut writes = Vec::with_capacity(actions.len());
+    let mut watch_updates = Vec::new();
+
+    for action in actions {
+        match action {
+            StagedAction::Direct {
+                write,
+                cache_insert,
+                watch_update,
+            } => {
+                if let StorageWrite::DocumentRetire { id } = write.as_ref()
+                    && let Some(deferred) = state.deferred_docs.remove(id)
+                {
+                    let _removed = state.deferred_by_addr.remove(&deferred.address);
+                }
+                if let Some((doc_id, cached)) = cache_insert {
+                    state.doc_cache.insert(doc_id, cached);
+                }
+                if let Some(upd) = watch_update {
+                    watch_updates.push(upd);
+                }
+                writes.push(*write);
+            }
+            StagedAction::DocChange(change) => {
+                let (content, next_deltas) =
+                    if let Some(mut deferred) = state.deferred_docs.remove(&change.id) {
+                        let _removed = state.deferred_by_addr.remove(&deferred.address);
+                        deferred.pending_ops.push(&change.ops);
+                        content_from_pending(
+                            change.version,
+                            &change.next_value,
+                            &mut deferred.pending_ops,
+                            deferred.disk_deltas_since_base,
+                            &change.checkpoint_when,
+                        )
+                    } else {
+                        let info = CheckpointInfo {
+                            deltas_since_base: change.deltas_since_base,
+                        };
+                        if (change.checkpoint_when)(&change.next_value, &change.ops, info) {
+                            (
+                                DocumentContent::Base {
+                                    version: change.version,
+                                    value: (*change.next_value).clone(),
+                                },
+                                0,
+                            )
+                        } else {
+                            (
+                                DocumentContent::Delta {
+                                    version: change.version,
+                                    ops: change.ops.clone(),
+                                },
+                                change.deltas_since_base.saturating_add(1),
+                            )
+                        }
+                    };
+
+                state.doc_cache.insert(
+                    change.id,
+                    CachedDoc {
+                        address: change.address.clone(),
+                        scope: change.scope,
+                        version: change.version,
+                        value: Arc::clone(&change.next_value),
+                        deltas_since_base: next_deltas,
+                        retired: false,
+                    },
+                );
+                watch_updates.push(DocWatchUpdate {
+                    address: change.address,
+                    frame: WatchFrame {
+                        value: change.next_value,
+                        ops: change.ops,
+                        retired: false,
+                    },
+                });
+                writes.push(StorageWrite::DocumentChange {
+                    id: change.id,
+                    content,
+                });
+            }
+        }
+    }
+    (writes, watch_updates)
 }
 
 impl Session {
     /// Opens a Session over `storage`, initializing monotonic ID allocators from stored state.
     pub fn open(storage: Arc<dyn Storage>, options: SessionOptions) -> Result<Self, SessionError> {
-        let _counters = storage.next_counters()?;
-        Ok(Self { storage, options })
+        let counters = storage.next_counters()?;
+        let inner = Arc::new(SessionInner::new(storage, options, counters));
+        Ok(Self { inner })
     }
 
     /// Executes an atomic two-phase transaction on the single mutation line.
@@ -273,8 +287,69 @@ impl Session {
         R: Send + 'static,
         F: AsyncFnOnce(ReadTx<'_>) -> Result<CommitDecision<R>, SessionError>,
     {
-        let _unused = (&self.storage, &self.options, options, callback);
-        Err(SessionError::NotImplemented)
+        let line_guard = self.inner.line_lock.lock().await;
+        self.inner.check_open()?;
+
+        let read_tx = ReadTx::new(&self.inner);
+        let decision = callback(read_tx).await?;
+
+        if decision.actions.is_empty() {
+            drop(line_guard);
+            return Ok(decision.output);
+        }
+        if self.inner.options.read_only {
+            drop(line_guard);
+            return Err(SessionError::ReadOnlySession);
+        }
+
+        if let Persistence::Deferred { within_ms } = options.persistence
+            && decision.is_deferred_eligible()
+        {
+            for key in &decision.touched_keys {
+                self.inner.wait_for_key(key).await?;
+            }
+            let now_ms = self.inner.options.clock.now_ms();
+            let deadline_ms = now_ms.saturating_add(within_ms);
+            {
+                let mut guard = self.inner.lock_state()?;
+                guard.check_open()?;
+                for action in decision.actions {
+                    if let StagedAction::DocChange(change) = action {
+                        apply_deferred_change(&mut guard, change, deadline_ms);
+                    }
+                }
+            }
+            drop(line_guard);
+            return Ok(decision.output);
+        }
+
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let mut guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            let (writes, watch_updates) =
+                materialize_immediate_actions(&mut guard, decision.actions);
+            guard.counters = decision.next_counters;
+            let batch_id = guard.alloc_batch_id();
+            guard
+                .in_flight_keys
+                .insert(batch_id, decision.touched_keys.clone());
+            guard.pending_batches.push_back(QueuedCommit {
+                batch_id,
+                writes,
+                watch_updates,
+                done_tx,
+            });
+        }
+
+        flusher::ensure_flusher(&self.inner)?;
+        drop(line_guard);
+
+        match done_rx.await {
+            Ok(Ok(())) => Ok(decision.output),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(SessionError::SessionFailed),
+        }
     }
 
     /// Returns the latest committed (or held deferred) immutable snapshot of a live document.
@@ -282,8 +357,26 @@ impl Session {
         &self,
         address: &DocumentAddress,
     ) -> Result<Option<Arc<JsonObject>>, SessionError> {
-        let _unused = address;
-        Err(SessionError::NotImplemented)
+        self.inner.check_open()?;
+        self.inner
+            .wait_for_key(&TouchKey::DocumentAddress(address.clone()))
+            .await?;
+
+        {
+            let guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            if let Some(doc_id) = guard.deferred_by_addr.get(address)
+                && let Some(deferred) = guard.deferred_docs.get(doc_id)
+            {
+                return Ok(Some(Arc::clone(&deferred.current_value)));
+            }
+        }
+
+        let stored = self
+            .inner
+            .storage
+            .find_document_by_address(address, DocumentPoint::Current)?;
+        Ok(stored.map(|doc| Arc::new(doc.value)))
     }
 
     /// Acquires a buffered incremental [`DocumentWatch`] on `address` if present.
@@ -291,28 +384,127 @@ impl Session {
         &self,
         address: &DocumentAddress,
     ) -> Result<Option<DocumentWatch>, SessionError> {
-        let _unused = address;
-        Err(SessionError::NotImplemented)
+        self.inner.check_open()?;
+        self.inner
+            .wait_for_key(&TouchKey::DocumentAddress(address.clone()))
+            .await?;
+
+        let initial = self.snapshot_doc(address).await?;
+        let Some(initial_arc) = initial else {
+            return Ok(None);
+        };
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        {
+            let mut guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            guard
+                .doc_watches
+                .entry(address.clone())
+                .or_default()
+                .push(tx);
+        }
+        Ok(Some(DocumentWatch::new(initial_arc, rx)))
     }
 
     /// Attaches a stored-commit observer receiving line-ordered [`crate::CommitPublication`]s.
     pub fn observe_commits(&self) -> Result<CommitObservation, SessionError> {
-        Err(SessionError::NotImplemented)
+        let mut guard = self.inner.lock_state()?;
+        guard.check_open()?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        guard.commit_observers.push(tx);
+        Ok(CommitObservation::new(rx))
     }
 
     /// Flushes all currently held deferred document changes to Storage.
     pub async fn flush_deferred(&self) -> Result<(), SessionError> {
-        Err(SessionError::NotImplemented)
+        let line_guard = self.inner.line_lock.lock().await;
+        let done_rx = {
+            let mut guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            if guard.deferred_docs.is_empty() {
+                drop(guard);
+                drop(line_guard);
+                return Ok(());
+            }
+            if self.inner.options.read_only {
+                return Err(SessionError::ReadOnlySession);
+            }
+
+            let deferred_list: Vec<DeferredDoc> = std::mem::take(&mut guard.deferred_docs)
+                .into_values()
+                .collect();
+            guard.deferred_by_addr.clear();
+
+            let mut writes = Vec::with_capacity(deferred_list.len());
+            let mut touched = BTreeSet::new();
+            for mut item in deferred_list {
+                let (content, next_deltas) = content_from_pending(
+                    item.version,
+                    &item.current_value,
+                    &mut item.pending_ops,
+                    item.disk_deltas_since_base,
+                    &item.checkpoint_when,
+                );
+                if let Some(cached) = guard.doc_cache.get_mut(&item.id) {
+                    cached.deltas_since_base = next_deltas;
+                }
+                touched.insert(TouchKey::DocumentId(item.id));
+                touched.insert(TouchKey::DocumentAddress(item.address));
+                writes.push(StorageWrite::DocumentChange {
+                    id: item.id,
+                    content,
+                });
+            }
+
+            let (done_tx, done_rx) = oneshot::channel();
+            let batch_id = guard.alloc_batch_id();
+            guard.in_flight_keys.insert(batch_id, touched);
+            guard.pending_batches.push_back(QueuedCommit {
+                batch_id,
+                writes,
+                watch_updates: Vec::new(),
+                done_tx,
+            });
+            done_rx
+        };
+
+        flusher::ensure_flusher(&self.inner)?;
+        drop(line_guard);
+
+        match done_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(SessionError::SessionFailed),
+        }
     }
 
     /// Closes the Session, flushing held deferred writes and ending all watches.
     pub async fn close(&self) -> Result<(), SessionError> {
-        Err(SessionError::NotImplemented)
+        let should_flush = {
+            let guard = self.inner.lock_state()?;
+            !guard.closed && !guard.failed && !self.inner.options.read_only
+        };
+        if should_flush {
+            self.flush_deferred().await?;
+        }
+        self.inner.wait_for_all_published().await?;
+
+        let mut guard = self.inner.lock_state()?;
+        if guard.closed {
+            return Ok(());
+        }
+        guard.closed = true;
+        guard.end_all_watchers(&WatchEnd::Ended);
+        guard.gate_notify.notify_waiters();
+        Ok(())
     }
 
     /// Returns true if the Session suffered a fatal storage error and must be reopened.
     #[must_use]
     pub fn is_failed(&self) -> bool {
-        false
+        self.inner.state.lock().is_ok_and(|guard| guard.failed)
     }
 }
+
+const _: Option<(Op, WatchEvent, CommitEvent)> = None;

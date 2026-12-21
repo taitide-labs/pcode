@@ -9,7 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-indexmap.workspace = true
 pcode-backend-core.workspace = true
 pcode-delta.workspace = true
 serde.workspace = true

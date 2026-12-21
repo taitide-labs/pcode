@@ -1,0 +1,757 @@
+//! Two-phase Typestate transaction handles ([`ReadTx`], [`WriteTx`], [`CommitDecision`]).
+
+use pcode_delta::{Change, JsonValue, Tracker};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::{
+    ConversationDocPolicy, ConversationId, ConversationOwnership, ConversationParent,
+    ConversationQuery, ConversationRecord, DocumentAddress, DocumentContent, DocumentCreate,
+    DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, DocumentScope, DocumentScopeKey,
+    DocumentScopeKind, DocumentSpec, EntryDraft, EntryHead, EntryId, EntryQuery, EntryRecord,
+    LatestForkPolicy, RewindableForkPolicy, ScanOrder, Seq, SessionError, StorageCounters,
+    StorageRefusal, StorageWrite, StoredDocument, SubmissionId, SubmissionRecord, TaskId,
+    TaskRecord, TouchKey, WatchFrame, visible_entries,
+};
+
+use super::state::{CachedDoc, DocWatchUpdate, SessionInner, StagedAction, StagedDocChange};
+
+/// Sealed outcome produced by a two-phase transaction callback (`ADR-0003`).
+pub struct CommitDecision<R> {
+    pub(super) output: R,
+    pub(super) actions: Vec<StagedAction>,
+    pub(super) touched_keys: BTreeSet<TouchKey>,
+    pub(super) next_counters: StorageCounters,
+}
+
+impl<R: std::fmt::Debug> std::fmt::Debug for CommitDecision<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitDecision")
+            .field("output", &self.output)
+            .field("action_count", &self.actions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R> CommitDecision<R> {
+    pub(super) fn is_deferred_eligible(&self) -> bool {
+        !self.actions.is_empty()
+            && self.actions.iter().all(|action| match action {
+                StagedAction::DocChange(change) => {
+                    !change.created_in_same_tx && change.scope.allows_deferred()
+                }
+                StagedAction::Direct { .. } => false,
+            })
+    }
+}
+
+/// Phase-1 async read handle (`ADR-0003`): supports keyed reads through `KeyTouchGate` and no writes.
+pub struct ReadTx<'tx> {
+    inner: &'tx SessionInner,
+}
+
+impl std::fmt::Debug for ReadTx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadTx").finish_non_exhaustive()
+    }
+}
+
+impl<'tx> ReadTx<'tx> {
+    pub(super) const fn new(inner: &'tx SessionInner) -> Self {
+        Self { inner }
+    }
+
+    /// Reads a conversation record by ID.
+    pub async fn conversation(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<ConversationRecord>, SessionError> {
+        self.inner.wait_for_key(&TouchKey::Conversation(id)).await?;
+        Ok(self.inner.storage.get_conversation(id)?)
+    }
+
+    /// Reads an entry record by ID.
+    pub async fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>, SessionError> {
+        self.inner.wait_for_key(&TouchKey::Entry(id)).await?;
+        Ok(self.inner.storage.get_entry(id)?)
+    }
+
+    /// Reads a task record by ID.
+    pub async fn task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
+        self.inner.wait_for_key(&TouchKey::Task(id)).await?;
+        Ok(self.inner.storage.get_task(id)?)
+    }
+
+    /// Reads a submission record by ID.
+    pub async fn submission(
+        &self,
+        id: SubmissionId,
+    ) -> Result<Option<SubmissionRecord>, SessionError> {
+        self.inner.wait_for_key(&TouchKey::Submission(id)).await?;
+        Ok(self.inner.storage.get_submission(id)?)
+    }
+
+    /// Reads a submission by conversation-scoped idempotency request ID.
+    pub async fn submission_by_request_id(
+        &self,
+        conversation_id: ConversationId,
+        request_id: &str,
+    ) -> Result<Option<SubmissionRecord>, SessionError> {
+        self.inner
+            .wait_for_key(&TouchKey::RequestId(conversation_id, request_id.to_owned()))
+            .await?;
+        Ok(self
+            .inner
+            .storage
+            .get_submission_by_request_id(conversation_id, request_id)?)
+    }
+
+    /// Reads an existing live document at `address` without creating it.
+    pub async fn find_doc(
+        &self,
+        address: &DocumentAddress,
+    ) -> Result<Option<StoredDocument>, SessionError> {
+        self.inner
+            .wait_for_key(&TouchKey::DocumentAddress(address.clone()))
+            .await?;
+        let deferred_val = {
+            let guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            guard
+                .deferred_by_addr
+                .get(address)
+                .and_then(|id| guard.deferred_docs.get(id))
+                .map(|d| (d.id, d.version, Arc::clone(&d.current_value)))
+        };
+        let mut stored = self
+            .inner
+            .storage
+            .find_document_by_address(address, DocumentPoint::Current)?;
+        if let (Some(doc), Some((def_id, def_ver, def_val))) = (&mut stored, deferred_val)
+            && doc.record.id == def_id
+        {
+            doc.version = def_ver;
+            doc.value = (*def_val).clone();
+        }
+        Ok(stored)
+    }
+
+    /// Consumes the read phase and enters the strictly synchronous write phase (`ADR-0003`).
+    pub fn write<R, F>(self, f: F) -> Result<CommitDecision<R>, SessionError>
+    where
+        F: FnOnce(&mut WriteTx<'tx>) -> Result<R, SessionError>,
+    {
+        let counters = {
+            let guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            guard.counters
+        };
+        let mut writer = WriteTx {
+            inner: self.inner,
+            counters,
+            actions: Vec::new(),
+            touched_keys: BTreeSet::new(),
+            staged_convs: BTreeMap::new(),
+            staged_entries: BTreeMap::new(),
+            staged_docs: BTreeMap::new(),
+            created_docs: BTreeSet::new(),
+        };
+        let output = f(&mut writer)?;
+        Ok(CommitDecision {
+            output,
+            actions: writer.actions,
+            touched_keys: writer.touched_keys,
+            next_counters: writer.counters,
+        })
+    }
+
+    /// Finishes the transaction with no writes.
+    #[must_use]
+    pub fn read_only<R>(self, output: R) -> CommitDecision<R> {
+        let counters = self
+            .inner
+            .state
+            .lock()
+            .map_or_else(|_| StorageCounters::default(), |g| g.counters);
+        CommitDecision {
+            output,
+            actions: Vec::new(),
+            touched_keys: BTreeSet::new(),
+            next_counters: counters,
+        }
+    }
+}
+
+/// Phase-2 strictly synchronous write handle (`ADR-0003`): cannot `.await` or read table rows.
+pub struct WriteTx<'tx> {
+    inner: &'tx SessionInner,
+    counters: StorageCounters,
+    actions: Vec<StagedAction>,
+    touched_keys: BTreeSet<TouchKey>,
+    staged_convs: BTreeMap<ConversationId, ConversationRecord>,
+    staged_entries: BTreeMap<EntryId, EntryRecord>,
+    staged_docs: BTreeMap<DocumentId, CachedDoc>,
+    created_docs: BTreeSet<DocumentId>,
+}
+
+impl std::fmt::Debug for WriteTx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteTx")
+            .field("staged_actions", &self.actions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn scope_matches_spec(spec: &DocumentSpec, scope: &DocumentScope) -> bool {
+    match (spec.scope_kind, scope) {
+        (DocumentScopeKind::Session, DocumentScope::Session)
+        | (DocumentScopeKind::Task, DocumentScope::Task { .. }) => true,
+        (DocumentScopeKind::Conversation(expected), DocumentScope::Conversation { policy, .. }) => {
+            expected == *policy
+        }
+        (
+            DocumentScopeKind::Session,
+            DocumentScope::Conversation { .. } | DocumentScope::Task { .. },
+        )
+        | (
+            DocumentScopeKind::Conversation(_),
+            DocumentScope::Session | DocumentScope::Task { .. },
+        )
+        | (DocumentScopeKind::Task, DocumentScope::Session | DocumentScope::Conversation { .. }) => {
+            false
+        }
+    }
+}
+
+fn doc_should_copy_on_fork(scope: &DocumentScope) -> Option<bool> {
+    match scope {
+        DocumentScope::Conversation { policy, .. } => match policy {
+            ConversationDocPolicy::Latest {
+                fork: LatestForkPolicy::Current,
+            }
+            | ConversationDocPolicy::Rewindable {
+                fork: RewindableForkPolicy::Current,
+            } => Some(false),
+            ConversationDocPolicy::Rewindable {
+                fork: RewindableForkPolicy::AsOf,
+            } => Some(true),
+            ConversationDocPolicy::Latest {
+                fork: LatestForkPolicy::Initial,
+            }
+            | ConversationDocPolicy::Rewindable {
+                fork: RewindableForkPolicy::Initial,
+            } => None,
+        },
+        DocumentScope::Session | DocumentScope::Task { .. } => None,
+    }
+}
+
+impl WriteTx<'_> {
+    fn alloc_conv_id(&mut self) -> Result<ConversationId, SessionError> {
+        let next = self.counters.last_conversation_id.saturating_add(1);
+        let Some(id) = ConversationId::new(next) else {
+            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: "conversation id overflow".to_owned(),
+            }));
+        };
+        self.counters.last_conversation_id = next;
+        Ok(id)
+    }
+
+    fn alloc_entry_id(&mut self) -> Result<EntryId, SessionError> {
+        let next = self.counters.last_entry_id.saturating_add(1);
+        let Some(id) = EntryId::new(next) else {
+            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: "entry id overflow".to_owned(),
+            }));
+        };
+        self.counters.last_entry_id = next;
+        Ok(id)
+    }
+
+    fn alloc_doc_id(&mut self) -> Result<DocumentId, SessionError> {
+        let next = self.counters.last_document_id.saturating_add(1);
+        let Some(id) = DocumentId::new(next) else {
+            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: "document id overflow".to_owned(),
+            }));
+        };
+        self.counters.last_document_id = next;
+        Ok(id)
+    }
+
+    fn conversation_exists(&self, id: ConversationId) -> Result<bool, SessionError> {
+        if self.staged_convs.contains_key(&id) {
+            return Ok(true);
+        }
+        Ok(self.inner.storage.get_conversation(id)?.is_some())
+    }
+
+    fn resolve_doc(&self, id: DocumentId) -> Result<CachedDoc, SessionError> {
+        if let Some(staged) = self.staged_docs.get(&id) {
+            return Ok(staged.clone());
+        }
+        {
+            let guard = self.inner.lock_state()?;
+            if let Some(deferred) = guard.deferred_docs.get(&id)
+                && let Some(cached) = guard.doc_cache.get(&id)
+            {
+                let mut cloned = cached.clone();
+                cloned.value = Arc::clone(&deferred.current_value);
+                return Ok(cloned);
+            }
+            if let Some(cached) = guard.doc_cache.get(&id) {
+                return Ok(cached.clone());
+            }
+        }
+        let Some(stored) = self
+            .inner
+            .storage
+            .get_document(id, DocumentPoint::Current)?
+        else {
+            return Err(SessionError::Refused(StorageRefusal::DocumentNotFound {
+                id,
+            }));
+        };
+        Ok(CachedDoc {
+            address: stored.record.address(),
+            scope: stored.record.scope,
+            version: stored.version,
+            value: Arc::new(stored.value),
+            deltas_since_base: stored.deltas_since_base,
+            retired: stored.record.retired_at.is_some(),
+        })
+    }
+
+    fn collect_all_conversations(&self) -> Result<Vec<ConversationRecord>, SessionError> {
+        let mut by_id: BTreeMap<ConversationId, ConversationRecord> = BTreeMap::new();
+        let mut cursor = None;
+        loop {
+            let page = self.inner.storage.scan_conversations(
+                &ConversationQuery::default(),
+                256,
+                cursor,
+            )?;
+            for conv in page.items {
+                by_id.insert(conv.id, conv);
+            }
+            match page.next {
+                Some(next_cur) => cursor = Some(next_cur),
+                None => break,
+            }
+        }
+        for (id, conv) in &self.staged_convs {
+            by_id.insert(*id, conv.clone());
+        }
+        Ok(by_id.into_values().collect())
+    }
+
+    fn collect_entries_for_chain(
+        &self,
+        convs: &[ConversationRecord],
+        start: ConversationId,
+    ) -> Result<Vec<EntryRecord>, SessionError> {
+        let conv_map: BTreeMap<ConversationId, &ConversationRecord> =
+            convs.iter().map(|c| (c.id, c)).collect();
+        let mut chain_ids = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut cur = start;
+        while visited.insert(cur) {
+            chain_ids.push(cur);
+            if let Some(conv) = conv_map.get(&cur)
+                && let Some(ref parent) = conv.parent
+            {
+                cur = parent.conversation_id;
+            } else {
+                break;
+            }
+        }
+
+        let mut all_entries = Vec::new();
+        for cid in chain_ids {
+            let mut cursor = None;
+            loop {
+                let page = self.inner.storage.scan_entries(
+                    &EntryQuery {
+                        conversation_id: cid,
+                        min_entry_id: None,
+                        max_entry_id: None,
+                        order: ScanOrder::Ascending,
+                    },
+                    256,
+                    cursor,
+                )?;
+                all_entries.extend(page.items);
+                match page.next {
+                    Some(next_cur) => cursor = Some(next_cur),
+                    None => break,
+                }
+            }
+        }
+        for entry in self.staged_entries.values() {
+            all_entries.push(entry.clone());
+        }
+        Ok(all_entries)
+    }
+
+    /// Allocates and creates a new conversation record.
+    pub fn create_conversation(
+        &mut self,
+        ownership: ConversationOwnership,
+    ) -> Result<ConversationId, SessionError> {
+        let id = self.alloc_conv_id()?;
+        let owner = match ownership {
+            ConversationOwnership::Ownerless => None,
+            ConversationOwnership::Task(owner) => Some(owner),
+        };
+        let record = ConversationRecord {
+            id,
+            parent: None,
+            owner,
+        };
+        self.staged_convs.insert(id, record.clone());
+        self.touched_keys.insert(TouchKey::Conversation(id));
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::Conversation { value: record }),
+            cache_insert: None,
+            watch_update: None,
+        });
+        Ok(id)
+    }
+
+    /// Forks a parent conversation at `at_entry_id`, copying parent documents per fork policy.
+    pub fn fork_conversation(
+        &mut self,
+        parent_id: ConversationId,
+        at_entry_id: EntryId,
+        ownership: ConversationOwnership,
+    ) -> Result<ConversationId, SessionError> {
+        if !self.conversation_exists(parent_id)? {
+            return Err(SessionError::ConversationNotFound { id: parent_id });
+        }
+
+        let convs = self.collect_all_conversations()?;
+        let entries = self.collect_entries_for_chain(&convs, parent_id)?;
+        let visible = visible_entries(parent_id, &convs, &entries);
+        if !visible.iter().any(|e| e.id == at_entry_id) {
+            return Err(SessionError::InvalidForkPoint {
+                conversation_id: parent_id,
+                entry_id: at_entry_id,
+            });
+        }
+
+        let as_of_point = match self.inner.storage.get_entry_seq(at_entry_id)? {
+            Some(seq) => DocumentPoint::At(seq),
+            None => DocumentPoint::Current,
+        };
+
+        let child_id = self.alloc_conv_id()?;
+        let owner = match ownership {
+            ConversationOwnership::Ownerless => None,
+            ConversationOwnership::Task(owner) => Some(owner),
+        };
+        let record = ConversationRecord {
+            id: child_id,
+            parent: Some(ConversationParent {
+                conversation_id: parent_id,
+                at: at_entry_id,
+            }),
+            owner,
+        };
+        self.staged_convs.insert(child_id, record.clone());
+        self.touched_keys.insert(TouchKey::Conversation(child_id));
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::Conversation { value: record }),
+            cache_insert: None,
+            watch_update: None,
+        });
+
+        self.copy_fork_documents(parent_id, child_id, as_of_point)?;
+        Ok(child_id)
+    }
+
+    fn copy_fork_documents(
+        &mut self,
+        parent_id: ConversationId,
+        child_id: ConversationId,
+        as_of_point: DocumentPoint,
+    ) -> Result<(), SessionError> {
+        let current_docs = self.inner.storage.query_documents(&DocumentQuery {
+            scope: DocumentScopeKey::Conversation(parent_id),
+            at: DocumentPoint::Current,
+            kind: None,
+        })?;
+        for doc in current_docs {
+            if doc_should_copy_on_fork(&doc.record.scope) == Some(false) {
+                self.stage_doc_copy(&doc, child_id, DocumentPoint::Current)?;
+            }
+        }
+
+        let as_of_docs = self.inner.storage.query_documents(&DocumentQuery {
+            scope: DocumentScopeKey::Conversation(parent_id),
+            at: as_of_point,
+            kind: None,
+        })?;
+        for doc in as_of_docs {
+            if doc_should_copy_on_fork(&doc.record.scope) == Some(true) {
+                self.stage_doc_copy(&doc, child_id, as_of_point)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_doc_copy(
+        &mut self,
+        source: &StoredDocument,
+        child_id: ConversationId,
+        at: DocumentPoint,
+    ) -> Result<(), SessionError> {
+        let DocumentScope::Conversation { policy, .. } = source.record.scope else {
+            return Ok(());
+        };
+        let new_id = self.alloc_doc_id()?;
+        let new_scope = DocumentScope::Conversation {
+            conversation_id: child_id,
+            policy,
+        };
+        let create = DocumentCreate {
+            id: new_id,
+            kind: source.record.kind.clone(),
+            key: source.record.key.clone(),
+            scope: new_scope.clone(),
+        };
+        let addr = create.address();
+        let cached = CachedDoc {
+            address: addr.clone(),
+            scope: new_scope,
+            version: source.version,
+            value: Arc::new(source.value.clone()),
+            deltas_since_base: 0,
+            retired: false,
+        };
+        self.staged_docs.insert(new_id, cached.clone());
+        self.created_docs.insert(new_id);
+        self.touched_keys.insert(TouchKey::DocumentId(new_id));
+        self.touched_keys.insert(TouchKey::DocumentAddress(addr));
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::DocumentCopy {
+                record: create,
+                source_id: source.record.id,
+                at,
+            }),
+            cache_insert: Some((new_id, cached)),
+            watch_update: None,
+        });
+        Ok(())
+    }
+
+    /// Appends an immutable entry to `conversation_id`.
+    pub fn append_entry(
+        &mut self,
+        conversation_id: ConversationId,
+        draft: EntryDraft,
+    ) -> Result<EntryId, SessionError> {
+        if !self.conversation_exists(conversation_id)? {
+            return Err(SessionError::ConversationNotFound {
+                id: conversation_id,
+            });
+        }
+        let id = self.alloc_entry_id()?;
+        let head = match draft.head {
+            Some(EntryHead::Entry(target)) => Some(target),
+            Some(EntryHead::SelfEntry) => Some(id),
+            None => None,
+        };
+        let record = EntryRecord {
+            id,
+            conversation_id,
+            kind: draft.kind,
+            model: draft.model,
+            data: draft.data,
+            head,
+            edits: draft.edits,
+            by_task_id: draft.by_task_id,
+        };
+        self.staged_entries.insert(id, record.clone());
+        self.touched_keys.insert(TouchKey::Entry(id));
+        self.touched_keys
+            .insert(TouchKey::ConversationTail(conversation_id));
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::Entry { value: record }),
+            cache_insert: None,
+            watch_update: None,
+        });
+        Ok(id)
+    }
+
+    /// Creates or replaces a task record.
+    pub fn upsert_task(&mut self, record: TaskRecord) -> Result<(), SessionError> {
+        if record.id.get() > self.counters.last_task_id {
+            self.counters.last_task_id = record.id.get();
+        }
+        self.touched_keys.insert(TouchKey::Task(record.id));
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::Task { value: record }),
+            cache_insert: None,
+            watch_update: None,
+        });
+        Ok(())
+    }
+
+    /// Creates or replaces a submission record.
+    pub fn upsert_submission(&mut self, record: SubmissionRecord) -> Result<(), SessionError> {
+        if record.id.get() > self.counters.last_submission_id {
+            self.counters.last_submission_id = record.id.get();
+        }
+        self.touched_keys.insert(TouchKey::Submission(record.id));
+        if let Some(ref req_id) = record.request_id {
+            self.touched_keys
+                .insert(TouchKey::RequestId(record.conversation_id, req_id.clone()));
+        }
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::Submission { value: record }),
+            cache_insert: None,
+            watch_update: None,
+        });
+        Ok(())
+    }
+
+    /// Explicitly creates a document incarnation at `scope` (with optional family `key`).
+    pub fn create_doc(
+        &mut self,
+        spec: &DocumentSpec,
+        scope: DocumentScope,
+        key: Option<String>,
+    ) -> Result<DocumentId, SessionError> {
+        if !scope_matches_spec(spec, &scope) {
+            return Err(SessionError::DocumentMismatch {
+                kind: spec.kind.clone(),
+            });
+        }
+        let id = self.alloc_doc_id()?;
+        let create = DocumentCreate {
+            id,
+            kind: spec.kind.clone(),
+            key,
+            scope: scope.clone(),
+        };
+        let addr = create.address();
+        let initial_arc = Arc::new(spec.initial.clone());
+        let cached = CachedDoc {
+            address: addr.clone(),
+            scope,
+            version: spec.version,
+            value: Arc::clone(&initial_arc),
+            deltas_since_base: 0,
+            retired: false,
+        };
+        self.staged_docs.insert(id, cached.clone());
+        self.created_docs.insert(id);
+        self.touched_keys.insert(TouchKey::DocumentId(id));
+        self.touched_keys.insert(TouchKey::DocumentAddress(addr));
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::DocumentCreate {
+                record: create,
+                content: DocumentContent::Base {
+                    version: spec.version,
+                    value: (*initial_arc).clone(),
+                },
+            }),
+            cache_insert: Some((id, cached)),
+            watch_update: None,
+        });
+        Ok(id)
+    }
+
+    /// Mutates a live document through a scoped [`Change`] tracker draft.
+    pub fn change_doc<F>(
+        &mut self,
+        id: DocumentId,
+        spec: &DocumentSpec,
+        edit: F,
+    ) -> Result<(), SessionError>
+    where
+        F: FnOnce(&mut Change<'_>) -> Result<(), SessionError>,
+    {
+        let doc = self.resolve_doc(id)?;
+        if doc.retired {
+            return Err(SessionError::Refused(StorageRefusal::DocumentRetired {
+                id,
+            }));
+        }
+        if doc.address.kind != spec.kind || !scope_matches_spec(spec, &doc.scope) {
+            return Err(SessionError::DocumentMismatch {
+                kind: spec.kind.clone(),
+            });
+        }
+
+        let tracker = Tracker::new(JsonValue::Object((*doc.value).clone()));
+        let mut draft = tracker.begin_change();
+        edit(&mut draft)?;
+        let prepared = draft.prepare();
+        if prepared.ops().is_empty() {
+            return Ok(());
+        }
+
+        let JsonValue::Object(next_obj) = prepared.value().clone() else {
+            return Err(SessionError::DocumentMismatch {
+                kind: spec.kind.clone(),
+            });
+        };
+        let next_arc = Arc::new(next_obj);
+        let ops = prepared.ops().to_vec();
+
+        let mut updated_cache = doc.clone();
+        updated_cache.version = spec.version;
+        updated_cache.value = Arc::clone(&next_arc);
+        self.staged_docs.insert(id, updated_cache);
+
+        self.touched_keys.insert(TouchKey::DocumentId(id));
+        self.touched_keys
+            .insert(TouchKey::DocumentAddress(doc.address.clone()));
+        self.actions.push(StagedAction::DocChange(StagedDocChange {
+            id,
+            address: doc.address,
+            scope: doc.scope,
+            version: spec.version,
+            next_value: next_arc,
+            ops,
+            deltas_since_base: doc.deltas_since_base,
+            checkpoint_when: Arc::clone(&spec.checkpoint_when),
+            created_in_same_tx: self.created_docs.contains(&id),
+        }));
+        Ok(())
+    }
+
+    /// Retires an existing live document incarnation.
+    pub fn retire_doc(&mut self, id: DocumentId) -> Result<(), SessionError> {
+        let mut doc = self.resolve_doc(id)?;
+        if doc.retired {
+            return Err(SessionError::Refused(StorageRefusal::DocumentRetired {
+                id,
+            }));
+        }
+        doc.retired = true;
+        let last_value = Arc::clone(&doc.value);
+        let address = doc.address.clone();
+        self.staged_docs.insert(id, doc.clone());
+        self.touched_keys.insert(TouchKey::DocumentId(id));
+        self.touched_keys
+            .insert(TouchKey::DocumentAddress(address.clone()));
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::DocumentRetire { id }),
+            cache_insert: Some((id, doc)),
+            watch_update: Some(DocWatchUpdate {
+                address,
+                frame: WatchFrame {
+                    value: last_value,
+                    ops: Vec::new(),
+                    retired: true,
+                },
+            }),
+        });
+        Ok(())
+    }
+}
+
+const _: Option<(DocumentRecord, Seq)> = None;

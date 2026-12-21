@@ -1513,8 +1513,6 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -2396,8 +2394,11 @@ name = "pcode-backend-infra"
 version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
+ "pcode-delta",
  "pcode-session",
  "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2439,7 +2440,6 @@ version = "0.1.0"
 name = "pcode-session"
 version = "0.1.0"
 dependencies = [
- "indexmap",
  "pcode-backend-core",
  "pcode-delta",
  "serde",

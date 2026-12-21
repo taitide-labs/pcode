@@ -36,7 +36,6 @@ pub struct DocumentWatch {
     ended: Option<WatchEnd>,
 }
 
-#[expect(dead_code, reason = "constructed by Session in Commit 3")]
 #[derive(Debug)]
 pub(crate) enum WatchEvent {
     Frame(WatchFrame),
@@ -44,7 +43,6 @@ pub(crate) enum WatchEvent {
 }
 
 impl DocumentWatch {
-    #[expect(dead_code, reason = "constructed by Session in Commit 3")]
     pub(crate) fn new(initial: Arc<JsonObject>, rx: mpsc::UnboundedReceiver<WatchEvent>) -> Self {
         Self {
             current: initial,
@@ -107,7 +105,6 @@ pub struct CommitObservation {
     ended: Option<WatchEnd>,
 }
 
-#[expect(dead_code, reason = "constructed by Session in Commit 3")]
 #[derive(Debug)]
 pub(crate) enum CommitEvent {
     Commit(CommitPublication),
@@ -115,7 +112,6 @@ pub(crate) enum CommitEvent {
 }
 
 impl CommitObservation {
-    #[expect(dead_code, reason = "constructed by Session in Commit 3")]
     pub(crate) fn new(rx: mpsc::UnboundedReceiver<CommitEvent>) -> Self {
         Self { rx, ended: None }
     }

@@ -1,14 +1,18 @@
 //! SQLite WAL implementation of [`pcode_session::Storage`] with prefix-atomic multi-batch commits.
 
+mod commit;
+mod queries;
+mod schema;
+
 use pcode_session::{
     CommitOutcome, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress,
     DocumentId, DocumentPoint, DocumentQuery, EntryId, EntryQuery, EntryRecord, Page, Seq, Storage,
-    StorageError, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord,
-    TaskId, TaskQuery, TaskRecord,
+    StorageCounters, StorageError, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery,
+    SubmissionRecord, TaskId, TaskQuery, TaskRecord,
 };
 use rusqlite::Connection;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Embedded SQLite storage backend supporting both in-memory and WAL file databases.
 #[derive(Debug)]
@@ -19,9 +23,8 @@ pub struct SqliteStorage {
 impl SqliteStorage {
     /// Opens an in-memory SQLite database initialized with the session schema.
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        let conn = Connection::open_in_memory().map_err(|err| StorageError::Backend {
-            detail: err.to_string(),
-        })?;
+        let conn = Connection::open_in_memory().map_err(schema::db_err)?;
+        schema::init_schema(&conn, false)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -29,17 +32,17 @@ impl SqliteStorage {
 
     /// Opens a file-backed SQLite database in WAL mode initialized with the session schema.
     pub fn open_file(path: &Path) -> Result<Self, StorageError> {
-        let conn = Connection::open(path).map_err(|err| StorageError::Backend {
-            detail: err.to_string(),
-        })?;
+        let conn = Connection::open(path).map_err(schema::db_err)?;
+        schema::init_schema(&conn, true)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    #[expect(dead_code, reason = "used by SqliteStorage implementation in Commit 3")]
-    fn connection(&self) -> &Mutex<Connection> {
-        &self.conn
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.conn.lock().map_err(|_| StorageError::Backend {
+            detail: "sqlite storage mutex poisoned".to_owned(),
+        })
     }
 }
 
@@ -49,16 +52,30 @@ impl Storage for SqliteStorage {
         batches: &[Vec<StorageWrite>],
         receive: &mut dyn FnMut(usize, Seq),
     ) -> Result<CommitOutcome, StorageError> {
-        let _unused = (batches, receive);
-        Err(StorageError::NotImplemented)
+        let result = {
+            let mut conn = self.lock_conn()?;
+            commit::commit_batches(&mut conn, batches)?
+        };
+        for (idx, seq) in &result.receipts {
+            receive(*idx, *seq);
+        }
+        match result.refusal {
+            None => Ok(CommitOutcome::Stored {
+                stored: result.receipts.len(),
+            }),
+            Some(refused) => Ok(CommitOutcome::Refused {
+                stored: result.receipts.len(),
+                refused,
+            }),
+        }
     }
 
     fn get_conversation(
         &self,
         id: ConversationId,
     ) -> Result<Option<ConversationRecord>, StorageError> {
-        let _unused = id;
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::get_conversation(&conn, id)
     }
 
     fn scan_conversations(
@@ -67,13 +84,18 @@ impl Storage for SqliteStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<ConversationRecord>, StorageError> {
-        let _unused = (query, limit, cursor);
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::scan_conversations(&conn, query, limit, cursor)
     }
 
     fn get_entry(&self, id: EntryId) -> Result<Option<EntryRecord>, StorageError> {
-        let _unused = id;
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::get_entry(&conn, id)
+    }
+
+    fn get_entry_seq(&self, id: EntryId) -> Result<Option<Seq>, StorageError> {
+        let conn = self.lock_conn()?;
+        queries::get_entry_seq(&conn, id)
     }
 
     fn scan_entries(
@@ -82,13 +104,13 @@ impl Storage for SqliteStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<EntryRecord>, StorageError> {
-        let _unused = (query, limit, cursor);
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::scan_entries(&conn, query, limit, cursor)
     }
 
     fn get_task(&self, id: TaskId) -> Result<Option<TaskRecord>, StorageError> {
-        let _unused = id;
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::get_task(&conn, id)
     }
 
     fn scan_tasks(
@@ -97,13 +119,13 @@ impl Storage for SqliteStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<TaskRecord>, StorageError> {
-        let _unused = (query, limit, cursor);
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::scan_tasks(&conn, query, limit, cursor)
     }
 
     fn get_submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>, StorageError> {
-        let _unused = id;
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::get_submission(&conn, id)
     }
 
     fn get_submission_by_request_id(
@@ -111,8 +133,8 @@ impl Storage for SqliteStorage {
         conversation_id: ConversationId,
         request_id: &str,
     ) -> Result<Option<SubmissionRecord>, StorageError> {
-        let _unused = (conversation_id, request_id);
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::get_submission_by_request_id(&conn, conversation_id, request_id)
     }
 
     fn scan_submissions(
@@ -121,8 +143,8 @@ impl Storage for SqliteStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<SubmissionRecord>, StorageError> {
-        let _unused = (query, limit, cursor);
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::scan_submissions(&conn, query, limit, cursor)
     }
 
     fn get_document(
@@ -130,8 +152,8 @@ impl Storage for SqliteStorage {
         id: DocumentId,
         at: DocumentPoint,
     ) -> Result<Option<StoredDocument>, StorageError> {
-        let _unused = (id, at);
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::get_document(&conn, id, at)
     }
 
     fn find_document_by_address(
@@ -139,16 +161,17 @@ impl Storage for SqliteStorage {
         address: &DocumentAddress,
         at: DocumentPoint,
     ) -> Result<Option<StoredDocument>, StorageError> {
-        let _unused = (address, at);
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::find_document_by_address(&conn, address, at)
     }
 
     fn query_documents(&self, query: &DocumentQuery) -> Result<Vec<StoredDocument>, StorageError> {
-        let _unused = query;
-        Err(StorageError::NotImplemented)
+        let conn = self.lock_conn()?;
+        queries::query_documents(&conn, query)
     }
 
-    fn next_counters(&self) -> Result<pcode_session::StorageCounters, StorageError> {
-        Err(StorageError::NotImplemented)
+    fn next_counters(&self) -> Result<StorageCounters, StorageError> {
+        let conn = self.lock_conn()?;
+        queries::next_counters(&conn)
     }
 }
