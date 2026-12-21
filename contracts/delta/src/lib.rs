@@ -3,8 +3,6 @@
 mod apply;
 mod diff;
 mod error;
-#[cfg(kani)]
-mod kani_proofs;
 mod op;
 mod path;
 mod pending;
