@@ -2,6 +2,8 @@
 
 #[cfg(kani)]
 mod kani_proofs;
+#[cfg(test)]
+mod tests;
 
 /// Re-export of crates under verification so integration suites share one entry point.
 pub use pcode_backend_core as core_primitives;

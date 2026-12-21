@@ -3,7 +3,6 @@
 use indexmap::IndexMap;
 use pcode_backend_core::Clock;
 use pcode_delta::{Change, JsonObject, Tracker};
-use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -269,15 +268,10 @@ impl Session {
     }
 
     /// Executes an atomic two-phase transaction on the single mutation line.
-    pub async fn commit<R, F, Fut>(
-        &self,
-        options: CommitOptions,
-        callback: F,
-    ) -> Result<R, SessionError>
+    pub async fn commit<R, F>(&self, options: CommitOptions, callback: F) -> Result<R, SessionError>
     where
         R: Send + 'static,
-        F: FnOnce(ReadTx<'_>) -> Fut,
-        Fut: Future<Output = Result<CommitDecision<R>, SessionError>>,
+        F: AsyncFnOnce(ReadTx<'_>) -> Result<CommitDecision<R>, SessionError>,
     {
         let _unused = (&self.storage, &self.options, options, callback);
         Err(SessionError::NotImplemented)
