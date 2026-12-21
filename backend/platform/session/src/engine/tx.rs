@@ -153,6 +153,7 @@ impl<'tx> ReadTx<'tx> {
             touched_keys: BTreeSet::new(),
             staged_convs: BTreeMap::new(),
             staged_entries: BTreeMap::new(),
+            staged_tasks: BTreeMap::new(),
             staged_docs: BTreeMap::new(),
             created_docs: BTreeSet::new(),
         };
@@ -190,6 +191,7 @@ pub struct WriteTx<'tx> {
     touched_keys: BTreeSet<TouchKey>,
     staged_convs: BTreeMap<ConversationId, ConversationRecord>,
     staged_entries: BTreeMap<EntryId, EntryRecord>,
+    staged_tasks: BTreeMap<TaskId, TaskRecord>,
     staged_docs: BTreeMap<DocumentId, CachedDoc>,
     created_docs: BTreeSet<DocumentId>,
 }
@@ -584,6 +586,52 @@ impl WriteTx<'_> {
         Ok(id)
     }
 
+    fn alloc_task_id(&mut self) -> Result<TaskId, SessionError> {
+        let next = self.counters.last_task_id.saturating_add(1);
+        let Some(id) = TaskId::new(next) else {
+            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: "task id overflow".to_owned(),
+            }));
+        };
+        self.counters.last_task_id = next;
+        Ok(id)
+    }
+
+    pub(crate) fn candidate_task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
+        if let Some(staged) = self.staged_tasks.get(&id) {
+            return Ok(Some(staged.clone()));
+        }
+        Ok(self.inner.storage.get_task(id)?)
+    }
+
+    pub(crate) fn collect_candidate_tasks(&self) -> Result<Vec<TaskRecord>, SessionError> {
+        let mut by_id: BTreeMap<TaskId, TaskRecord> = BTreeMap::new();
+        let mut cursor = None;
+        loop {
+            let page = self
+                .inner
+                .storage
+                .scan_tasks(&crate::TaskQuery::default(), 256, cursor)?;
+            for task in page.items {
+                by_id.insert(task.id, task);
+            }
+            match page.next {
+                Some(next_cur) => cursor = Some(next_cur),
+                None => break,
+            }
+        }
+        for (id, task) in &self.staged_tasks {
+            by_id.insert(*id, task.clone());
+        }
+        Ok(by_id.into_values().collect())
+    }
+
+    pub(crate) fn collect_candidate_conversations(
+        &self,
+    ) -> Result<Vec<ConversationRecord>, SessionError> {
+        self.collect_all_conversations()
+    }
+
     /// Creates a new durable task with explicit ownership and initial checkpoint (`spec.md §5.1, §5.5`).
     pub fn create_task(
         &mut self,
@@ -593,8 +641,74 @@ impl WriteTx<'_> {
         initial_checkpoint: JsonValue,
         options: &crate::TaskCreateOptions,
     ) -> Result<TaskId, SessionError> {
-        let _unused = (kind.into(), version, input, initial_checkpoint, options);
-        Err(SessionError::TaskSchedulerNotImplemented)
+        if !self.conversation_exists(options.conversation_id)? {
+            return Err(SessionError::ConversationNotFound {
+                id: options.conversation_id,
+            });
+        }
+        let owner_task_id = match options.ownership {
+            crate::TaskOwnership::Conversation => None,
+            crate::TaskOwnership::Task(owner_id) => {
+                if options.background {
+                    return Err(SessionError::InvalidOwner {
+                        detail: "task-owned tasks cannot be background".to_owned(),
+                    });
+                }
+                let Some(owner) = self.candidate_task(owner_id)? else {
+                    return Err(SessionError::InvalidOwner {
+                        detail: format!("owner task {} does not exist", owner_id.get()),
+                    });
+                };
+                if owner.conversation_id != options.conversation_id {
+                    return Err(SessionError::InvalidOwner {
+                        detail: "owner task must belong to the same conversation".to_owned(),
+                    });
+                }
+                if owner.abort_requested
+                    || matches!(
+                        owner.status,
+                        crate::TaskStatus::Completing | crate::TaskStatus::Terminal
+                    )
+                {
+                    return Err(SessionError::InvalidOwner {
+                        detail: format!(
+                            "owner task {} is completing, terminal, or abort-marked",
+                            owner_id.get()
+                        ),
+                    });
+                }
+                Some(owner_id)
+            }
+        };
+
+        let id = self.alloc_task_id()?;
+        let envelope = crate::TaskEnvelopeData {
+            state: crate::TaskEnvelopeState::Pending {
+                checkpoint: initial_checkpoint,
+                wake: None,
+            },
+            memos: BTreeMap::new(),
+            abort_reason: None,
+            abandon_on_restart: options.abandon_on_restart,
+        };
+        let mut record = TaskRecord {
+            id,
+            conversation_id: options.conversation_id,
+            kind: kind.into(),
+            version,
+            input,
+            status: crate::TaskStatus::Pending,
+            state_data: JsonValue::Null,
+            owner_task_id,
+            background: options.background,
+            abort_requested: false,
+            restarts: 0,
+            started_at: None,
+            ended_at: None,
+        };
+        envelope.write_into(&mut record)?;
+        self.upsert_task(record)?;
+        Ok(id)
     }
 
     /// Delivers a structured signal to a live task inside the current transaction (`spec.md §5.7`).
@@ -606,14 +720,91 @@ impl WriteTx<'_> {
         value: JsonValue,
         now_ms: u64,
     ) -> Result<crate::SignalDeliveryResult, SessionError> {
-        let _unused = (task_id, spec, key, value, now_ms);
-        Err(SessionError::TaskSchedulerNotImplemented)
+        let Some(mut record) = self.candidate_task(task_id)? else {
+            return Ok(crate::SignalDeliveryResult::NotFound);
+        };
+        if record.abort_requested
+            || matches!(
+                record.status,
+                crate::TaskStatus::Completing | crate::TaskStatus::Terminal
+            )
+        {
+            return Ok(crate::SignalDeliveryResult::Closed);
+        }
+        if key.is_empty() || !spec.is_valid(&value) {
+            return Ok(crate::SignalDeliveryResult::Invalid);
+        }
+
+        let mut env = crate::TaskEnvelopeData::from_record(&record)?;
+        match env.get_signal_memo(spec.name(), key)? {
+            Some(crate::SignalMemoEntry::Value { .. }) => {
+                return Ok(crate::SignalDeliveryResult::Duplicate);
+            }
+            Some(crate::SignalMemoEntry::Expired { .. }) => {
+                return Ok(crate::SignalDeliveryResult::Closed);
+            }
+            None => {}
+        }
+
+        if let crate::TaskEnvelopeState::Sleeping {
+            until: Some(deadline),
+            ref signals,
+            ..
+        } = env.state
+            && now_ms >= deadline
+            && signals
+                .iter()
+                .any(|sig| sig.signal == spec.name() && sig.key == key)
+        {
+            env.set_signal_memo(
+                spec.name(),
+                key,
+                &crate::SignalMemoEntry::Expired { expired: true },
+            )?;
+            env.write_into(&mut record)?;
+            self.upsert_task(record)?;
+            return Ok(crate::SignalDeliveryResult::Closed);
+        }
+
+        env.set_signal_memo(
+            spec.name(),
+            key,
+            &crate::SignalMemoEntry::Value {
+                version: spec.version(),
+                value,
+                consumed: false,
+            },
+        )?;
+        env.write_into(&mut record)?;
+        self.upsert_task(record)?;
+        Ok(crate::SignalDeliveryResult::Delivered)
     }
 
     /// Retires all live documents scoped to `task_id` (`spec.md §5.3`).
     pub fn retire_task_docs(&mut self, task_id: TaskId) -> Result<usize, SessionError> {
-        let _unused = task_id;
-        Err(SessionError::TaskSchedulerNotImplemented)
+        let mut to_retire = BTreeSet::new();
+        let stored_docs = self.inner.storage.query_documents(&DocumentQuery {
+            scope: DocumentScopeKey::Task(task_id),
+            at: DocumentPoint::Current,
+            kind: None,
+        })?;
+        for doc in stored_docs {
+            to_retire.insert(doc.record.id);
+        }
+        for (doc_id, cached) in &self.staged_docs {
+            if cached.address.scope == DocumentScopeKey::Task(task_id) {
+                if cached.retired {
+                    let _removed = to_retire.remove(doc_id);
+                } else {
+                    to_retire.insert(*doc_id);
+                }
+            }
+        }
+        let count = to_retire.len();
+        for doc_id in to_retire {
+            self.retire_doc(doc_id)?;
+        }
+        Ok(count)
     }
 
     /// Creates or replaces a task record.
@@ -621,6 +812,7 @@ impl WriteTx<'_> {
         if record.id.get() > self.counters.last_task_id {
             self.counters.last_task_id = record.id.get();
         }
+        self.staged_tasks.insert(record.id, record.clone());
         self.touched_keys.insert(TouchKey::Task(record.id));
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::Task { value: record }),

@@ -505,6 +505,62 @@ impl Session {
     pub fn is_failed(&self) -> bool {
         self.inner.state.lock().is_ok_and(|guard| guard.failed)
     }
+
+    /// Returns the clock backing this Session.
+    #[must_use]
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.inner.options.clock
+    }
+
+    pub(crate) async fn scan_all_tasks(&self) -> Result<Vec<crate::TaskRecord>, SessionError> {
+        self.inner.check_open()?;
+        self.inner.wait_for_all_published().await?;
+        let mut out = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = self
+                .inner
+                .storage
+                .scan_tasks(&crate::TaskQuery::default(), 256, cursor)?;
+            out.extend(page.items);
+            match page.next {
+                Some(next_cur) => cursor = Some(next_cur),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn scan_all_conversations(
+        &self,
+    ) -> Result<Vec<crate::ConversationRecord>, SessionError> {
+        self.inner.check_open()?;
+        self.inner.wait_for_all_published().await?;
+        let mut out = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = self.inner.storage.scan_conversations(
+                &crate::ConversationQuery::default(),
+                256,
+                cursor,
+            )?;
+            out.extend(page.items);
+            match page.next {
+                Some(next_cur) => cursor = Some(next_cur),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn get_task_published(
+        &self,
+        id: crate::TaskId,
+    ) -> Result<Option<crate::TaskRecord>, SessionError> {
+        self.inner.check_open()?;
+        self.inner.wait_for_key(&TouchKey::Task(id)).await?;
+        Ok(self.inner.storage.get_task(id)?)
+    }
 }
 
 const _: Option<(Op, WatchEvent, CommitEvent)> = None;

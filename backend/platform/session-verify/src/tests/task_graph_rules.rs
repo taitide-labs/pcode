@@ -103,6 +103,9 @@ fn ownership_traversal_crosses_owned_conversations_and_stops_at_background_bound
 
     let conv_with_bg = ordinary_conversation_live_tasks(cid(1), true, &tasks, &convs);
     assert_eq!(conv_with_bg, vec![tid(1), tid(2), tid(3), tid(4), tid(5)]);
+
+    let conv2_ordinary = ordinary_conversation_live_tasks(cid(2), false, &tasks, &convs);
+    assert_eq!(conv2_ordinary, vec![tid(3)]);
 }
 
 #[test]
@@ -217,6 +220,13 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
         mk_task(12, 1, Some(10), false, false, &p),
     ]);
     assert_eq!(ff_marks, vec![tid(12)]);
+
+    let aborted_waiter_marks = derive_fail_fast_marks(&[
+        mk_task(10, 1, None, false, true, &ff_waiter_env),
+        mk_task(11, 1, Some(10), false, false, &ff_failed_env),
+        mk_task(12, 1, Some(10), false, false, &p),
+    ]);
+    assert!(aborted_waiter_marks.is_empty());
 }
 
 #[test]

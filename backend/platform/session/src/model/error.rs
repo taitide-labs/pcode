@@ -149,8 +149,4 @@ pub enum SessionError {
     /// Underlying JSON delta error.
     #[error("delta error: {0}")]
     Delta(#[from] DeltaError),
-
-    /// Placeholder error during Stage 2 test-first red phase.
-    #[error("task scheduler not implemented")]
-    TaskSchedulerNotImplemented,
 }
