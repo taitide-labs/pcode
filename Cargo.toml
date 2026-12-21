@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "contracts/core",
+  "contracts/delta",
   "client/sdk/port",
   "client/sdk/transports",
   "client/sdk/fakes",
@@ -13,7 +14,7 @@ members = [
   "backend/platform/infra",
   "backend/runtime",
   "backend/transports",
-  "apps/app",
+  "apps/app", "contracts/delta",
 ]
 
 [workspace.package]
@@ -30,10 +31,16 @@ nsh-platform-linux = { version = "0.10.0", default-features = false, features = 
 nsh-platform-macos = { version = "0.10.0", default-features = false, features = ["svg"] }
 nsh-platform-windows = { version = "0.10.0", default-features = false, features = ["svg", "net"] }
 nsh-testing = { version = "0.10.0", default-features = false }
+insta = { version = "1.49.0", default-features = false, features = ["json"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 let_underscore_drop = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 allow_attributes = "forbid"
