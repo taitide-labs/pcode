@@ -37,7 +37,7 @@ local all_steps = new Mapping {
     profiles = List("docs", "!fix")
     depends = List("rumdl")
     glob = List("**/*.md")
-    check = "lychee --config .config/lychee.toml --offline --no-progress {{files}}"
+    check = "lychee --config .config/lychee.toml --offline --no-progress --root-dir \"$(pwd)\" {{files}}"
   }
 
   ["typos"] = (Builtins.typos) {
