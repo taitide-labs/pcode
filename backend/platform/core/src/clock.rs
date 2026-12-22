@@ -18,13 +18,17 @@ impl SimClock {
     }
 
     pub fn advance_ms(&self, delta_ms: u64) -> u64 {
-        let prev = self
-            .now_ms
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                Some(cur.saturating_add(delta_ms))
-            })
-            .unwrap_or(u64::MAX);
-        prev.saturating_add(delta_ms)
+        let mut cur = self.now_ms.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_add(delta_ms);
+            match self
+                .now_ms
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub fn set_ms(&self, timestamp_ms: u64) {
@@ -43,6 +47,7 @@ mod kani_proofs {
     use super::{Clock, SimClock};
 
     #[kani::proof]
+    #[kani::unwind(2)]
     fn sim_clock_advance_is_monotonic_and_matches_stored_value() {
         let start: u64 = kani::any();
         let delta: u64 = kani::any();

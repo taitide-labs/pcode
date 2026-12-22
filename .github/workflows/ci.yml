@@ -26,6 +26,7 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       code: ${{ steps.filter.outputs.code == 'true' && !startsWith(github.head_ref, 'release-please--') }}
       deps: ${{ steps.filter.outputs.deps == 'true' && !startsWith(github.head_ref, 'release-please--') }}
+      kani: ${{ steps.filter.outputs.kani == 'true' && !startsWith(github.head_ref, 'release-please--') }}
       workflows: ${{ steps.filter.outputs.workflows == 'true' && !startsWith(github.head_ref, 'release-please--') }}
       release_pr: ${{ startsWith(github.head_ref, 'release-please--') }}
     steps:
@@ -67,6 +68,16 @@ jobs:
               - '**/Cargo.toml'
               - '**/Cargo.lock'
               - 'deny.toml'
+            kani:
+              - 'backend/platform/core/**'
+              - 'contracts/core/**'
+              - 'contracts/delta/**'
+              - 'backend/platform/durable/core/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'mise.toml'
+              - 'rust-toolchain.toml'
+              - '.github/workflows/ci.yml'
             workflows:
               - '.github/workflows/**'
               - '.github/actions/**'
@@ -166,9 +177,57 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         run: mise run audit
 
+  kani:
+    name: Kani Bounded Verification
+    needs: plan
+    if: ${{ needs.plan.outputs.kani == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+      KANI_VERSION: "0.68.0"
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        id: rustup
+        background: true
+        run: rustup -q install --profile minimal
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: false
+          cache_save: false
+      - name: Cache Kani verifier
+        id: kani-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani-driver
+          key: kani-v1-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}
+      - name: Wait for setup steps
+        wait-all: true
+      - uses: $/.github/actions/cargo-cache
+        with:
+          cache: ci-checks
+          save: "false"
+      - name: Install Kani verifier
+        if: ${{ steps.kani-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Run Kani proofs
+        run: mise run kani
+
   gate:
     name: Merge Gate
-    needs: [plan, docs, checks, security]
+    needs: [plan, docs, checks, kani, security]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -178,12 +237,13 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
           CHECKS_RESULT: ${{ needs.checks.result }}
+          KANI_RESULT: ${{ needs.kani.result }}
           SECURITY_RESULT: ${{ needs.security.result }}
         run: |
           if [ "$PLAN_RESULT" != "success" ]; then
             exit 1
           fi
-          for r in "$DOCS_RESULT" "$CHECKS_RESULT" "$SECURITY_RESULT"; do
+          for r in "$DOCS_RESULT" "$CHECKS_RESULT" "$KANI_RESULT" "$SECURITY_RESULT"; do
             if [ "$r" != "success" ] && [ "$r" != "skipped" ]; then
               exit 1
             fi
