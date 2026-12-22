@@ -1,5 +1,5 @@
+use pcode_durable_core::{ConversationId, SessionError};
 use pcode_extension::ExtensionError;
-use pcode_harness_session::{ConversationId, SessionError};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

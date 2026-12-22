@@ -1,0 +1,21 @@
+[package]
+name = "pcode-durable-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pcode-delta.workspace = true
+pcode-durable-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pcode-backend-core.workspace = true
+pcode-durable-engine.workspace = true
+tokio.workspace = true

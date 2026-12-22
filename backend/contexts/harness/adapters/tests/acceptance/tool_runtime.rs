@@ -1,7 +1,8 @@
 use crate::support::{
-    assert_harness_invariants, input_draft, open_memory_env, text_response, tool_response,
+    assert_harness_invariants, input_draft, open_sqlite_env, text_response, tool_response,
 };
 use pcode_delta::{JsonObject, JsonValue};
+use pcode_durable_engine::ConversationOwnership;
 use pcode_extension::{
     BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks,
     ExtensionMetadata, HookContext, ReplayPolicy, SignalSpec, ToolControl, ToolDescriptor,
@@ -9,7 +10,6 @@ use pcode_extension::{
 };
 use pcode_harness_domain::ModelToolCall;
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, ToolExecutionMode, WhenBusy};
-use pcode_harness_session::ConversationOwnership;
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
@@ -125,7 +125,7 @@ impl ExtensionBundle for RecordingExt {
 
 #[tokio::test]
 async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
-    let env = open_memory_env(HarnessSettings {
+    let env = open_sqlite_env(HarnessSettings {
         tool_execution_mode: ToolExecutionMode::Sequential,
         ..HarnessSettings::default()
     });
@@ -233,7 +233,7 @@ async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
 
 #[tokio::test]
 async fn reload_extension_wakes_gate_parked_tool_immediately() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let order = Arc::new(Mutex::new(Vec::new()));
     let allow = Arc::new(AtomicBool::new(false));
     let gate_calls = Arc::new(AtomicUsize::new(0));

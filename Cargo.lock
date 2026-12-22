@@ -164,9 +164,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
 ]
@@ -292,9 +292,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -565,7 +565,7 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.2",
+ "block-buffer 0.12.3",
  "const-oid",
  "crypto-common 0.2.2",
 ]
@@ -713,12 +713,11 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "field-offset"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+checksum = "3b0a5cff589680ff103df1735af675a35ebc6c8cf4e380414febcd1d08c7e26a"
 dependencies = [
  "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -1641,9 +1640,9 @@ dependencies = [
 
 [[package]]
 name = "kurbo"
-version = "0.13.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2"
+checksum = "d81955189231c3ba88324091588384f55ff31b2b651958892675a852cc0237ed"
 dependencies = [
  "arrayvec",
  "euclid",
@@ -2402,12 +2401,13 @@ version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
  "pcode-backend-infra",
+ "pcode-durable-core",
+ "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-adapters",
  "pcode-harness-domain",
  "pcode-harness-features",
  "pcode-harness-public",
- "pcode-harness-session",
 ]
 
 [[package]]
@@ -2435,6 +2435,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcode-durable-core"
+version = "0.1.0"
+dependencies = [
+ "pcode-contracts-core",
+ "pcode-delta",
+ "proptest",
+ "serde",
+ "serde_json",
+ "stateright",
+ "thiserror",
+]
+
+[[package]]
+name = "pcode-durable-engine"
+version = "0.1.0"
+dependencies = [
+ "pcode-backend-core",
+ "pcode-delta",
+ "pcode-durable-core",
+ "pcode-durable-sqlite",
+ "proptest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "pcode-durable-sqlite"
+version = "0.1.0"
+dependencies = [
+ "pcode-backend-core",
+ "pcode-delta",
+ "pcode-durable-core",
+ "pcode-durable-engine",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "pcode-extension"
 version = "0.1.0"
 dependencies = [
@@ -2451,12 +2491,12 @@ version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
  "pcode-delta",
+ "pcode-durable-core",
  "pcode-extension",
  "pcode-harness-adapters",
  "pcode-harness-domain",
  "pcode-harness-features",
  "pcode-harness-public",
- "pcode-harness-session",
  "serde_json",
  "tokio",
 ]
@@ -2468,13 +2508,13 @@ dependencies = [
  "insta",
  "pcode-backend-core",
  "pcode-delta",
+ "pcode-durable-core",
+ "pcode-durable-engine",
+ "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-domain",
  "pcode-harness-features",
  "pcode-harness-public",
- "pcode-harness-session",
- "rusqlite",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -2485,11 +2525,13 @@ version = "0.1.0"
 dependencies = [
  "insta",
  "pcode-delta",
+ "pcode-durable-core",
  "pcode-extension",
  "pcode-harness-public",
- "pcode-harness-session",
+ "proptest",
  "serde",
  "serde_json",
+ "stateright",
  "thiserror",
 ]
 
@@ -2499,10 +2541,11 @@ version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
  "pcode-delta",
+ "pcode-durable-engine",
+ "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-domain",
  "pcode-harness-public",
- "pcode-harness-session",
  "serde",
  "serde_json",
  "thiserror",
@@ -2514,37 +2557,8 @@ name = "pcode-harness-public"
 version = "0.1.0"
 dependencies = [
  "pcode-delta",
- "pcode-harness-session",
+ "pcode-durable-core",
  "serde",
-]
-
-[[package]]
-name = "pcode-harness-session"
-version = "0.1.0"
-dependencies = [
- "pcode-backend-core",
- "pcode-contracts-core",
- "pcode-delta",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "pcode-harness-verify"
-version = "0.1.0"
-dependencies = [
- "pcode-backend-core",
- "pcode-delta",
- "pcode-harness-adapters",
- "pcode-harness-domain",
- "pcode-harness-features",
- "pcode-harness-session",
- "proptest",
- "serde_json",
- "stateright",
- "tokio",
 ]
 
 [[package]]
@@ -3334,9 +3348,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "socket2"
@@ -4472,9 +4486,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.9.0"
+version = "9.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
@@ -4485,7 +4499,7 @@ dependencies = [
  "memchr",
  "nix",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zopfli",
 ]

@@ -1,13 +1,98 @@
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode};
-use pcode_harness_session::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
+use pcode_durable_core::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
+use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, WhenBusy, WhenIdle};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+use crate::primitives::WriteKind;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxState {
     #[serde(default)]
     pub items: Vec<InboxItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConversationActivity {
+    Idle,
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedInputMode {
+    Steer,
+    FollowUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputAdmissionDecision {
+    RejectBusy,
+    RejectIdle,
+    Enqueue(QueuedInputMode),
+    PlaceAndStartRun { drain_existing_inbox: bool },
+}
+
+#[must_use]
+pub const fn decide_input_admission(
+    activity: ConversationActivity,
+    inbox_empty: bool,
+    when_busy: WhenBusy,
+    when_idle: WhenIdle,
+) -> InputAdmissionDecision {
+    match (activity, when_busy, when_idle) {
+        (ConversationActivity::Busy, WhenBusy::Reject, _) => InputAdmissionDecision::RejectBusy,
+        (ConversationActivity::Busy, WhenBusy::Steer, _) => {
+            InputAdmissionDecision::Enqueue(QueuedInputMode::Steer)
+        }
+        (ConversationActivity::Busy, WhenBusy::FollowUp, _) => {
+            InputAdmissionDecision::Enqueue(QueuedInputMode::FollowUp)
+        }
+        (ConversationActivity::Idle, _, WhenIdle::Reject) => InputAdmissionDecision::RejectIdle,
+        (ConversationActivity::Idle, _, WhenIdle::Start) => {
+            InputAdmissionDecision::PlaceAndStartRun {
+                drain_existing_inbox: !inbox_empty,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAdmissionDecision {
+    DirectDisplayWrite,
+    EnqueueWhenBusy,
+    QueueBehindReset,
+    RejectStale,
+    PlaceImmediately,
+    DrainInboxWithWrite,
+}
+
+#[must_use]
+pub const fn decide_write_admission(
+    activity: ConversationActivity,
+    write_kind: WriteKind,
+    inbox_empty: bool,
+    queued_reset: bool,
+    stale_head: bool,
+) -> WriteAdmissionDecision {
+    match (write_kind, activity, queued_reset, inbox_empty, stale_head) {
+        (WriteKind::DisplayOnly, _, false, _, _) => WriteAdmissionDecision::DirectDisplayWrite,
+        (WriteKind::DisplayOnly, ConversationActivity::Busy, true, _, _)
+        | (WriteKind::Context | WriteKind::Reset, ConversationActivity::Busy, _, _, _) => {
+            WriteAdmissionDecision::EnqueueWhenBusy
+        }
+        (WriteKind::DisplayOnly, ConversationActivity::Idle, true, _, _) => {
+            WriteAdmissionDecision::QueueBehindReset
+        }
+        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, false, _) => {
+            WriteAdmissionDecision::DrainInboxWithWrite
+        }
+        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, true, true) => {
+            WriteAdmissionDecision::RejectStale
+        }
+        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, true, false) => {
+            WriteAdmissionDecision::PlaceImmediately
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,8 +173,8 @@ fn is_reset_write_obj(entry: &JsonObject) -> bool {
 }
 
 #[must_use]
-pub fn is_display_only_write(draft: &EntryDraft) -> bool {
-    draft.model.is_none() && draft.head.is_none() && draft.edits.is_empty()
+pub const fn is_display_only_write(draft: &EntryDraft) -> bool {
+    matches!(WriteKind::classify(draft), WriteKind::DisplayOnly)
 }
 
 #[must_use]
@@ -101,9 +186,12 @@ pub fn has_queued_reset(inbox: &InboxState) -> bool {
 }
 
 #[must_use]
-pub fn is_stale_head_write(head: Option<EntryHead>, active_range_start: Option<EntryId>) -> bool {
+pub const fn is_stale_head_write(
+    head: Option<EntryHead>,
+    active_range_start: Option<EntryId>,
+) -> bool {
     match (head, active_range_start) {
-        (Some(EntryHead::Entry(target)), Some(active_start)) => target < active_start,
+        (Some(EntryHead::Entry(target)), Some(active_start)) => target.get() < active_start.get(),
         (Some(EntryHead::SelfEntry | EntryHead::Entry(_)) | None, _) => false,
     }
 }

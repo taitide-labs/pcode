@@ -4,29 +4,29 @@
 )]
 
 use crate::support::{
-    FaultInjectingStorage, assert_harness_invariants, input_draft, open_memory_env,
+    FaultInjectingStorage, assert_harness_invariants, input_draft, open_sqlite_env,
     read_live_state, text_response, tool_response,
 };
 use pcode_backend_core::{Clock, SimClock};
 use pcode_delta::{JsonObject, JsonValue};
+use pcode_durable_engine::{
+    CommitOptions, ConversationId, ConversationOwnership, DocumentAddress, DocumentScopeKey,
+    EntryQuery, EntryRecord, ScanOrder, Storage, SubmissionStatus, TaskEnvelopeData,
+    TaskEnvelopeState, TaskOutcome, TaskRecord, TaskStatus,
+};
 use pcode_extension::{
     BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionMetadata, HookContext,
     ReplayPolicy, RunEndSummary, SignalKey, ToolControl, ToolDescriptor, ToolExecutionContext,
     ToolExecutionOutput, ToolHandler, ToolPark,
 };
 use pcode_harness_adapters::{
-    AbortSubmissionResult, FakeModelProvider, Harness, HarnessHostOptions,
+    AbortSubmissionResult, FakeModelProvider, Harness, HarnessHostOptions, SqliteStorage,
 };
 use pcode_harness_domain::{DOC_PROVIDER, ENTRY_TOOL_RESULT, ModelToolCall, ProviderState};
 use pcode_harness_features::{DeferredPollOutcome, ModelProviderError, ModelResponse, ModelUsage};
 use pcode_harness_public::{
     AgentState, CompactionReason, CompactionSettings, HarnessSettings, OnAbortPolicy, SubmitDraft,
     WhenBusy,
-};
-use pcode_harness_session::{
-    CommitOptions, ConversationId, ConversationOwnership, DocumentAddress, DocumentScopeKey,
-    EntryQuery, EntryRecord, MemoryStorage, ScanOrder, Storage, SubmissionStatus, TaskEnvelopeData,
-    TaskEnvelopeState, TaskOutcome, TaskRecord, TaskStatus,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -259,8 +259,8 @@ fn safe_echo_bundle() -> Arc<SingleToolBundle> {
 
 #[tokio::test]
 async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
-    let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+    let mem = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<SqliteStorage>::clone(
         &mem,
     )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(10_000));
@@ -404,7 +404,7 @@ fn register_validation_truncation_error_tools(harness: &Harness) -> Arc<AtomicUs
 
 #[tokio::test]
 async fn schema_validation_truncation_and_thrown_error_outcome_work() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
@@ -475,7 +475,7 @@ async fn schema_validation_truncation_and_thrown_error_outcome_work() {
 
 #[tokio::test]
 async fn parked_tool_abort_fires_cancel_hook() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
@@ -532,7 +532,8 @@ async fn parked_tool_abort_fires_cancel_hook() {
 async fn generation_hooks_provider_session_id_and_deferred_poll_work() {
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_ref = Arc::clone(&wake_count);
-    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let storage: Arc<dyn Storage> =
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let clock = Arc::new(SimClock::new(50_000));
     let provider = Arc::new(FakeModelProvider::new());
     let harness = Harness::open_with_options(
@@ -629,7 +630,7 @@ async fn generation_hooks_provider_session_id_and_deferred_poll_work() {
 
 #[tokio::test]
 async fn fork_rotates_provider_session_id_and_abort_submission_withdraws_queued() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let root_id = env.harness.root().await.expect("root");
     let sid1 = read_provider_state(&env.harness, root_id)
         .await
@@ -730,7 +731,7 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
         model_compaction_overrides: overrides,
         ..HarnessSettings::default()
     };
-    let env = open_memory_env(settings);
+    let env = open_sqlite_env(settings);
     let cid = env
         .harness
         .create_conversation(
@@ -817,8 +818,8 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
 }
 
 async fn run_one_crash_point(crash_at: usize) {
-    let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+    let mem = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<SqliteStorage>::clone(
         &mem,
     )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(100_000));
@@ -882,8 +883,8 @@ async fn run_one_crash_point(crash_at: usize) {
 
 #[tokio::test]
 async fn crash_after_every_commit_preserves_invariants_across_tool_workflow() {
-    let baseline_mem = Arc::new(MemoryStorage::new());
-    let baseline_fault = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+    let baseline_mem = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let baseline_fault = Arc::new(FaultInjectingStorage::new(Arc::<SqliteStorage>::clone(
         &baseline_mem,
     )));
     let total_commits = {
@@ -923,11 +924,11 @@ async fn crash_after_every_commit_preserves_invariants_across_tool_workflow() {
 
 #[tokio::test]
 async fn continue_drains_queued_inbox_and_read_only_mode_blocks_writes() {
-    let mem = Arc::new(MemoryStorage::new());
+    let mem = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(80_000));
     let provider = Arc::new(FakeModelProvider::new());
     let h = Harness::open(
-        Arc::<MemoryStorage>::clone(&mem),
+        Arc::<SqliteStorage>::clone(&mem),
         Arc::clone(&clock),
         Arc::<FakeModelProvider>::clone(&provider),
         HarnessSettings::default(),
@@ -990,7 +991,7 @@ async fn continue_drains_queued_inbox_and_read_only_mode_blocks_writes() {
 
 #[tokio::test]
 async fn generation_reaches_max_turns_records_turn_limit_and_withdraws_queued_inputs() {
-    let env = open_memory_env(HarnessSettings {
+    let env = open_sqlite_env(HarnessSettings {
         default_max_turns: std::num::NonZeroU32::MIN,
         after_failed_run: pcode_harness_public::AfterFailedRunPolicy::Withdraw,
         ..HarnessSettings::default()
@@ -1069,7 +1070,7 @@ async fn generation_reaches_max_turns_records_turn_limit_and_withdraws_queued_in
 
 #[tokio::test]
 async fn generation_final_text_answer_on_max_turns_boundary_settles_done() {
-    let env = open_memory_env(HarnessSettings {
+    let env = open_sqlite_env(HarnessSettings {
         default_max_turns: std::num::NonZeroU32::MIN,
         ..HarnessSettings::default()
     });
@@ -1106,7 +1107,7 @@ async fn generation_final_text_answer_on_max_turns_boundary_settles_done() {
 
 #[tokio::test]
 async fn extension_registry_rejects_reserved_sys_namespace_for_bundles() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let calls = Arc::new(AtomicUsize::new(0));
     let reg_err = env
         .harness
@@ -1168,7 +1169,7 @@ async fn extension_registry_rejects_reserved_sys_namespace_for_bundles() {
 
 #[tokio::test]
 async fn task_owned_conversation_copies_owner_sys_agent_once_without_propagating_later_changes() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let parent_cid = env
         .harness
         .create_conversation(
@@ -1192,8 +1193,8 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_without_propagating
                     1,
                     json!({}),
                     json!({ "phase": "run" }),
-                    &pcode_harness_session::TaskCreateOptions {
-                        ownership: pcode_harness_session::TaskOwnership::Conversation,
+                    &pcode_durable_engine::TaskCreateOptions {
+                        ownership: pcode_durable_engine::TaskOwnership::Conversation,
                         conversation_id: parent_cid,
                         background: false,
                         abandon_on_restart: false,
@@ -1207,7 +1208,7 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_without_propagating
     let child_cid = env
         .harness
         .create_conversation(
-            ConversationOwnership::Task(pcode_harness_session::ConversationOwner {
+            ConversationOwnership::Task(pcode_durable_engine::ConversationOwner {
                 conversation_id: parent_cid,
                 task_id: owner_tid,
             }),

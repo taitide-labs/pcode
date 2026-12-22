@@ -1,19 +1,19 @@
 use pcode_delta::JsonValue;
+use pcode_durable_engine::{
+    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskRecord, WakeReason,
+};
 use pcode_extension::{
     ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionNamespace, ExtensionTaskHandler,
     ExtensionTaskStep, PromptSectionHandler, ToolCaller, ToolHandler,
 };
 use pcode_harness_domain::RESERVED_SYS_PREFIX;
 use pcode_harness_public::{AgentState, HarnessSettings};
-use pcode_harness_session::{
-    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskRecord, WakeReason,
-};
 
-use crate::{TaskHandler, TaskRegistry, TaskRuntime};
+use pcode_durable_engine::{TaskHandler, TaskRegistry, TaskRuntime};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
-use crate::tasks::hook_ctx::ScopedTaskContext;
+use crate::automations::hook_ctx::ScopedTaskContext;
 
 #[derive(Clone, Default)]
 pub struct ResolvedAgent {

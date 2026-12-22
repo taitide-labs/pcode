@@ -1,17 +1,17 @@
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_harness_domain::{
-    AssistantStopReason, DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT,
-    ENTRY_USER, GenerationCheckpoint, InboxState, LiveState, ModelMessage, ProviderState,
-    TASK_GENERATION, UsageCounters, UsageState, agent_doc_spec, inbox_doc_spec, live_doc_spec,
-    provider_doc_spec, submission_settled_signal_spec, usage_doc_spec,
-};
-use pcode_harness_public::{AgentState, SubmissionNotify};
-use pcode_harness_session::{
+use pcode_durable_engine::{
     ConversationDocPolicy, ConversationId, DocumentAddress, DocumentScope, DocumentScopeKey,
     DocumentSpec, EntryDraft, EntryId, EntryQuery, EntryRecord, LatestForkPolicy,
     RewindableForkPolicy, ScanOrder, Session, SessionError, SubmissionId, SubmissionRecord,
     SubmissionStatus, TaskCreateOptions, TaskId, TaskOwnership, WriteTx, visible_entries,
 };
+use pcode_harness_domain::{
+    AssistantStopReason, DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT,
+    ENTRY_USER, GenerationCheckpoint, InboxState, LiveState, ModelMessage, PrepareTrigger,
+    ProviderState, TASK_GENERATION, UsageCounters, UsageState, agent_doc_spec, inbox_doc_spec,
+    live_doc_spec, provider_doc_spec, submission_settled_signal_spec, usage_doc_spec,
+};
+use pcode_harness_public::{AgentState, SubmissionNotify};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -335,9 +335,8 @@ pub(crate) fn spawn_generation_task(
 ) -> Result<TaskId, SessionError> {
     let cp = GenerationCheckpoint::Prepare {
         attempt: 0,
+        trigger: PrepareTrigger::Fresh,
         compacted: None,
-        overflow: None,
-        threshold: false,
     }
     .to_json()?;
     w.create_task(

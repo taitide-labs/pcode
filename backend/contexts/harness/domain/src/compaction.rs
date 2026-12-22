@@ -1,7 +1,8 @@
 use pcode_delta::JsonValue;
-use pcode_harness_session::EntryId;
+use pcode_durable_core::EntryId;
 
 use crate::context::{DerivedContext, EntryContribution};
+use crate::messages::{MessageRole, ParsedMessage};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionSelection {
@@ -38,36 +39,34 @@ pub fn should_trigger_threshold_compaction(
         && select_compaction_range(context, keep_recent_tokens).is_some()
 }
 
-fn contribution_first_role(contrib: &EntryContribution) -> Option<&str> {
+fn contribution_first_role(contrib: &EntryContribution) -> Option<MessageRole> {
     contrib
         .messages
         .first()
-        .and_then(|m| m.get("role"))
-        .and_then(JsonValue::as_str)
+        .map(|msg| ParsedMessage::parse(msg).role())
 }
 
 fn is_cut_candidate(non_markers: &[&EntryContribution], idx: usize) -> bool {
     let Some(contrib) = non_markers.get(idx) else {
         return false;
     };
-    let role = contribution_first_role(contrib);
-    if !matches!(role, Some("user" | "assistant")) {
-        return false;
-    }
-    if role == Some("user") {
-        let mut cursor = idx.saturating_add(1);
-        while let Some(later) = non_markers.get(cursor) {
-            let later_role = contribution_first_role(later);
-            if later_role == Some("assistant") {
-                break;
+    match contribution_first_role(contrib) {
+        Some(MessageRole::Assistant) => true,
+        Some(MessageRole::User) => {
+            let mut cursor = idx.saturating_add(1);
+            while let Some(later) = non_markers.get(cursor) {
+                match contribution_first_role(later) {
+                    Some(MessageRole::Assistant) => break,
+                    Some(MessageRole::ToolResult) => return false,
+                    Some(MessageRole::System | MessageRole::User | MessageRole::Other) | None => {
+                        cursor = cursor.saturating_add(1);
+                    }
+                }
             }
-            if later_role == Some("toolResult") {
-                return false;
-            }
-            cursor = cursor.saturating_add(1);
+            true
         }
+        Some(MessageRole::System | MessageRole::ToolResult | MessageRole::Other) | None => false,
     }
-    true
 }
 
 #[must_use]
@@ -81,8 +80,7 @@ pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec
     let Some(cut_idx) = non_markers.iter().position(|c| c.entry_id == first_kept) else {
         return Vec::new();
     };
-    let is_non_system =
-        |msg: &JsonValue| msg.get("role").and_then(JsonValue::as_str) != Some("system");
+    let is_non_system = |msg: &JsonValue| ParsedMessage::parse(msg).role() != MessageRole::System;
     let mut messages = Vec::new();
     if let Some(hid) = head_id
         && let Some(head_contrib) = context.contributions.iter().find(|c| c.entry_id == hid)

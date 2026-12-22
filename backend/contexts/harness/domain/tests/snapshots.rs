@@ -1,9 +1,9 @@
 use insta::assert_json_snapshot;
+use pcode_durable_core::{ContextEdit, ConversationId, EntryId, EntryRecord};
 use pcode_harness_domain::{
     ENTRY_ASSISTANT, ENTRY_COMPACTION, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER,
     compute_system_prompt_diff, derive_context,
 };
-use pcode_harness_session::{ContextEdit, ConversationId, EntryId, EntryRecord};
 use serde_json::json;
 use std::collections::BTreeMap;
 

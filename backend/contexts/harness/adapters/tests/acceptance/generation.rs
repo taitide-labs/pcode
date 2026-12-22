@@ -1,5 +1,8 @@
-use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
+use crate::support::{assert_harness_invariants, input_draft, open_sqlite_env, text_response};
 use pcode_delta::JsonValue;
+use pcode_durable_engine::{
+    ConversationOwnership, EntryId, SubmissionStatus, TaskOutcome, WakeReason,
+};
 use pcode_extension::{
     BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionMetadata,
     ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep, HookContext, HookTaskRequest,
@@ -8,9 +11,6 @@ use pcode_extension::{
 use pcode_harness_features::ModelProviderError;
 use pcode_harness_public::{
     CompactionSettings, HarnessSettings, OnAbortPolicy, RetrySettings, WhenBusy,
-};
-use pcode_harness_session::{
-    ConversationOwnership, EntryId, SubmissionStatus, TaskOutcome, WakeReason,
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -155,7 +155,7 @@ impl ExtensionBundle for ReviewAndAuditExt {
 
 #[tokio::test]
 async fn streaming_generation_publishes_deferred_deltas_on_sys_live() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     env.provider.push_streaming_response(
         vec!["Hello".to_owned(), " ".to_owned(), "world".to_owned()],
         text_response("Hello world"),
@@ -201,7 +201,7 @@ async fn streaming_generation_publishes_deferred_deltas_on_sys_live() {
 
 #[tokio::test]
 async fn retryable_model_error_sleeps_with_backoff_and_succeeds_after_clock_advance() {
-    let env = open_memory_env(HarnessSettings {
+    let env = open_sqlite_env(HarnessSettings {
         retry: RetrySettings {
             max_retries: 2,
             base_delay_ms: 1_000,
@@ -256,7 +256,7 @@ async fn retryable_model_error_sleeps_with_backoff_and_succeeds_after_clock_adva
 
 #[tokio::test]
 async fn context_overflow_spawns_blocking_compaction_and_retries_request() {
-    let env = open_memory_env(HarnessSettings {
+    let env = open_sqlite_env(HarnessSettings {
         compaction: CompactionSettings {
             keep_recent_tokens: 20,
             threshold_tokens: None,
@@ -323,7 +323,7 @@ async fn context_overflow_spawns_blocking_compaction_and_retries_request() {
 
 #[tokio::test]
 async fn on_yield_continues_run_and_two_phase_after_run_receives_real_answer_entry_id() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let audited = Arc::new(Mutex::new(Vec::new()));
     env.harness
         .register_extension(Arc::new(ReviewAndAuditExt {

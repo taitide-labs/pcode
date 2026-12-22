@@ -1,19 +1,19 @@
-use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
+use crate::support::{assert_harness_invariants, input_draft, open_sqlite_env, text_response};
+use pcode_durable_engine::{
+    CommitOptions, ConversationOwner, ConversationOwnership, EntryDraft, SessionError,
+    SubmissionStatus, TaskId,
+};
 use pcode_harness_domain::HarnessError;
 use pcode_harness_features::ModelProviderError;
 use pcode_harness_public::{
     AfterFailedRunPolicy, AgentState, ConversationWindow, HarnessSettings, OnAbortPolicy,
     SubmitDraft, WhenBusy,
 };
-use pcode_harness_session::{
-    CommitOptions, ConversationOwner, ConversationOwnership, EntryDraft, SessionError,
-    SubmissionStatus, TaskId,
-};
 use serde_json::json;
 
 #[tokio::test]
 async fn idempotent_request_id_and_display_only_write_fast_path() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     env.provider.push_response(Ok(text_response("hello back")));
 
     let cid = env
@@ -107,7 +107,7 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
 
 #[tokio::test]
 async fn abort_withdraws_regular_inputs_but_preserves_keep_and_dead_owner_is_rejected() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
@@ -187,7 +187,7 @@ async fn abort_withdraws_regular_inputs_but_preserves_keep_and_dead_owner_is_rej
 
 #[tokio::test]
 async fn after_failed_run_withdraw_settles_queued_inputs_unanswered() {
-    let env = open_memory_env(HarnessSettings {
+    let env = open_sqlite_env(HarnessSettings {
         after_failed_run: AfterFailedRunPolicy::Withdraw,
         ..HarnessSettings::default()
     });
@@ -239,7 +239,7 @@ async fn after_failed_run_withdraw_settles_queued_inputs_unanswered() {
 
 #[tokio::test]
 async fn after_failed_run_continue_starts_next_queued_input() {
-    let cont_env = open_memory_env(HarnessSettings {
+    let cont_env = open_sqlite_env(HarnessSettings {
         after_failed_run: AfterFailedRunPolicy::Continue,
         ..HarnessSettings::default()
     });
@@ -301,7 +301,7 @@ async fn after_failed_run_continue_starts_next_queued_input() {
 
 #[tokio::test]
 async fn fork_inherits_prefix_and_as_of_agent_without_mutating_parent() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     env.provider
         .push_response(Ok(text_response("parent reply")));
     env.provider.push_response(Ok(text_response("child reply")));

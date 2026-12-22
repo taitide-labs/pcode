@@ -1,9 +1,12 @@
+use pcode_durable_engine::{
+    SessionError, SubmissionStatus, TaskEnvelopeData, TaskId, TaskOutcome, TaskRecord, WriteTx,
+};
 use pcode_harness_domain::{
-    CompactionFailure, CompactionTaskInput, DOC_LIVE, LiveState, RunFailure, TASK_COMPACTION,
-    TASK_GENERATION, TASK_TOOL, ToolSlotStatus, live_doc_spec,
+    BuiltinTaskKind, CompactionFailure, CompactionTaskInput, DOC_LIVE, LiveState, RunFailure,
+    ToolCheckpoint, ToolSlotStatus, live_doc_spec,
 };
 use pcode_harness_public::{CompactionReason, RunFailureReason};
-use pcode_harness_session::{SessionError, SubmissionStatus, TaskOutcome, TaskRecord, WriteTx};
+use std::collections::BTreeMap;
 
 use crate::doc_ops::{read_candidate_doc_typed, settle_submission, write_doc_diff};
 
@@ -32,17 +35,14 @@ fn classify_outcome(outcome: &TaskOutcome) -> Option<(RunFailureReason, Option<S
     }
 }
 
-pub(crate) fn cleanup_scheduler_terminal(
+pub fn cleanup_scheduler_terminal(
     tx: &mut WriteTx<'_>,
     task: &TaskRecord,
     outcome: &TaskOutcome,
 ) -> Result<(), SessionError> {
-    if !matches!(
-        task.kind.as_str(),
-        TASK_GENERATION | TASK_TOOL | TASK_COMPACTION
-    ) {
+    let Some(builtin_kind) = BuiltinTaskKind::parse(&task.kind) else {
         return Ok(());
-    }
+    };
     let Some((reason, detail)) = classify_outcome(outcome) else {
         return Ok(());
     };
@@ -50,78 +50,102 @@ pub(crate) fn cleanup_scheduler_terminal(
     let mut live: LiveState = read_candidate_doc_typed(tx, cid, DOC_LIVE)?;
     let now_ms = task.ended_at.unwrap_or(0);
 
-    if task.kind == TASK_GENERATION {
-        if live.run.as_ref().is_some_and(|r| r.task_id == task.id)
-            && let Some(run) = live.run.take()
-        {
-            let inputs = run.inputs.clone();
-            if let Some(answer_eid) = run.yield_answer {
-                for sid in run.inputs {
-                    if let Some(sub) = tx.read_candidate_submission(sid)? {
-                        settle_submission(
-                            tx,
-                            sub,
-                            SubmissionStatus::Done,
-                            Some(answer_eid),
-                            None,
-                            now_ms,
-                        )?;
+    match builtin_kind {
+        BuiltinTaskKind::Generation => {
+            if live.run.as_ref().is_some_and(|r| r.task_id == task.id)
+                && let Some(run) = live.run.take()
+            {
+                let inputs = run.inputs.clone();
+                if let Some(answer_eid) = run.yield_answer {
+                    for sid in run.inputs {
+                        if let Some(sub) = tx.read_candidate_submission(sid)? {
+                            settle_submission(
+                                tx,
+                                sub,
+                                SubmissionStatus::Done,
+                                Some(answer_eid),
+                                None,
+                                now_ms,
+                            )?;
+                        }
+                    }
+                } else {
+                    for sid in run.inputs {
+                        if let Some(sub) = tx.read_candidate_submission(sid)? {
+                            settle_submission(
+                                tx,
+                                sub,
+                                SubmissionStatus::Unanswered,
+                                None,
+                                Some(reason.as_str()),
+                                now_ms,
+                            )?;
+                        }
+                    }
+                    if !run.after_run {
+                        live.run_failure = Some(RunFailure {
+                            task_id: task.id,
+                            inputs,
+                            reason,
+                            detail,
+                            first_entry: run.first_entry,
+                        });
                     }
                 }
-            } else {
-                for sid in run.inputs {
-                    if let Some(sub) = tx.read_candidate_submission(sid)? {
-                        settle_submission(
-                            tx,
-                            sub,
-                            SubmissionStatus::Unanswered,
-                            None,
-                            Some(reason.as_str()),
-                            now_ms,
-                        )?;
-                    }
-                }
-                if !run.after_run {
-                    live.run_failure = Some(RunFailure {
-                        task_id: task.id,
-                        inputs,
-                        reason,
-                        detail,
-                        first_entry: run.first_entry,
-                    });
-                }
-            }
-            live.generation_message = None;
-            live.tools.clear();
-            write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
-        }
-    } else if task.kind == TASK_TOOL {
-        let mut changed = false;
-        for slot in &mut live.tools {
-            if slot.task_id == Some(task.id) {
-                slot.status = ToolSlotStatus::Done;
-                changed = true;
+                live.generation_message = None;
+                live.tools.clear();
+                write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
             }
         }
-        if changed {
+        BuiltinTaskKind::Tool => {
+            let mut changed = false;
+            for slot in &mut live.tools {
+                if slot.task_id == Some(task.id) {
+                    slot.status = ToolSlotStatus::Done;
+                    changed = true;
+                }
+            }
+            if changed {
+                write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
+            }
+        }
+        BuiltinTaskKind::Compaction => {
+            let removed = live.remove_compaction(task.id);
+            let trigger = removed
+                .map(|c| c.trigger)
+                .or_else(|| {
+                    CompactionTaskInput::from_json(&task.input)
+                        .ok()
+                        .map(|inp| inp.reason)
+                })
+                .unwrap_or(CompactionReason::Manual);
+            live.compaction_failure = Some(CompactionFailure {
+                task_id: task.id,
+                trigger,
+                error: detail.unwrap_or_else(|| reason.as_str().to_owned()),
+            });
             write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
         }
-    } else if task.kind == TASK_COMPACTION {
-        let removed = live.remove_compaction(task.id);
-        let trigger = removed
-            .map(|c| c.trigger)
-            .or_else(|| {
-                CompactionTaskInput::from_json(&task.input)
-                    .ok()
-                    .map(|inp| inp.reason)
-            })
-            .unwrap_or(CompactionReason::Manual);
-        live.compaction_failure = Some(CompactionFailure {
-            task_id: task.id,
-            trigger,
-            error: detail.unwrap_or_else(|| reason.as_str().to_owned()),
-        });
-        write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
     }
     Ok(())
+}
+
+pub fn is_tool_abandon_exempt(rec: &TaskRecord, by_id: &BTreeMap<TaskId, TaskRecord>) -> bool {
+    let Some(owner_id) = rec.owner_task_id else {
+        return false;
+    };
+    let Some(owner) = by_id.get(&owner_id) else {
+        return false;
+    };
+    if BuiltinTaskKind::parse(&owner.kind) != Some(BuiltinTaskKind::Tool) {
+        return false;
+    }
+    let Ok(owner_env) = TaskEnvelopeData::from_record(owner) else {
+        return false;
+    };
+    owner_env
+        .state
+        .checkpoint()
+        .and_then(|cp| ToolCheckpoint::from_json(cp).ok())
+        .is_some_and(|cp| cp.is_exempt_from_abandon())
 }

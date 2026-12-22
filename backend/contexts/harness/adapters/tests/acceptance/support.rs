@@ -5,24 +5,22 @@
 
 use pcode_backend_core::SimClock;
 use pcode_delta::JsonValue;
-use pcode_harness_adapters::{FakeModelProvider, Harness};
+use pcode_durable_engine::{
+    ConversationId, Storage, SubmissionStatus, TaskStatus, detect_wait_cycle,
+};
+use pcode_harness_adapters::{FakeModelProvider, Harness, SqliteStorage};
 use pcode_harness_domain::{
-    AssistantStopReason, DOC_INBOX, DOC_LIVE, InboxState, LiveState, ModelToolCall,
+    AssistantStopReason, DOC_INBOX, DOC_LIVE, InboxState, LiveState, ModelToolCall, ParsedMessage,
 };
 use pcode_harness_features::{ModelResponse, ModelUsage};
 use pcode_harness_public::{
-    ConversationWindow, HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle,
-};
-use pcode_harness_session::{
-    CommitOutcome, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress,
-    DocumentId, DocumentPoint, DocumentQuery, EntryId, EntryQuery, EntryRecord, MemoryStorage,
-    Page, Seq, Storage, StorageCounters, StorageError, StorageRefusal, StorageWrite,
-    StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, SubmissionStatus, TaskId,
-    TaskQuery, TaskRecord, TaskStatus,
+    ConversationView, ConversationWindow, HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy,
+    WhenIdle,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(crate) use pcode_durable_sqlite::FaultInjectingStorage;
 
 pub(crate) struct TestEnv {
     pub harness: Harness,
@@ -30,8 +28,23 @@ pub(crate) struct TestEnv {
     pub clock: Arc<SimClock>,
 }
 
-pub(crate) fn open_memory_env(settings: HarnessSettings) -> TestEnv {
-    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+impl TestEnv {
+    pub(crate) async fn run_scenario<Fut>(settings: HarnessSettings, body: impl FnOnce(Self) -> Fut)
+    where
+        Fut: Future<Output = (Self, ConversationId)>,
+    {
+        let env = open_sqlite_env(settings);
+        let (env, cid) = body(env).await;
+        assert_harness_invariants(&env.harness, cid).await;
+    }
+}
+
+pub(crate) fn open_in_memory_sqlite() -> Arc<SqliteStorage> {
+    Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"))
+}
+
+pub(crate) fn open_sqlite_env(settings: HarnessSettings) -> TestEnv {
+    let storage: Arc<dyn Storage> = open_in_memory_sqlite();
     let clock = Arc::new(SimClock::new(10_000));
     let provider = Arc::new(FakeModelProvider::new());
     let harness = Harness::open(
@@ -40,7 +53,7 @@ pub(crate) fn open_memory_env(settings: HarnessSettings) -> TestEnv {
         Arc::<FakeModelProvider>::clone(&provider),
         settings,
     )
-    .expect("open memory harness");
+    .expect("open sqlite harness");
     TestEnv {
         harness,
         provider,
@@ -104,12 +117,7 @@ pub(crate) async fn read_live_state(harness: &Harness, cid: ConversationId) -> L
     serde_json::from_value(JsonValue::Object(obj.clone())).expect("decode sys.live")
 }
 
-pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: ConversationId) {
-    let view = harness
-        .conversation_view(cid, ConversationWindow::default())
-        .await
-        .expect("oracle: query conversation view");
-
+async fn assert_global_ids_and_acyclic_graph(harness: &Harness, view: &ConversationView) {
     let mut prev_eid: Option<u64> = None;
     for entry in &view.entries {
         if let Some(prev) = prev_eid {
@@ -122,6 +130,50 @@ pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: Conversati
         prev_eid = Some(entry.id.get());
     }
 
+    let all_tasks = harness
+        .session()
+        .scan_all_tasks()
+        .await
+        .expect("oracle: scan all tasks");
+    let all_convs = harness
+        .session()
+        .scan_all_conversations()
+        .await
+        .expect("oracle: scan all conversations");
+
+    let mut global_ids = BTreeSet::new();
+    for conv in &all_convs {
+        assert!(
+            global_ids.insert(conv.id.get()),
+            "global record ID collision on conversation {}",
+            conv.id.get()
+        );
+    }
+    for task in &all_tasks {
+        assert!(
+            global_ids.insert(task.id.get()),
+            "global record ID collision on task {}",
+            task.id.get()
+        );
+        if task.status != TaskStatus::Terminal {
+            let cycle = detect_wait_cycle(task.id, &[], &all_tasks, &all_convs);
+            assert!(
+                cycle.is_none(),
+                "ownership/wait cycle detected involving task {}: {cycle:?}",
+                task.id.get()
+            );
+        }
+    }
+    for entry in &view.entries {
+        assert!(
+            global_ids.insert(entry.id.get()),
+            "global record ID collision on entry {}",
+            entry.id.get()
+        );
+    }
+}
+
+async fn assert_live_and_inbox_consistency(harness: &Harness, view: &ConversationView) {
     if let Some(live_obj) = view.docs.get(DOC_LIVE) {
         let live: LiveState = serde_json::from_value(JsonValue::Object(live_obj.clone()))
             .expect("oracle: decode sys.live");
@@ -151,7 +203,7 @@ pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: Conversati
 
     if let Some(inbox_obj) = view.docs.get(DOC_INBOX) {
         let inbox: InboxState = serde_json::from_value(JsonValue::Object(inbox_obj.clone()))
-            .expect("oracle: decode pcode.inbox");
+            .expect("oracle: decode sys.inbox");
         for item in &inbox.items {
             let sub = harness
                 .session()
@@ -162,201 +214,54 @@ pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: Conversati
             assert_eq!(
                 sub.status,
                 SubmissionStatus::Queued,
-                "every item in pcode.inbox must correspond to a Queued submission"
+                "every item in sys.inbox must correspond to a Queued submission"
             );
         }
     }
+}
 
+async fn assert_derived_context_integrity(harness: &Harness, cid: ConversationId) {
     let ctx = harness
         .context(cid, None)
         .await
         .expect("oracle: derive context");
     let mut seen_call_ids = BTreeSet::new();
     for msg in &ctx.messages {
-        if msg.get("role").and_then(JsonValue::as_str) == Some("assistant")
-            && let Some(calls) = msg.get("toolCalls").and_then(JsonValue::as_array)
-        {
-            for call in calls {
-                if let Some(id) = call.get("id").and_then(JsonValue::as_str) {
-                    let _ = seen_call_ids.insert(id.to_owned());
+        match ParsedMessage::parse(msg) {
+            ParsedMessage::Assistant {
+                stop_reason,
+                tool_calls,
+            } => {
+                if let Some(reason) = stop_reason {
+                    assert!(
+                        !reason.is_excluded_from_context(),
+                        "excluded assistant stopReason {reason:?} leaked into derived context"
+                    );
+                }
+                for call in tool_calls {
+                    let _ = seen_call_ids.insert(call.id);
                 }
             }
-        }
-        if msg.get("role").and_then(JsonValue::as_str) == Some("toolResult")
-            && let Some(call_id) = msg.get("toolCallId").and_then(JsonValue::as_str)
-        {
-            assert!(
-                seen_call_ids.contains(call_id),
-                "orphan toolResult found in derived context without preceding assistant toolCall: {call_id}"
-            );
+            ParsedMessage::ToolResult { call_id } => {
+                if let Some(id) = call_id {
+                    assert!(
+                        seen_call_ids.contains(&id),
+                        "orphan toolResult found in derived context without preceding assistant toolCall: {id}"
+                    );
+                }
+            }
+            ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {}
         }
     }
 }
 
-pub(crate) struct FaultInjectingStorage {
-    inner: Arc<dyn Storage>,
-    refuse_commits: AtomicUsize,
-    fatal_commits: AtomicUsize,
-    commit_count: AtomicUsize,
-    crash_after_commits: AtomicUsize,
-}
+pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: ConversationId) {
+    let view = harness
+        .conversation_view(cid, ConversationWindow::default())
+        .await
+        .expect("oracle: query conversation view");
 
-impl FaultInjectingStorage {
-    pub(crate) fn new(inner: Arc<dyn Storage>) -> Self {
-        Self {
-            inner,
-            refuse_commits: AtomicUsize::new(0),
-            fatal_commits: AtomicUsize::new(0),
-            commit_count: AtomicUsize::new(0),
-            crash_after_commits: AtomicUsize::new(usize::MAX),
-        }
-    }
-
-    pub(crate) fn refuse_next_commits(&self, count: usize) {
-        self.refuse_commits.store(count, Ordering::SeqCst);
-    }
-
-    pub(crate) fn fail_next_commits_fatally(&self, count: usize) {
-        self.fatal_commits.store(count, Ordering::SeqCst);
-    }
-
-    pub(crate) fn crash_after(&self, allowed_commits: usize) {
-        self.crash_after_commits
-            .store(allowed_commits, Ordering::SeqCst);
-    }
-
-    pub(crate) fn total_commits(&self) -> usize {
-        self.commit_count.load(Ordering::SeqCst)
-    }
-}
-
-impl Storage for FaultInjectingStorage {
-    fn commit(
-        &self,
-        batches: &[Vec<StorageWrite>],
-        receive: &mut dyn FnMut(usize, Seq),
-    ) -> Result<CommitOutcome, StorageError> {
-        let fatal = self.fatal_commits.load(Ordering::SeqCst);
-        if fatal > 0
-            && self
-                .fatal_commits
-                .compare_exchange(fatal, fatal - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
-            return Err(StorageError::Backend {
-                detail: "injected fatal storage I/O failure".to_owned(),
-            });
-        }
-        let refuse = self.refuse_commits.load(Ordering::SeqCst);
-        if refuse > 0
-            && self
-                .refuse_commits
-                .compare_exchange(refuse, refuse - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
-            return Ok(CommitOutcome::Refused {
-                stored: 0,
-                refused: StorageRefusal::EmptyBatch,
-            });
-        }
-        let seq_idx = self.commit_count.fetch_add(1, Ordering::SeqCst);
-        if seq_idx >= self.crash_after_commits.load(Ordering::SeqCst) {
-            return Err(StorageError::Backend {
-                detail: format!("simulated process crash at commit #{seq_idx}"),
-            });
-        }
-        self.inner.commit(batches, receive)
-    }
-
-    fn get_conversation(
-        &self,
-        id: ConversationId,
-    ) -> Result<Option<ConversationRecord>, StorageError> {
-        self.inner.get_conversation(id)
-    }
-
-    fn scan_conversations(
-        &self,
-        query: &ConversationQuery,
-        limit: usize,
-        cursor: Option<Cursor>,
-    ) -> Result<Page<ConversationRecord>, StorageError> {
-        self.inner.scan_conversations(query, limit, cursor)
-    }
-
-    fn get_entry(&self, id: EntryId) -> Result<Option<EntryRecord>, StorageError> {
-        self.inner.get_entry(id)
-    }
-
-    fn get_entry_seq(&self, id: EntryId) -> Result<Option<Seq>, StorageError> {
-        self.inner.get_entry_seq(id)
-    }
-
-    fn scan_entries(
-        &self,
-        query: &EntryQuery,
-        limit: usize,
-        cursor: Option<Cursor>,
-    ) -> Result<Page<EntryRecord>, StorageError> {
-        self.inner.scan_entries(query, limit, cursor)
-    }
-
-    fn get_task(&self, id: TaskId) -> Result<Option<TaskRecord>, StorageError> {
-        self.inner.get_task(id)
-    }
-
-    fn scan_tasks(
-        &self,
-        query: &TaskQuery,
-        limit: usize,
-        cursor: Option<Cursor>,
-    ) -> Result<Page<TaskRecord>, StorageError> {
-        self.inner.scan_tasks(query, limit, cursor)
-    }
-
-    fn get_submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>, StorageError> {
-        self.inner.get_submission(id)
-    }
-
-    fn get_submission_by_request_id(
-        &self,
-        conversation_id: ConversationId,
-        request_id: &str,
-    ) -> Result<Option<SubmissionRecord>, StorageError> {
-        self.inner
-            .get_submission_by_request_id(conversation_id, request_id)
-    }
-
-    fn scan_submissions(
-        &self,
-        query: &SubmissionQuery,
-        limit: usize,
-        cursor: Option<Cursor>,
-    ) -> Result<Page<SubmissionRecord>, StorageError> {
-        self.inner.scan_submissions(query, limit, cursor)
-    }
-
-    fn get_document(
-        &self,
-        id: DocumentId,
-        at: DocumentPoint,
-    ) -> Result<Option<StoredDocument>, StorageError> {
-        self.inner.get_document(id, at)
-    }
-
-    fn find_document_by_address(
-        &self,
-        address: &DocumentAddress,
-        at: DocumentPoint,
-    ) -> Result<Option<StoredDocument>, StorageError> {
-        self.inner.find_document_by_address(address, at)
-    }
-
-    fn query_documents(&self, query: &DocumentQuery) -> Result<Vec<StoredDocument>, StorageError> {
-        self.inner.query_documents(query)
-    }
-
-    fn next_counters(&self) -> Result<StorageCounters, StorageError> {
-        self.inner.next_counters()
-    }
+    assert_global_ids_and_acyclic_graph(harness, &view).await;
+    assert_live_and_inbox_consistency(harness, &view).await;
+    assert_derived_context_integrity(harness, cid).await;
 }

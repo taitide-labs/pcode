@@ -1,5 +1,5 @@
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_harness_session::{
+use pcode_durable_core::{
     ConversationId, ConversationRecord, EntryDraft, EntryId, JoinPolicy, SignalKey, SubmissionId,
     SubmissionStatus, TaskBlockedReason, TaskId,
 };
@@ -357,7 +357,7 @@ impl Default for ConversationWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationView {
     pub conversation: ConversationRecord,
-    pub entries: Vec<pcode_harness_session::EntryRecord>,
+    pub entries: Vec<pcode_durable_core::EntryRecord>,
     pub before: Option<EntryId>,
     pub docs: BTreeMap<String, JsonObject>,
 }

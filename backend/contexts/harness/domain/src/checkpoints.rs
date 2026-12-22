@@ -1,8 +1,22 @@
 use pcode_delta::{JsonObject, JsonValue};
+use pcode_durable_core::{EntryId, SessionError, TaskId, WakeReason};
 use pcode_extension::ToolControl;
 use pcode_harness_public::CompactionReason;
-use pcode_harness_session::{EntryId, SessionError, TaskId};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PrepareTrigger {
+    #[default]
+    Fresh,
+    PostThresholdCompaction {
+        task_id: TaskId,
+    },
+    PostOverflowCompaction {
+        task_id: TaskId,
+        overflow_error: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
@@ -10,12 +24,10 @@ pub enum GenerationCheckpoint {
     Prepare {
         #[serde(default)]
         attempt: u32,
+        #[serde(default)]
+        trigger: PrepareTrigger,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compacted: Option<TaskId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        overflow: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        threshold: bool,
     },
     Request {
         #[serde(default)]
@@ -76,13 +88,13 @@ pub enum GenerationCheckpoint {
 impl GenerationCheckpoint {
     pub fn to_json(&self) -> Result<JsonValue, SessionError> {
         serde_json::to_value(self).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("failed to encode pcode.generation checkpoint: {err}"),
+            detail: format!("failed to encode sys.generation checkpoint: {err}"),
         })
     }
 
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pcode.generation checkpoint: {err}"),
+            detail: format!("invalid sys.generation checkpoint: {err}"),
         })
     }
 }
@@ -109,7 +121,7 @@ const fn default_true() -> bool {
 impl ToolTaskInput {
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pcode.tool input: {err}"),
+            detail: format!("invalid sys.tool input: {err}"),
         })
     }
 }
@@ -124,7 +136,7 @@ pub enum ToolCheckpoint {
         #[serde(default, rename = "intentSafe")]
         intent_safe: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        wake: Option<pcode_harness_session::WakeReason>,
+        wake: Option<WakeReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<JsonValue>,
     },
@@ -138,14 +150,24 @@ pub enum ToolCheckpoint {
 impl ToolCheckpoint {
     pub fn to_json(&self) -> Result<JsonValue, SessionError> {
         serde_json::to_value(self).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("failed to encode pcode.tool checkpoint: {err}"),
+            detail: format!("failed to encode sys.tool checkpoint: {err}"),
         })
     }
 
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pcode.tool checkpoint: {err}"),
+            detail: format!("invalid sys.tool checkpoint: {err}"),
         })
+    }
+
+    #[must_use]
+    pub const fn is_gate_parked(&self) -> bool {
+        matches!(self, Self::Call)
+    }
+
+    #[must_use]
+    pub const fn is_exempt_from_abandon(&self) -> bool {
+        matches!(self, Self::Call | Self::Parked { .. })
     }
 }
 
@@ -168,7 +190,7 @@ pub struct CompactionTaskInput {
 impl CompactionTaskInput {
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pcode.compaction input: {err}"),
+            detail: format!("invalid sys.compaction input: {err}"),
         })
     }
 }
@@ -197,13 +219,13 @@ pub enum CompactionCheckpoint {
 impl CompactionCheckpoint {
     pub fn to_json(&self) -> Result<JsonValue, SessionError> {
         serde_json::to_value(self).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("failed to encode pcode.compaction checkpoint: {err}"),
+            detail: format!("failed to encode sys.compaction checkpoint: {err}"),
         })
     }
 
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pcode.compaction checkpoint: {err}"),
+            detail: format!("invalid sys.compaction checkpoint: {err}"),
         })
     }
 }

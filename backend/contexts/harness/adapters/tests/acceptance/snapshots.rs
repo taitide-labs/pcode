@@ -1,21 +1,21 @@
-use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
+use crate::support::{assert_harness_invariants, input_draft, open_sqlite_env, text_response};
 use insta::assert_json_snapshot;
 use pcode_delta::JsonValue;
-use pcode_harness_public::{ConversationWindow, HarnessSettings, OnAbortPolicy, WhenBusy};
-use pcode_harness_session::{
+use pcode_durable_engine::{
     CommitOptions, ConversationOwnership, TaskCreateOptions, TaskOwnership,
 };
+use pcode_harness_public::{ConversationWindow, HarnessSettings, OnAbortPolicy, WhenBusy};
 use serde_json::json;
 
 async fn build_single_turn_view_json() -> Result<
     (
         crate::support::TestEnv,
-        pcode_harness_session::ConversationId,
+        pcode_durable_engine::ConversationId,
         JsonValue,
     ),
     pcode_harness_domain::HarnessError,
 > {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     env.provider
         .push_response(Ok(text_response("Hello from durable harness.")));
 
@@ -140,7 +140,7 @@ async fn conversation_view_wire_snapshot_matches_sys_protocol() {
 
 #[tokio::test]
 async fn task_graph_wire_snapshot_exposes_blocked_reason_and_state() {
-    let env = open_memory_env(HarnessSettings::default());
+    let env = open_sqlite_env(HarnessSettings::default());
     let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)

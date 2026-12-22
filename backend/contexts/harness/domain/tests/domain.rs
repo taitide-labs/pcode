@@ -1,4 +1,7 @@
 use pcode_delta::{JsonObject, JsonValue};
+use pcode_durable_core::{
+    ContextEdit, ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId, TaskId,
+};
 use pcode_harness_domain::{
     AssistantStopReason, BoundaryKind, CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_COMPACTION,
     ENTRY_RESET, ENTRY_TOOL_RESULT, ENTRY_USER, GenerationCheckpoint, InboxState, ModelMessage,
@@ -8,9 +11,6 @@ use pcode_harness_domain::{
     should_trigger_threshold_compaction, withdraw_on_abort,
 };
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, RetrySettings};
-use pcode_harness_session::{
-    ContextEdit, ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId, TaskId,
-};
 use serde_json::json;
 use std::collections::BTreeMap;
 

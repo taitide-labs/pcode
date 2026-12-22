@@ -1,5 +1,5 @@
+use pcode_durable_core::{EntryId, SubmissionId, TaskId};
 use pcode_harness_public::{CompactionReason, RunFailureReason};
-use pcode_harness_session::{EntryId, SubmissionId, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

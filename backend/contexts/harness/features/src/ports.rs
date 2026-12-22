@@ -1,7 +1,7 @@
 use pcode_delta::JsonValue;
+use pcode_durable_engine::BoxFuture;
 use pcode_extension::ToolDescriptor;
 use pcode_harness_domain::{AssistantStopReason, ModelToolCall};
-use pcode_harness_session::BoxFuture;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -78,7 +78,10 @@ pub trait ModelProvider: Send + Sync {
         })
     }
 
-    fn cancel_deferred<'a>(&'a self, _handle: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn cancel_deferred<'a>(
+        &'a self,
+        _handle: &'a str,
+    ) -> BoxFuture<'a, Result<(), ModelProviderError>> {
         Box::pin(async { Ok(()) })
     }
 }
