@@ -12,4 +12,3 @@ workspace = true
 pcode-delta.workspace = true
 pcode-session.workspace = true
 serde.workspace = true
-serde_json.workspace = true

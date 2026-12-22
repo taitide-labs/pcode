@@ -1,0 +1,90 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Mutation Testing
+
+on:
+  schedule:
+    - cron: "15 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Optional single crate to mutate (defaults to core kernel crates)
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: Mutants (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        id: rustup
+        background: true
+        run: rustup -q install --profile minimal
+      - name: Install Linux desktop dependencies
+        id: linux-deps
+        background: true
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq --no-install-recommends -y libgtk-4-dev
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: false
+          cache_save: false
+      - name: Install mutation testing tools
+        run: mise install -q --locked cargo-nextest "cargo:cargo-mutants"
+      - name: Wait for setup steps
+        wait-all: true
+      - uses: $/.github/actions/cargo-cache
+        with:
+          cache: ci-checks
+          save: "false"
+      - name: Run mutation tests
+        env:
+          INPUT_PACKAGE: ${{ inputs.package }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          pkg_args=()
+          if [ -n "$INPUT_PACKAGE" ]; then
+            pkg_args=(-p "$INPUT_PACKAGE")
+          else
+            pkg_args=(
+              -p pcode-delta
+              -p pcode-session
+              -p pcode-harness-domain
+              -p pcode-harness-features
+            )
+          fi
+          cargo mutants \
+            "${pkg_args[@]}" \
+            --shard "${SHARD}/4" \
+            --annotations github \
+            --no-times
+      - name: Upload mutation results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: target/mutants/mutants.out
+          if-no-files-found: ignore
