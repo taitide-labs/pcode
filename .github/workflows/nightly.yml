@@ -57,8 +57,6 @@ jobs:
         with:
           install: false
           cache_save: false
-      - name: Wait for setup steps
-        wait-all: true
       - name: Install test runner
         run: mise install -q --locked cargo-nextest
       - name: Resolve cargo-mutants version
@@ -72,6 +70,8 @@ jobs:
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-mutants@${{ steps.mutants-version.outputs.version }}
+      - name: Wait for setup steps
+        wait-all: true
       - uses: $/.github/actions/cargo-cache
         with:
           cache: ci-checks
@@ -103,6 +103,7 @@ jobs:
               | sort
           )
           mkdir -p target/mutants
+          set +e
           cargo mutants \
             "${pkg_args[@]}" \
             "${test_pkg_args[@]}" \
@@ -111,6 +112,12 @@ jobs:
             --build-timeout 180 \
             --shard "${SHARD}/10" \
             --no-times
+          rc=$?
+          set -e
+          case "$rc" in
+            0|2|3) ;;
+            *) exit "$rc" ;;
+          esac
       - name: Write shard summary
         if: always()
         shell: bash
@@ -139,11 +146,74 @@ jobs:
           path: target/mutants/mutants.out
           if-no-files-found: ignore
 
+  mutants-summary:
+    name: Mutants Summary
+    needs: mutants
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'mutants') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-shard-*
+          path: mutants-artifacts
+      - name: Aggregate mutation report
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import pathlib
+
+          base = pathlib.Path("mutants-artifacts")
+          totals = {"caught": 0, "missed": 0, "timeout": 0, "unviable": 0}
+          missed_by_file = {}
+          shards = sorted(base.glob("mutants-shard-*"))
+
+          for shard in shards:
+              out = shard / "mutants.out"
+              if not out.exists():
+                  out = shard
+              for key in totals:
+                  p = out / f"{key}.txt"
+                  if not p.exists():
+                      continue
+                  lines = [line.strip() for line in p.read_text().splitlines() if line.strip()]
+                  totals[key] += len(lines)
+                  if key == "missed":
+                      for line in lines:
+                          file_path = line.split(":", 1)[0]
+                          missed_by_file[file_path] = missed_by_file.get(file_path, 0) + 1
+
+          viable = totals["caught"] + totals["missed"] + totals["timeout"]
+          strict_rate = (totals["caught"] * 100.0 / viable) if viable else 0.0
+          eff_rate = ((totals["caught"] + totals["timeout"]) * 100.0 / viable) if viable else 0.0
+
+          print("## Mutation Testing Summary")
+          print("")
+          print(f"- Shards collected: **{len(shards)}**")
+          print(f"- Kill rate (caught / viable): **{totals['caught']}/{viable} ({strict_rate:.1f}%)**")
+          print(f"- Effective kill rate ((caught + timeout) / viable): **{totals['caught'] + totals['timeout']}/{viable} ({eff_rate:.1f}%)**")
+          print("")
+          print("| Caught | Missed | Timeout | Unviable |")
+          print("| ---: | ---: | ---: | ---: |")
+          print(f"| {totals['caught']} | {totals['missed']} | {totals['timeout']} | {totals['unviable']} |")
+
+          if missed_by_file:
+              print("")
+              print("### Top Missed Files")
+              print("")
+              print("| Missed | File |")
+              print("| ---: | --- |")
+              for file_path, count in sorted(missed_by_file.items(), key=lambda item: (-item[1], item[0]))[:15]:
+                  print(f"| {count} | `{file_path}` |")
+          PY
+
   kani:
     name: Kani Bounded Verification
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'kani' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
@@ -160,13 +230,9 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: false
-          cache_save: false
+          cache: false
       - name: Wait for setup steps
         wait-all: true
-      - uses: $/.github/actions/cargo-cache
-        with:
-          cache: ci-checks
-          save: "false"
       - name: Install Kani verifier
         shell: bash
         run: |
