@@ -1,14 +1,17 @@
 use pcode_delta::JsonValue;
 use pcode_extension::ToolDescriptor;
+use pcode_harness_domain::derive_context;
 use pcode_harness_domain::{
     AssistantStopReason, DOC_AGENT, DOC_PROVIDER, GenerationCheckpoint, LiveGenerationMessage,
     LiveState, ModelMessage, ProviderState, live_doc_spec,
 };
 use pcode_harness_public::{AgentState, CompactionReason, RunFailureReason};
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationId, EntryId, JoinPolicy, NextTaskState, Persistence, Session,
-    SessionError, TaskId, TaskOwnership, TaskRecord, TaskRuntime, derive_context,
+    SessionError, TaskId, TaskOwnership, TaskRecord,
 };
+
+use crate::TaskRuntime;
 use std::sync::{Arc, Mutex};
 
 use crate::commands::spawn_compaction_in_tx;
@@ -35,14 +38,14 @@ fn context_has_pending_prompt(messages: &[JsonValue]) -> bool {
 }
 
 fn build_stream_sink(
-    session: Arc<Session>,
+    session: Session,
     cid: ConversationId,
     model: String,
     within_ms: u64,
 ) -> ModelStreamSink {
     let acc = Arc::new(Mutex::new(String::new()));
     Arc::new(move |chunk: String| {
-        let session = Arc::clone(&session);
+        let session = session.clone();
         let model_name = model.clone();
         let acc_inner = Arc::clone(&acc);
         Box::pin(async move {
@@ -288,7 +291,7 @@ impl GenerationTaskHandler {
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let hook_ctx = ScopedTaskContext::new(
-            Arc::clone(&self.session),
+            self.session.clone(),
             self.settings.clone(),
             runtime,
             String::new(),
@@ -342,7 +345,7 @@ impl GenerationTaskHandler {
         }
 
         let hook_ctx = ScopedTaskContext::new(
-            Arc::clone(&self.session),
+            self.session.clone(),
             self.settings.clone(),
             runtime,
             String::new(),
@@ -361,7 +364,7 @@ impl GenerationTaskHandler {
         .await;
         let final_model = request.model.clone();
         let on_chunk = build_stream_sink(
-            Arc::clone(&self.session),
+            self.session.clone(),
             cid,
             final_model.clone(),
             self.settings.stream_persist_within_ms,

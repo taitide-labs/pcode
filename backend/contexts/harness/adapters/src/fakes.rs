@@ -3,7 +3,7 @@ use pcode_harness_features::{
     DeferredPollOutcome, ModelProvider, ModelProviderError, ModelRequest, ModelResponse,
     ModelStreamSink, ModelUsage,
 };
-use pcode_session::BoxFuture;
+use pcode_harness_session::BoxFuture;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 

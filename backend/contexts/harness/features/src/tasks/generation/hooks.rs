@@ -1,9 +1,11 @@
 use pcode_delta::JsonValue;
 use pcode_extension::{HookContext, HookTaskRequest};
-use pcode_session::{
+use pcode_harness_session::{
     ConversationId, EntryId, SessionError, TaskCreateOptions, TaskId, TaskOutcome, TaskOwnership,
-    TaskRegistry, WriteTx,
+    WriteTx,
 };
+
+use crate::TaskRegistry;
 
 use crate::ResolvedAgent;
 

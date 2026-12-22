@@ -6,7 +6,7 @@ use pcode_extension_contract_e2e::{
 use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_features::{ModelProvider, ModelResponse, ModelUsage};
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle};
-use pcode_session::{
+use pcode_harness_session::{
     ConversationOwnership, MemoryStorage, SignalSpec, Storage, SubmissionStatus, TaskStatus,
 };
 use serde_json::json;
@@ -248,11 +248,11 @@ async fn composite_mcp_hidden_nested_tools_wrap_tool_and_deferred_tool_search_wo
     let entries = harness
         .session()
         .scan_entries(
-            &pcode_session::EntryQuery {
+            &pcode_harness_session::EntryQuery {
                 conversation_id: cid,
                 min_entry_id: None,
                 max_entry_id: None,
-                order: pcode_session::ScanOrder::Ascending,
+                order: pcode_harness_session::ScanOrder::Ascending,
             },
             200,
             None,

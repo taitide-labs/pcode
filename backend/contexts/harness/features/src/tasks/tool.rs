@@ -7,10 +7,11 @@ use pcode_harness_domain::{
     DOC_AGENT, ModelMessage, TASK_TOOL, ToolCheckpoint, ToolSlotStatus, ToolTaskInput,
 };
 use pcode_harness_public::{AgentState, HarnessSettings};
-use pcode_session::{
-    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskHandler, TaskRecord,
-    TaskRuntime, WakeReason,
+use pcode_harness_session::{
+    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskRecord, WakeReason,
 };
+
+use crate::{TaskHandler, TaskRuntime};
 use std::sync::Arc;
 
 use crate::ExtensionRegistry;
@@ -24,7 +25,7 @@ use self::execute::{
 use self::gate::{GateEvaluation, evaluate_before_tool_gates};
 
 pub struct ToolTaskHandler {
-    pub(super) session: Arc<Session>,
+    pub(super) session: Session,
     pub(super) extensions: ExtensionRegistry,
     pub(super) settings: HarnessSettings,
 }
@@ -39,11 +40,7 @@ impl std::fmt::Debug for ToolTaskHandler {
 
 impl ToolTaskHandler {
     #[must_use]
-    pub fn new(
-        session: Arc<Session>,
-        extensions: ExtensionRegistry,
-        settings: HarnessSettings,
-    ) -> Self {
+    pub fn new(session: Session, extensions: ExtensionRegistry, settings: HarnessSettings) -> Self {
         Self {
             session,
             extensions,
@@ -378,7 +375,7 @@ impl TaskHandler for ToolTaskHandler {
                     .or_else(|| resolved.callable.get(tname))
             {
                 let ctx = ScopedTaskContext::new(
-                    Arc::clone(&self.session),
+                    self.session.clone(),
                     self.settings.clone(),
                     runtime,
                     call_id.clone(),
@@ -399,7 +396,7 @@ impl TaskHandler for ToolTaskHandler {
                     .commit(CommitOptions::default(), move |w, _cur| {
                         update_slot_status_in_tx(w, cid, tid, ToolSlotStatus::Done, None, false)?;
                         Ok(Some(NextTaskState::Terminal {
-                            outcome: pcode_session::TaskOutcome::Aborted {
+                            outcome: pcode_harness_session::TaskOutcome::Aborted {
                                 reason: Some("aborted".to_owned()),
                                 result: None,
                             },

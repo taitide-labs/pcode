@@ -1,10 +1,9 @@
 use pcode_backend_core::Clock;
-use pcode_backend_infra::SqliteStorage;
-use pcode_harness_adapters::Harness;
+use pcode_harness_adapters::{Harness, SqliteStorage};
 use pcode_harness_domain::HarnessError;
 use pcode_harness_features::ModelProvider;
 use pcode_harness_public::HarnessSettings;
-use pcode_session::{MemoryStorage, SessionError, Storage};
+use pcode_harness_session::{MemoryStorage, SessionError, Storage};
 use std::path::Path;
 use std::sync::Arc;
 

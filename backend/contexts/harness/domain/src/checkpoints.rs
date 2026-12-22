@@ -1,7 +1,7 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::ToolControl;
 use pcode_harness_public::CompactionReason;
-use pcode_session::{EntryId, SessionError, TaskId};
+use pcode_harness_session::{EntryId, SessionError, TaskId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +124,7 @@ pub enum ToolCheckpoint {
         #[serde(default, rename = "intentSafe")]
         intent_safe: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        wake: Option<pcode_session::WakeReason>,
+        wake: Option<pcode_harness_session::WakeReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<JsonValue>,
     },

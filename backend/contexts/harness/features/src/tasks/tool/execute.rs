@@ -8,11 +8,13 @@ use pcode_harness_domain::{
     ToolTaskInput, ToolTaskResult, live_doc_spec,
 };
 use pcode_harness_public::AgentState;
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationId, DocumentAddress, DocumentScopeKey, EntryDraft, EntryId,
-    NextTaskState, SessionError, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, TaskRuntime,
-    WakeReason, WriteTx,
+    NextTaskState, SessionError, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, WakeReason,
+    WriteTx,
 };
+
+use crate::TaskRuntime;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -314,7 +316,7 @@ pub(super) async fn execute_committed_intent(
     }
 
     let ctx = ScopedTaskContext::new(
-        Arc::clone(&handler.session),
+        handler.session.clone(),
         handler.settings.clone(),
         runtime,
         call_id.clone(),
@@ -431,10 +433,10 @@ async fn commit_nested_tool_result(
                     key: Some(key),
                 };
                 if let Some(doc_id) = w.find_doc_id(&addr)? {
-                    let spec = pcode_session::DocumentSpec {
+                    let spec = pcode_harness_session::DocumentSpec {
                         kind: "pcode.tool.nested-call".to_owned(),
                         version: 1,
-                        scope_kind: pcode_session::DocumentScopeKind::Task,
+                        scope_kind: pcode_harness_session::DocumentScopeKind::Task,
                         initial: JsonObject::new(),
                         checkpoint_when: Arc::new(|_, _, info| info.deltas_since_base >= 8),
                     };
@@ -472,7 +474,7 @@ pub(super) async fn commit_tool_result(
 ) -> Result<(), SessionError> {
     if !payload.aborted {
         let hook_ctx = ScopedTaskContext::new(
-            Arc::clone(&handler.session),
+            handler.session.clone(),
             handler.settings.clone(),
             runtime,
             payload.call_id.clone(),

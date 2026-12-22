@@ -1,12 +1,15 @@
 use pcode_delta::JsonValue;
 use pcode_harness_domain::{DOC_USAGE, HarnessError, UsageState};
+use pcode_harness_domain::{DerivedContext, derive_context};
 use pcode_harness_public::{
     ConversationView, ConversationWindow, TaskGraph, TaskGraphNode, TaskGraphState,
 };
-use pcode_session::{
-    ConversationId, DerivedContext, EntryId, Session, SessionError, TaskBlockedReason,
-    TaskEnvelopeData, TaskEnvelopeState, TaskOutcome, TaskRegistry, TaskStatus, derive_context,
+use pcode_harness_session::{
+    ConversationId, EntryId, Session, SessionError, TaskBlockedReason, TaskEnvelopeData,
+    TaskEnvelopeState, TaskOutcome, TaskStatus,
 };
+
+use crate::TaskRegistry;
 use std::collections::BTreeMap;
 
 use crate::doc_ops::{load_visible_entries, read_builtin_docs_map, read_doc_typed};
@@ -30,7 +33,7 @@ fn checkpoint_phase(cp: &JsonValue) -> String {
 
 fn derive_blocked_reason(
     registry: &TaskRegistry,
-    task: &pcode_session::TaskRecord,
+    task: &pcode_harness_session::TaskRecord,
 ) -> Option<TaskBlockedReason> {
     if matches!(task.status, TaskStatus::Completing | TaskStatus::Terminal) {
         return None;
@@ -97,7 +100,8 @@ pub async fn task_graph(
     let tasks = session.scan_all_tasks().await?;
     let convs = session.scan_all_conversations().await?;
 
-    let mut owned_convs: BTreeMap<pcode_session::TaskId, Vec<ConversationId>> = BTreeMap::new();
+    let mut owned_convs: BTreeMap<pcode_harness_session::TaskId, Vec<ConversationId>> =
+        BTreeMap::new();
     for conv in &convs {
         if let Some(ref owner) = conv.owner {
             owned_convs.entry(owner.task_id).or_default().push(conv.id);

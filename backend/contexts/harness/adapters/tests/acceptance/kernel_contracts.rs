@@ -25,7 +25,7 @@ use pcode_harness_public::{
     AgentState, CompactionReason, CompactionSettings, HarnessSettings, OnAbortPolicy, SubmitDraft,
     WhenBusy,
 };
-use pcode_session::{
+use pcode_harness_session::{
     ConversationId, ConversationOwnership, DocumentAddress, DocumentScopeKey, EntryQuery,
     EntryRecord, MemoryStorage, ScanOrder, Storage, SubmissionStatus, TaskEnvelopeData,
     TaskEnvelopeState, TaskOutcome, TaskRecord, TaskStatus,

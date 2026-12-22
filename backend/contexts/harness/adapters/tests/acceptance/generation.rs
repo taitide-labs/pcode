@@ -9,7 +9,9 @@ use pcode_harness_features::ModelProviderError;
 use pcode_harness_public::{
     CompactionSettings, HarnessSettings, OnAbortPolicy, RetrySettings, WhenBusy,
 };
-use pcode_session::{ConversationOwnership, EntryId, SubmissionStatus, TaskOutcome, WakeReason};
+use pcode_harness_session::{
+    ConversationOwnership, EntryId, SubmissionStatus, TaskOutcome, WakeReason,
+};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 

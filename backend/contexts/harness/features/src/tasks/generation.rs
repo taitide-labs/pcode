@@ -9,10 +9,12 @@ use pcode_harness_domain::{
     DOC_LIVE, GenerationCheckpoint, LiveState, TASK_GENERATION, live_doc_spec,
 };
 use pcode_harness_public::{HarnessSettings, RunFailureReason};
-use pcode_session::{
-    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, SubmissionStatus, TaskHandler,
-    TaskOutcome, TaskRecord, TaskRuntime, WakeReason,
+use pcode_harness_session::{
+    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, SubmissionStatus, TaskOutcome,
+    TaskRecord, WakeReason,
 };
+
+use crate::{TaskHandler, TaskRuntime};
 use std::sync::Arc;
 
 use crate::doc_ops::{convert_partial_stream_in_tx, read_candidate_doc_typed, write_doc_diff};
@@ -21,7 +23,7 @@ use crate::{ExtensionRegistry, ModelProvider};
 use self::settle::settle_run_inputs_in_tx;
 
 pub struct GenerationTaskHandler {
-    pub(super) session: Arc<Session>,
+    pub(super) session: Session,
     pub(super) provider: Arc<dyn ModelProvider>,
     pub(super) extensions: ExtensionRegistry,
     pub(super) settings: HarnessSettings,
@@ -38,7 +40,7 @@ impl std::fmt::Debug for GenerationTaskHandler {
 impl GenerationTaskHandler {
     #[must_use]
     pub fn new(
-        session: Arc<Session>,
+        session: Session,
         provider: Arc<dyn ModelProvider>,
         extensions: ExtensionRegistry,
         settings: HarnessSettings,

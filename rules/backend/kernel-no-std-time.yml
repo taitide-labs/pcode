@@ -3,9 +3,9 @@ language: rust
 severity: error
 message: "后端内核禁止直接读取系统时钟 std::time::{SystemTime, Instant}，请通过注入的 Clock Port 获取时间以保证确定性仿真"
 files:
+  - "backend/contexts/*/session/**/*.rs"
   - "backend/contexts/*/domain/**/*.rs"
   - "backend/contexts/*/features/**/*.rs"
-  - "backend/platform/session/**/*.rs"
 ignores:
   - "**/tests.rs"
   - "**/tests/**/*.rs"

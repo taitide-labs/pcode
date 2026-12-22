@@ -6,13 +6,14 @@ use pcode_harness_domain::{
     agent_doc_spec, live_doc_spec,
 };
 use pcode_harness_public::{AgentState, HarnessSettings, RunFailureReason, ToolExecutionMode};
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationId, EntryDraft, EntryHead, EntryId, JoinPolicy, NextTaskState,
     SessionError, SubmissionStatus, TaskCreateOptions, TaskId, TaskOutcome, TaskOwnership,
-    TaskRecord, TaskRuntime, WriteTx,
+    TaskRecord, WriteTx,
 };
 use serde_json::json;
-use std::sync::Arc;
+
+use crate::TaskRuntime;
 
 use crate::ModelResponse;
 use crate::commands::{BoundaryParams, apply_boundary_in_tx};
@@ -414,7 +415,7 @@ impl GenerationTaskHandler {
             .filter_map(|s| s.result_entry_id)
             .collect();
         let hook_ctx = ScopedTaskContext::new(
-            Arc::clone(&self.session),
+            self.session.clone(),
             self.settings.clone(),
             runtime,
             String::new(),
@@ -456,7 +457,7 @@ impl GenerationTaskHandler {
                 })
                 .await?;
             if let Some(rec) = runtime.get_task(tid).await?
-                && rec.status == pcode_session::TaskStatus::Waiting
+                && rec.status == pcode_harness_session::TaskStatus::Waiting
             {
                 return Ok(());
             }

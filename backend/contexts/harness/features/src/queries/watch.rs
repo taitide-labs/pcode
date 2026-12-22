@@ -1,5 +1,5 @@
 use pcode_harness_domain::{DOC_LIVE, HarnessError};
-use pcode_session::{ConversationId, DocumentWatch, Session, SessionError};
+use pcode_harness_session::{ConversationId, DocumentWatch, Session, SessionError};
 
 use crate::doc_ops::conv_doc_addr;
 

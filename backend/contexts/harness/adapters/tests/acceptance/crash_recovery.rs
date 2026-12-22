@@ -3,11 +3,11 @@ use crate::support::{
     read_live_state, text_response,
 };
 use pcode_backend_core::{Clock, SimClock};
-use pcode_backend_infra::SqliteStorage;
+use pcode_harness_adapters::SqliteStorage;
 use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_features::ModelProvider;
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, WhenBusy};
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationOwnership, MemoryStorage, Storage, SubmissionStatus,
     TaskCreateOptions, TaskOwnership,
 };
@@ -23,7 +23,7 @@ async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
         .await
         .expect("create conversation");
 
-    let session_clone = Arc::clone(env.harness.session());
+    let session_clone = env.harness.session().clone();
     let settings_clone = HarnessSettings::default();
     let injected_sub = Arc::new(std::sync::Mutex::new(None));
     let injected_ref = Arc::clone(&injected_sub);
@@ -31,7 +31,7 @@ async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
     env.provider.push_response_with_hook(
         Ok(text_response("answer 1")),
         Arc::new(move || {
-            let session = Arc::clone(&session_clone);
+            let session = session_clone.clone();
             let settings = settings_clone.clone();
             let slot = Arc::clone(&injected_ref);
             Box::pin(async move {
@@ -153,7 +153,7 @@ async fn storage_commit_refusal_poisons_session_and_reopen_recovers_active_run()
     assert!(matches!(
         after_poison,
         Err(pcode_harness_domain::HarnessError::Session(
-            pcode_session::SessionError::SessionFailed
+            pcode_harness_session::SessionError::SessionFailed
         ))
     ));
 
@@ -262,7 +262,10 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
             .expect("get ephemeral")
             .expect("ephemeral record present");
         assert!(ephemeral.abort_requested);
-        assert_eq!(ephemeral.status, pcode_session::TaskStatus::Terminal);
+        assert_eq!(
+            ephemeral.status,
+            pcode_harness_session::TaskStatus::Terminal
+        );
         assert_harness_invariants(&harness, cid).await;
     }
 

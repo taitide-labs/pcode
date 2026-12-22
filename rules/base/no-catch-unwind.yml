@@ -1,0 +1,23 @@
+id: no-catch-unwind
+language: rust
+severity: error
+files:
+  - "apps/**/*.rs"
+  - "backend/**/*.rs"
+  - "client/**/*.rs"
+  - "contracts/**/*.rs"
+  - "e2e/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+message: "业务源码禁止使用 catch_unwind 吞掉 panic；可恢复错误必须通过 Result 与结构化 Error 类型传播"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\bcatch_unwind\\b"
+    - kind: scoped_identifier
+      regex: "catch_unwind$"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end

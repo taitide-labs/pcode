@@ -1,5 +1,5 @@
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_session::{
+use pcode_harness_session::{
     ConversationDocPolicy, DocumentScopeKind, DocumentSpec, LatestForkPolicy, RewindableForkPolicy,
     SignalSpec,
 };
@@ -36,7 +36,7 @@ fn json_obj(val: JsonValue) -> JsonObject {
     }
 }
 
-fn checkpoint_every(max_deltas: usize) -> pcode_session::CheckpointFn {
+fn checkpoint_every(max_deltas: usize) -> pcode_harness_session::CheckpointFn {
     Arc::new(move |_val, _ops, info| info.deltas_since_base >= max_deltas)
 }
 

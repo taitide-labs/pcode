@@ -5,7 +5,7 @@ use pcode_harness_public::{
     AfterFailedRunPolicy, AgentState, ConversationWindow, HarnessSettings, OnAbortPolicy,
     SubmitDraft, WhenBusy,
 };
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationOwner, ConversationOwnership, EntryDraft, SessionError,
     SubmissionStatus, TaskId,
 };

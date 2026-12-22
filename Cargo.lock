@@ -2394,12 +2394,6 @@ name = "pcode-backend-infra"
 version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
- "pcode-delta",
- "pcode-session",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -2413,7 +2407,7 @@ dependencies = [
  "pcode-harness-domain",
  "pcode-harness-features",
  "pcode-harness-public",
- "pcode-session",
+ "pcode-harness-session",
 ]
 
 [[package]]
@@ -2462,7 +2456,7 @@ dependencies = [
  "pcode-harness-domain",
  "pcode-harness-features",
  "pcode-harness-public",
- "pcode-session",
+ "pcode-harness-session",
  "serde_json",
  "tokio",
 ]
@@ -2472,13 +2466,14 @@ name = "pcode-harness-adapters"
 version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
- "pcode-backend-infra",
  "pcode-delta",
  "pcode-extension",
  "pcode-harness-domain",
  "pcode-harness-features",
  "pcode-harness-public",
- "pcode-session",
+ "pcode-harness-session",
+ "rusqlite",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -2490,7 +2485,7 @@ dependencies = [
  "pcode-delta",
  "pcode-extension",
  "pcode-harness-public",
- "pcode-session",
+ "pcode-harness-session",
  "serde",
  "serde_json",
  "thiserror",
@@ -2500,14 +2495,16 @@ dependencies = [
 name = "pcode-harness-features"
 version = "0.1.0"
 dependencies = [
+ "pcode-backend-core",
  "pcode-delta",
  "pcode-extension",
  "pcode-harness-domain",
  "pcode-harness-public",
- "pcode-session",
+ "pcode-harness-session",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2515,8 +2512,37 @@ name = "pcode-harness-public"
 version = "0.1.0"
 dependencies = [
  "pcode-delta",
- "pcode-session",
+ "pcode-harness-session",
  "serde",
+]
+
+[[package]]
+name = "pcode-harness-session"
+version = "0.1.0"
+dependencies = [
+ "pcode-backend-core",
+ "pcode-contracts-core",
+ "pcode-delta",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "pcode-harness-verify"
+version = "0.1.0"
+dependencies = [
+ "pcode-backend-core",
+ "pcode-delta",
+ "pcode-harness-adapters",
+ "pcode-harness-domain",
+ "pcode-harness-features",
+ "pcode-harness-session",
+ "proptest",
+ "serde_json",
+ "stateright",
+ "tokio",
 ]
 
 [[package]]
@@ -2530,33 +2556,6 @@ version = "0.1.0"
 [[package]]
 name = "pcode-sdk-transports"
 version = "0.1.0"
-
-[[package]]
-name = "pcode-session"
-version = "0.1.0"
-dependencies = [
- "pcode-backend-core",
- "pcode-contracts-core",
- "pcode-delta",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "pcode-session-verify"
-version = "0.1.0"
-dependencies = [
- "pcode-backend-core",
- "pcode-backend-infra",
- "pcode-delta",
- "pcode-session",
- "proptest",
- "serde_json",
- "stateright",
- "tokio",
-]
 
 [[package]]
 name = "pcode-ui-entities"

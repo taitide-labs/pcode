@@ -6,13 +6,13 @@ use pcode_harness_domain::{
 use pcode_harness_public::{
     AfterFailedRunPolicy, AgentState, HarnessSettings, InboxItem, RunFailureReason,
 };
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationId, EntryDraft, EntryId, JoinPolicy, NextTaskState, SessionError,
-    SubmissionId, SubmissionStatus, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, TaskRuntime,
-    WriteTx,
+    SubmissionId, SubmissionStatus, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, WriteTx,
 };
 use serde_json::json;
-use std::sync::Arc;
+
+use crate::TaskRuntime;
 
 use crate::commands::{BoundaryApplied, BoundaryParams, apply_boundary_in_tx};
 use crate::doc_ops::{
@@ -287,7 +287,7 @@ impl GenerationTaskHandler {
         let cid = task.conversation_id;
         let tid = task.id;
         let hook_ctx = ScopedTaskContext::new(
-            Arc::clone(&self.session),
+            self.session.clone(),
             self.settings.clone(),
             runtime,
             String::new(),
@@ -381,7 +381,7 @@ impl GenerationTaskHandler {
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
         let hook_ctx = ScopedTaskContext::new(
-            Arc::clone(&self.session),
+            self.session.clone(),
             self.settings.clone(),
             runtime,
             String::new(),
@@ -437,7 +437,7 @@ impl GenerationTaskHandler {
             .await?;
 
         if let Some(rec) = runtime.get_task(tid).await?
-            && rec.status == pcode_session::TaskStatus::Terminal
+            && rec.status == pcode_harness_session::TaskStatus::Terminal
         {
             notify_run_end(
                 &resolved,
@@ -582,9 +582,7 @@ impl GenerationTaskHandler {
 
 fn notify_run_end(resolved: &ResolvedAgent, summary: &RunEndSummary) {
     for hook in &resolved.hooks {
-        let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            hook.on_run_end(summary);
-        }));
+        hook.on_run_end(summary);
     }
 }
 

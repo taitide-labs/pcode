@@ -7,7 +7,7 @@ use pcode_harness_public::{
     HarnessSettings, InboxItem, OnAbortPolicy, SubmissionNotify, SubmitDraft, SubmitOutcome,
     WhenBusy, WhenIdle,
 };
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationId, EntryDraft, EntryHead, EntryId, Session, SessionError,
     SubmissionId, SubmissionRecord, SubmissionStatus, TaskId, WriteTx,
 };

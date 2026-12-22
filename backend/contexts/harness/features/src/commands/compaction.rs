@@ -3,7 +3,7 @@ use pcode_harness_domain::{
     TASK_COMPACTION, live_doc_spec,
 };
 use pcode_harness_public::CompactionReason;
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationId, Session, SessionError, TaskCreateOptions, TaskId, TaskOwnership,
     WriteTx,
 };

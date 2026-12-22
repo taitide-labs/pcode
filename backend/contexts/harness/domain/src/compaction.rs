@@ -1,5 +1,7 @@
 use pcode_delta::JsonValue;
-use pcode_session::{DerivedContext, EntryContribution, EntryId};
+use pcode_harness_session::EntryId;
+
+use crate::context::{DerivedContext, EntryContribution};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionSelection {

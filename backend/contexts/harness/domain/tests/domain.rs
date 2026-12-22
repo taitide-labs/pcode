@@ -2,14 +2,13 @@ use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_domain::{
     AssistantStopReason, BoundaryKind, CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_TOOL_RESULT,
     ENTRY_USER, GenerationCheckpoint, InboxState, ModelMessage, ModelToolCall, ToolCheckpoint,
-    compute_system_prompt_diff, is_display_only_write, is_stale_head_write, messages_before_cut,
-    select_boundary, select_compaction_range, should_trigger_threshold_compaction,
-    withdraw_on_abort,
+    compute_system_prompt_diff, derive_context, is_display_only_write, is_stale_head_write,
+    messages_before_cut, select_boundary, select_compaction_range,
+    should_trigger_threshold_compaction, withdraw_on_abort,
 };
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, RetrySettings};
-use pcode_session::{
+use pcode_harness_session::{
     ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId, TaskId,
-    derive_context,
 };
 use serde_json::json;
 use std::collections::BTreeMap;

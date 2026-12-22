@@ -1,20 +1,19 @@
 use pcode_backend_core::Clock;
 use pcode_delta::JsonValue;
 use pcode_extension::{ExtensionBundle, HarnessReport};
-use pcode_harness_domain::{HarnessError, TASK_TOOL, UsageState};
+use pcode_harness_domain::{DerivedContext, HarnessError, TASK_TOOL, UsageState};
 use pcode_harness_features::{
-    CompactionTaskHandler, ExtensionRegistry, GenerationTaskHandler, HarnessCleanupHook,
-    ModelProvider, ToolTaskHandler, commands, queries,
+    CompactionTaskHandler, ExtensionRegistry, GenerationTaskHandler, ModelProvider, OnWakeFn,
+    SchedulerOptions, TaskRegistry, TaskScheduler, ToolTaskHandler, commands, queries,
 };
 use pcode_harness_public::{
     AgentState, CompactionReason, ConversationAbortResult, ConversationView, ConversationWindow,
     HarnessSettings, SubmitDraft, SubmitOutcome, TaskGraph,
 };
-use pcode_session::{
-    ConversationId, ConversationOwnership, DerivedContext, DocumentWatch, EntryId, OnWakeFn,
-    ROOT_CONVERSATION_ID, SchedulerOptions, Session, SessionOptions, SignalDeliveryResult,
-    SignalSpec, Storage, SubmissionId, SubmissionRecord, SubmissionStatus, TaskId, TaskOutcome,
-    TaskRegistry, TaskScheduler, Wake,
+use pcode_harness_session::{
+    ConversationId, ConversationOwnership, DocumentWatch, EntryId, ROOT_CONVERSATION_ID, Session,
+    SessionOptions, SignalDeliveryResult, SignalSpec, Storage, SubmissionId, SubmissionRecord,
+    SubmissionStatus, TaskId, TaskOutcome, TaskRecord, Wake,
 };
 use std::sync::Arc;
 
@@ -38,7 +37,7 @@ impl std::fmt::Debug for HarnessHostOptions {
 }
 
 pub struct Harness {
-    session: Arc<Session>,
+    session: Session,
     scheduler: TaskScheduler,
     extensions: ExtensionRegistry,
     settings: HarnessSettings,
@@ -54,7 +53,7 @@ impl std::fmt::Debug for Harness {
     }
 }
 
-fn is_tool_parked_at_gate(task: &pcode_session::TaskRecord, checkpoint: &JsonValue) -> bool {
+fn is_tool_parked_at_gate(task: &TaskRecord, checkpoint: &JsonValue) -> bool {
     task.kind == TASK_TOOL && checkpoint.get("phase").and_then(JsonValue::as_str) == Some("call")
 }
 
@@ -81,7 +80,7 @@ impl Harness {
         settings: HarnessSettings,
         host: HarnessHostOptions,
     ) -> Result<Self, HarnessError> {
-        let session = Arc::new(Session::open(
+        let session = Session::open(
             storage,
             SessionOptions {
                 clock,
@@ -89,39 +88,35 @@ impl Harness {
                 document_retention_ms: settings.document_retention_ms,
                 default_persist_within_ms: settings.stream_persist_within_ms,
             },
-        )?);
+        )?;
         let task_registry = TaskRegistry::new();
-        let extensions = ExtensionRegistry::new(
-            Arc::clone(&session),
-            task_registry.clone(),
-            settings.clone(),
-        );
+        let extensions =
+            ExtensionRegistry::new(session.clone(), task_registry.clone(), settings.clone());
 
         task_registry.register(Arc::new(GenerationTaskHandler::new(
-            Arc::clone(&session),
+            session.clone(),
             Arc::clone(&provider),
             extensions.clone(),
             settings.clone(),
         )));
         task_registry.register(Arc::new(ToolTaskHandler::new(
-            Arc::clone(&session),
+            session.clone(),
             extensions.clone(),
             settings.clone(),
         )));
         task_registry.register(Arc::new(CompactionTaskHandler::new(
-            Arc::clone(&session),
+            session.clone(),
             provider,
             extensions.clone(),
             settings.clone(),
         )));
 
         let scheduler = TaskScheduler::new(
-            Arc::clone(&session),
+            session.clone(),
             task_registry,
             SchedulerOptions {
                 restart_limit: settings.restart_limit,
                 on_wake: host.on_wake,
-                cleanup_hook: Some(Arc::new(HarnessCleanupHook)),
             },
         );
         Ok(Self {
@@ -135,9 +130,7 @@ impl Harness {
 
     pub fn report(&self, report: HarnessReport) {
         if let Some(ref cb) = self.on_report {
-            let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                cb(report);
-            }));
+            cb(report);
         }
     }
 
@@ -165,7 +158,7 @@ impl Harness {
         loop {
             let Some(rec) = self.session.get_submission(submission_id).await? else {
                 return Err(HarnessError::Session(
-                    pcode_session::SessionError::SubmissionNotFound { id: submission_id },
+                    pcode_harness_session::SessionError::SubmissionNotFound { id: submission_id },
                 ));
             };
             if matches!(
@@ -211,7 +204,7 @@ impl Harness {
     }
 
     #[must_use]
-    pub fn session(&self) -> &Arc<Session> {
+    pub const fn session(&self) -> &Session {
         &self.session
     }
 

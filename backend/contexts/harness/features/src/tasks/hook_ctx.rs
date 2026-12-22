@@ -10,12 +10,14 @@ use pcode_harness_domain::{
 use pcode_harness_public::{
     AgentState, HarnessSettings, OnAbortPolicy, SubmissionNotify, SubmitDraft, WhenBusy, WhenIdle,
 };
-use pcode_session::{
+use pcode_harness_session::{
     BoxFuture, CommitOptions, ConversationId, ConversationOwner, ConversationOwnership,
     DocumentAddress, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, Session,
     SignalSpec, SignalState, SubmissionId, TaskCreateOptions, TaskId, TaskOutcome, TaskOwnership,
-    TaskRuntime, WakeReason,
+    WakeReason,
 };
+
+use crate::TaskRuntime;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -37,7 +39,7 @@ fn nested_call_doc_spec() -> DocumentSpec {
 }
 
 pub(crate) struct ScopedTaskContext<'a> {
-    pub(crate) session: Arc<Session>,
+    pub(crate) session: Session,
     pub(crate) settings: HarnessSettings,
     pub(crate) extensions: Option<ExtensionRegistry>,
     pub(crate) runtime: &'a TaskRuntime,
@@ -49,7 +51,7 @@ pub(crate) struct ScopedTaskContext<'a> {
 
 impl<'a> ScopedTaskContext<'a> {
     pub(crate) const fn new(
-        session: Arc<Session>,
+        session: Session,
         settings: HarnessSettings,
         runtime: &'a TaskRuntime,
         call_id: String,
@@ -288,7 +290,7 @@ impl ScopedTaskContext<'_> {
     ) -> Result<NestedToolOutcome, ExtensionError> {
         let started_ms = self.runtime.now_ms();
         let child_ctx = ScopedTaskContext::new(
-            Arc::clone(&self.session),
+            self.session.clone(),
             self.settings.clone(),
             self.runtime,
             nested_call_id,
@@ -456,7 +458,7 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
         &self,
         agent_patch: Option<JsonObject>,
     ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>> {
-        let session = Arc::clone(&self.session);
+        let session = self.session.clone();
         let owner = ConversationOwner {
             conversation_id: self.runtime.conversation_id(),
             task_id: self.runtime.task_id(),
@@ -478,7 +480,7 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
         content: String,
         notify_key: Option<String>,
     ) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>> {
-        let session = Arc::clone(&self.session);
+        let session = self.session.clone();
         let settings = self.settings.clone();
         let notify = notify_key.map(|key| SubmissionNotify {
             task_id: self.runtime.task_id(),
@@ -540,7 +542,7 @@ impl ExtensionTaskRuntime for ScopedTaskContext<'_> {
     }
 
     fn submit_steer(&self, content: String) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>> {
-        let session = Arc::clone(&self.session);
+        let session = self.session.clone();
         let settings = self.settings.clone();
         let cid = self.runtime.conversation_id();
         Box::pin(async move {

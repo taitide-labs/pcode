@@ -13,7 +13,7 @@ use pcode_harness_features::{ModelProvider, ModelResponse, ModelUsage};
 use pcode_harness_public::{
     ConversationWindow, HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle,
 };
-use pcode_session::{
+use pcode_harness_session::{
     CommitOutcome, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress,
     DocumentId, DocumentPoint, DocumentQuery, EntryId, EntryQuery, EntryRecord, MemoryStorage,
     Page, Seq, Storage, StorageCounters, StorageError, StorageRefusal, StorageWrite,

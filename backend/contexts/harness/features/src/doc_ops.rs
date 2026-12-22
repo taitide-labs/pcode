@@ -6,7 +6,7 @@ use pcode_harness_domain::{
     provider_doc_spec, submission_settled_signal_spec, usage_doc_spec,
 };
 use pcode_harness_public::{AgentState, SubmissionNotify};
-use pcode_session::{
+use pcode_harness_session::{
     ConversationDocPolicy, ConversationId, DocumentAddress, DocumentScope, DocumentScopeKey,
     DocumentSpec, EntryDraft, EntryId, EntryQuery, EntryRecord, LatestForkPolicy,
     RewindableForkPolicy, ScanOrder, Session, SessionError, SubmissionId, SubmissionRecord,
@@ -138,7 +138,7 @@ pub(crate) async fn read_doc_typed<T: DeserializeOwned + Default>(
 }
 
 pub(crate) fn read_candidate_doc_typed<T: DeserializeOwned + Default>(
-    w: &WriteTx<'_>,
+    w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
     kind: &str,
 ) -> Result<T, SessionError> {
@@ -388,7 +388,7 @@ pub(crate) async fn read_builtin_docs_map(
 }
 
 pub(crate) fn read_candidate_live_and_inbox(
-    w: &WriteTx<'_>,
+    w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
 ) -> Result<(LiveState, InboxState), SessionError> {
     let live: LiveState = read_candidate_doc_typed(w, conversation_id, DOC_LIVE)?;

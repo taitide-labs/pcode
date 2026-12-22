@@ -10,9 +10,9 @@ ignores:
 rule:
   any:
     - kind: use_declaration
-      regex: "\\b(pcode_session|pcode_backend_|pcode_harness_)\\b"
+      regex: "\\b(pcode_backend_|pcode_harness_)\\b"
     - kind: scoped_identifier
-      regex: "^(pcode_session|pcode_backend_|pcode_harness_)[a-z0-9_]*::"
+      regex: "^(pcode_backend_|pcode_harness_)[a-z0-9_]*::"
       not:
         inside:
           kind: use_declaration

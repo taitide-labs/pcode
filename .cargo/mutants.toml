@@ -10,7 +10,7 @@ build_timeout_multiplier = 3.0
 sharding = "slice"
 exclude_re = ["<impl .*Debug for .*>::fmt"]
 exclude_globs = [
-  "backend/platform/session-verify/**",
+  "backend/contexts/harness/verify/**",
   "e2e/**",
   "**/tests/**",
   "**/tests.rs",

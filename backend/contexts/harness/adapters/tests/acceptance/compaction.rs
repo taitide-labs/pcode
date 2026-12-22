@@ -10,7 +10,7 @@ use pcode_harness_public::{
     CompactionReason, CompactionResult, CompactionSettings, HarnessSettings, OnAbortPolicy,
     WhenBusy,
 };
-use pcode_session::{ConversationOwnership, TaskOutcome};
+use pcode_harness_session::{ConversationOwnership, TaskOutcome};
 use std::sync::Arc;
 
 struct CustomCompactExt {

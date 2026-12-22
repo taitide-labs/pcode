@@ -1,5 +1,6 @@
 use pcode_delta::JsonValue;
 use pcode_extension::{BeforeCompactDecision, BeforeCompactInput};
+use pcode_harness_domain::derive_context;
 use pcode_harness_domain::{
     AssistantStopReason, CompactionCheckpoint, CompactionFailure, CompactionRetry,
     CompactionTaskInput, DOC_AGENT, DOC_PROVIDER, ENTRY_COMPACTION, LiveState, ModelMessage,
@@ -7,11 +8,12 @@ use pcode_harness_domain::{
     select_compaction_range,
 };
 use pcode_harness_public::{AgentState, CompactionReason, CompactionResult, HarnessSettings};
-use pcode_session::{
+use pcode_harness_session::{
     BoxFuture, CommitOptions, ConversationId, EntryDraft, EntryHead, EntryId, NextTaskState,
-    Session, SessionError, TaskHandler, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord,
-    TaskRuntime, WakeReason, derive_context,
+    Session, SessionError, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, WakeReason,
 };
+
+use crate::{TaskHandler, TaskRuntime};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,7 +28,7 @@ use crate::{ExtensionRegistry, ModelProvider, ModelProviderError, ModelRequest};
 use super::hook_ctx::ScopedTaskContext;
 
 pub struct CompactionTaskHandler {
-    session: Arc<Session>,
+    session: Session,
     provider: Arc<dyn ModelProvider>,
     extensions: ExtensionRegistry,
     settings: HarnessSettings,
@@ -47,7 +49,7 @@ fn encode_result(res: &CompactionResult) -> JsonValue {
 impl CompactionTaskHandler {
     #[must_use]
     pub fn new(
-        session: Arc<Session>,
+        session: Session,
         provider: Arc<dyn ModelProvider>,
         extensions: ExtensionRegistry,
         settings: HarnessSettings,
@@ -208,7 +210,8 @@ impl CompactionTaskHandler {
                     CompactionResult {
                         entry_id: outcome.entry_id,
                         submission_id: Some(outcome.submission_id),
-                        skipped: outcome.status == pcode_session::SubmissionStatus::Unanswered,
+                        skipped: outcome.status
+                            == pcode_harness_session::SubmissionStatus::Unanswered,
                     }
                 };
 
@@ -258,7 +261,7 @@ impl CompactionTaskHandler {
 
         let resolved = self.extensions.resolve_agent(&agent);
         let hook_ctx = ScopedTaskContext::new(
-            Arc::clone(&self.session),
+            self.session.clone(),
             self.settings.clone(),
             runtime,
             String::new(),

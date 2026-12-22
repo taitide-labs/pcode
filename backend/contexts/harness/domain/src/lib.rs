@@ -1,11 +1,13 @@
 mod checkpoints;
 mod compaction;
+mod context;
 mod docs;
 mod error;
 mod inbox;
 mod live;
 mod messages;
 mod prompt;
+mod task_graph;
 
 pub use checkpoints::{
     CompactionCheckpoint, CompactionTaskInput, GenerationCheckpoint, GenerationTaskResult,
@@ -15,6 +17,7 @@ pub use compaction::{
     CompactionSelection, estimate_context_tokens, estimate_message_tokens, messages_before_cut,
     select_compaction_range, should_trigger_threshold_compaction,
 };
+pub use context::{DerivedContext, EntryContribution, derive_context};
 pub use docs::{
     DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT, ENTRY_COMPACTION,
     ENTRY_RESET, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER, SIGNAL_SUBMISSION_SETTLED,
@@ -33,3 +36,8 @@ pub use live::{
 };
 pub use messages::{AssistantStopReason, ModelMessage, ModelToolCall};
 pub use prompt::{PromptDiff, compute_system_prompt_diff};
+pub use task_graph::{
+    SleepWakeup, compute_wake, derive_cascade_marks, derive_fail_fast_marks, detect_wait_cycle,
+    evaluate_sleep_wakeup, evaluate_wait_wakeup, has_live_ordinary_owned_work,
+    ordinary_conversation_live_tasks, ordinary_owned_live_tasks,
+};

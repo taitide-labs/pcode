@@ -1,14 +1,17 @@
 use pcode_delta::JsonValue;
 use pcode_extension::PromptInput;
+use pcode_harness_domain::derive_context;
 use pcode_harness_domain::{
     DOC_AGENT, ENTRY_SYSTEM, GenerationCheckpoint, ModelMessage, PromptDiff,
     compute_system_prompt_diff, should_trigger_threshold_compaction,
 };
 use pcode_harness_public::{AgentState, CompactionReason, CompactionResult, RunFailureReason};
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationId, EntryDraft, EntryRecord, JoinPolicy, NextTaskState,
-    SessionError, TaskId, TaskOutcome, TaskOwnership, TaskRecord, TaskRuntime, derive_context,
+    SessionError, TaskId, TaskOutcome, TaskOwnership, TaskRecord,
 };
+
+use crate::TaskRuntime;
 use std::collections::BTreeMap;
 
 use crate::ResolvedAgent;

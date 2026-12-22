@@ -1,6 +1,6 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode};
-use pcode_session::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
+use pcode_harness_session::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

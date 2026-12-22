@@ -1,16 +1,17 @@
 use pcode_harness_domain::{
     DOC_AGENT, DOC_INBOX, ENTRY_RESET, HarnessError, InboxState, ModelMessage, agent_doc_spec,
-    inbox_doc_spec, withdraw_on_abort,
+    inbox_doc_spec, ordinary_conversation_live_tasks, withdraw_on_abort,
 };
 use pcode_harness_public::{
     AgentState, ConversationAbortResult, HarnessSettings, SubmitDraft, SubmitOutcome,
     WithdrawnInput,
 };
-use pcode_session::{
+use pcode_harness_session::{
     CommitOptions, ConversationId, ConversationOwnership, EntryDraft, EntryHead, EntryId, Session,
-    SubmissionStatus, TaskEnvelopeData, TaskScheduler, TaskStatus,
-    ordinary_conversation_live_tasks,
+    SubmissionStatus, TaskEnvelopeData, TaskStatus,
 };
+
+use crate::TaskScheduler;
 
 use crate::doc_ops::{
     conv_doc_addr, create_builtin_docs_for_new_conversation, load_candidate_submissions,
@@ -155,7 +156,7 @@ pub async fn abort_conversation(
                     }
                     let mut env = TaskEnvelopeData::from_record(&rec)?;
                     let upgrading = rec.abort_requested
-                        && env.abort_reason == Some(pcode_session::AbortReason::Restart);
+                        && env.abort_reason == Some(pcode_harness_session::AbortReason::Restart);
                     if !rec.abort_requested || upgrading {
                         rec.abort_requested = true;
                         rec.restarts = 0;

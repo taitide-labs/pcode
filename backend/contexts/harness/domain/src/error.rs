@@ -1,4 +1,4 @@
-use pcode_session::{ConversationId, SessionError};
+use pcode_harness_session::{ConversationId, SessionError};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

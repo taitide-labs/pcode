@@ -1,7 +1,7 @@
 use pcode_delta::JsonValue;
 use pcode_extension::ToolDescriptor;
 use pcode_harness_domain::{AssistantStopReason, ModelToolCall};
-use pcode_session::BoxFuture;
+use pcode_harness_session::BoxFuture;
 use std::sync::Arc;
 use thiserror::Error;
 

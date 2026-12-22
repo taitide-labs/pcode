@@ -1,9 +1,9 @@
 use pcode_delta::JsonObject;
 use pcode_extension::BeforeToolDecision;
-use pcode_session::{SignalKey, TaskRuntime};
-use std::sync::Arc;
+use pcode_harness_session::SignalKey;
 
 use crate::ResolvedAgent;
+use crate::TaskRuntime;
 use crate::tasks::hook_ctx::ScopedTaskContext;
 
 use super::ToolTaskHandler;
@@ -25,7 +25,7 @@ pub(super) async fn evaluate_before_tool_gates(
     runtime: &TaskRuntime,
 ) -> GateEvaluation {
     let hook_ctx = ScopedTaskContext::new(
-        Arc::clone(&handler.session),
+        handler.session.clone(),
         handler.settings.clone(),
         runtime,
         String::new(),

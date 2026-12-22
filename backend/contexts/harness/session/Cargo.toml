@@ -1,0 +1,22 @@
+[package]
+name = "pcode-harness-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "session"
+path = "tests/session/root.rs"
+
+[dependencies]
+pcode-backend-core.workspace = true
+pcode-contracts-core.workspace = true
+pcode-delta.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

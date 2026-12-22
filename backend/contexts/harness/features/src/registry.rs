@@ -4,10 +4,11 @@ use pcode_extension::{
     PromptSectionHandler, ToolCaller, ToolHandler,
 };
 use pcode_harness_public::{AgentState, HarnessSettings};
-use pcode_session::{
-    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskHandler, TaskRecord,
-    TaskRegistry, TaskRuntime, WakeReason,
+use pcode_harness_session::{
+    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskRecord, WakeReason,
 };
+
+use crate::{TaskHandler, TaskRegistry, TaskRuntime};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
@@ -40,7 +41,7 @@ impl std::fmt::Debug for ResolvedAgent {
 
 struct ExtensionTaskAdapter {
     inner: Arc<dyn ExtensionTaskHandler>,
-    session: Arc<Session>,
+    session: Session,
     settings: HarnessSettings,
 }
 
@@ -69,7 +70,7 @@ impl TaskHandler for ExtensionTaskAdapter {
         runtime: &'a TaskRuntime,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         let handler = Arc::clone(&self.inner);
-        let session = Arc::clone(&self.session);
+        let session = self.session.clone();
         let settings = self.settings.clone();
         Box::pin(async move {
             let ctx = ScopedTaskContext::new(
@@ -123,7 +124,7 @@ impl TaskHandler for ExtensionTaskAdapter {
         runtime: &'a TaskRuntime,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         let handler = Arc::clone(&self.inner);
-        let session = Arc::clone(&self.session);
+        let session = self.session.clone();
         let settings = self.settings.clone();
         Box::pin(async move {
             let ctx = ScopedTaskContext::new(
@@ -158,7 +159,7 @@ struct RegistryState {
 #[derive(Clone)]
 pub struct ExtensionRegistry {
     inner: Arc<RwLock<RegistryState>>,
-    session: Arc<Session>,
+    session: Session,
     task_registry: TaskRegistry,
     settings: HarnessSettings,
 }
@@ -174,11 +175,7 @@ impl std::fmt::Debug for ExtensionRegistry {
 
 impl ExtensionRegistry {
     #[must_use]
-    pub fn new(
-        session: Arc<Session>,
-        task_registry: TaskRegistry,
-        settings: HarnessSettings,
-    ) -> Self {
+    pub fn new(session: Session, task_registry: TaskRegistry, settings: HarnessSettings) -> Self {
         Self {
             inner: Arc::new(RwLock::new(RegistryState::default())),
             session,
@@ -198,7 +195,7 @@ impl ExtensionRegistry {
             if !ext_task.kind().starts_with("pcode.") {
                 self.task_registry.register(Arc::new(ExtensionTaskAdapter {
                     inner: ext_task,
-                    session: Arc::clone(&self.session),
+                    session: self.session.clone(),
                     settings: self.settings.clone(),
                 }));
             }

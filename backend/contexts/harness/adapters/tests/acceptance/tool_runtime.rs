@@ -9,7 +9,7 @@ use pcode_extension::{
 };
 use pcode_harness_domain::ModelToolCall;
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, ToolExecutionMode, WhenBusy};
-use pcode_session::ConversationOwnership;
+use pcode_harness_session::ConversationOwnership;
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
