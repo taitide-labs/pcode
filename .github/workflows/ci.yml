@@ -61,6 +61,8 @@ jobs:
               - '!.github/.*.json'
               - '!.github/ISSUE_TEMPLATE/**'
               - '!.github/codeql/**'
+              - '!.cargo/mutants.toml'
+              - '!.github/workflows/cache-warmup.yml'
               - '!.github/workflows/pr-title.yml'
               - '!.github/workflows/nightly.yml'
               - '!.github/workflows/release.yml'
@@ -182,7 +184,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.outputs.kani == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
@@ -199,13 +201,9 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: false
-          cache_save: false
+          cache: false
       - name: Wait for setup steps
         wait-all: true
-      - uses: $/.github/actions/cargo-cache
-        with:
-          cache: ci-checks
-          save: "false"
       - name: Install Kani verifier
         shell: bash
         run: |
