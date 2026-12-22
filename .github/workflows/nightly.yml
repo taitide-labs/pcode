@@ -102,6 +102,7 @@ jobs:
               | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/contexts/harness/(session|domain|features|adapters|verify)/)")) | .name' \
               | sort
           )
+          mkdir -p target/mutants
           cargo mutants \
             "${pkg_args[@]}" \
             "${test_pkg_args[@]}" \
