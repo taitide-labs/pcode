@@ -1,6 +1,3 @@
-//! Intent-driven unit tests for structured-concurrency ownership traversal, wait-for cycle detection,
-//! cascade abort, fail-fast propagation, and wakeup computation.
-
 use pcode_session::{
     AbortReason, ConversationId, ConversationOwner, ConversationRecord, JoinPolicy,
     ROOT_CONVERSATION_ID, SignalKey, SignalMemoEntry, TaskEnvelopeData, TaskEnvelopeState, TaskId,

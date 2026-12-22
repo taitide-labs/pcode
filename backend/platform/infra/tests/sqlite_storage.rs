@@ -1,5 +1,3 @@
-//! Black-box BDD acceptance tests for `SqliteStorage` global monotonic IDs and persistence across reopens.
-
 use pcode_backend_core::{Clock, SimClock};
 use pcode_backend_infra::SqliteStorage;
 use pcode_delta::JsonObject;

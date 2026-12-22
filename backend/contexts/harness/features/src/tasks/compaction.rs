@@ -1,6 +1,3 @@
-//! Built-in `pcode.compaction` v1 three-phase task handler (`Select -> Summarize -> Retry`,
-//! , `harness:INV-05, INV-07`).
-
 use pcode_delta::JsonValue;
 use pcode_extension::{BeforeCompactDecision, BeforeCompactInput};
 use pcode_harness_domain::{
@@ -28,7 +25,6 @@ use crate::{ExtensionRegistry, ModelProvider, ModelProviderError, ModelRequest};
 
 use super::hook_ctx::ScopedTaskContext;
 
-/// Built-in `pcode.compaction` v1 task handler.
 pub struct CompactionTaskHandler {
     session: Arc<Session>,
     provider: Arc<dyn ModelProvider>,
@@ -49,7 +45,6 @@ fn encode_result(res: &CompactionResult) -> JsonValue {
 }
 
 impl CompactionTaskHandler {
-    /// Creates a `pcode.compaction` handler wired to `session`, `provider`, `extensions`, and `settings`.
     #[must_use]
     pub fn new(
         session: Arc<Session>,
@@ -125,8 +120,6 @@ impl CompactionTaskHandler {
             .await
     }
 
-    /// Atomically places the compaction summary, records usage, clears `pcode.live.compactions`, and
-    /// finalizes the task in one single Session transaction (eliminating TOCTOU and split commits).
     async fn place_summary(
         &self,
         task: &TaskRecord,

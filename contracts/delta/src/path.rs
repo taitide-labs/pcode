@@ -1,23 +1,16 @@
-//! Safe JSON path segments, paths, and compile-time non-empty paths.
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::DeltaError;
 
-/// Object keys rejected as path segments to prevent prototype-chain confusion across runtimes.
 pub const RESERVED_SEGMENTS: [&str; 3] = ["__proto__", "constructor", "prototype"];
 
-/// One validated segment of a JSON path: either an object key or an array index.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Segment {
-    /// Safe object property name.
     Key(String),
-    /// Non-negative array element index.
     Index(usize),
 }
 
 impl Segment {
-    /// Constructs a validated object key segment, rejecting reserved segments.
     pub fn key(name: impl Into<String>) -> Result<Self, DeltaError> {
         let key = name.into();
         if RESERVED_SEGMENTS.contains(&key.as_str()) {
@@ -26,7 +19,6 @@ impl Segment {
         Ok(Self::Key(key))
     }
 
-    /// Constructs an array index segment.
     #[must_use]
     pub const fn index(index: usize) -> Self {
         Self::Index(index)
@@ -57,7 +49,6 @@ impl<'de> Deserialize<'de> for Segment {
     }
 }
 
-/// A validated JSON path (possibly empty, targeting the root value).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Path {
@@ -65,7 +56,6 @@ pub struct Path {
 }
 
 impl Path {
-    /// Creates an empty root path.
     #[must_use]
     pub const fn root() -> Self {
         Self {
@@ -73,31 +63,26 @@ impl Path {
         }
     }
 
-    /// Creates a path from already-validated segments.
     #[must_use]
     pub const fn from_segments(segments: Vec<Segment>) -> Self {
         Self { segments }
     }
 
-    /// Returns the underlying slice of segments.
     #[must_use]
     pub fn as_slice(&self) -> &[Segment] {
         &self.segments
     }
 
-    /// Returns true if this path targets the root value.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
     }
 
-    /// Returns the number of segments in the path.
     #[must_use]
     pub fn len(&self) -> usize {
         self.segments.len()
     }
 
-    /// Returns a new path extended with one segment.
     #[must_use]
     pub fn child(&self, segment: Segment) -> NonEmptyPath {
         let mut iter = self.segments.iter().cloned();
@@ -111,7 +96,6 @@ impl Path {
         }
     }
 
-    /// Converts into a non-empty path or returns [`DeltaError::EmptyPath`].
     pub fn into_non_empty(self) -> Result<NonEmptyPath, DeltaError> {
         let mut iter = self.segments.into_iter();
         let head = iter.next().ok_or(DeltaError::EmptyPath)?;
@@ -129,7 +113,6 @@ impl<'de> Deserialize<'de> for Path {
     }
 }
 
-/// A validated JSON path guaranteed at compile time to contain at least one segment.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NonEmptyPath {
     head: Segment,
@@ -137,7 +120,6 @@ pub struct NonEmptyPath {
 }
 
 impl NonEmptyPath {
-    /// Creates a single-segment non-empty path.
     #[must_use]
     pub const fn single(segment: Segment) -> Self {
         Self {
@@ -146,24 +128,20 @@ impl NonEmptyPath {
         }
     }
 
-    /// Creates a non-empty path from segments, returning [`DeltaError::EmptyPath`] if empty.
     pub fn try_from_segments(segments: Vec<Segment>) -> Result<Self, DeltaError> {
         Path::from_segments(segments).into_non_empty()
     }
 
-    /// Returns the first segment.
     #[must_use]
     pub const fn head(&self) -> &Segment {
         &self.head
     }
 
-    /// Returns all segments after the first.
     #[must_use]
     pub fn tail(&self) -> &[Segment] {
         &self.tail
     }
 
-    /// Returns the parent path and final segment.
     #[must_use]
     pub fn split_last(&self) -> (Path, &Segment) {
         match self.tail.split_last() {
@@ -177,7 +155,6 @@ impl NonEmptyPath {
         }
     }
 
-    /// Converts into an owned [`Path`].
     #[must_use]
     pub fn to_path(&self) -> Path {
         let mut segments = Vec::with_capacity(self.tail.len().saturating_add(1));
@@ -186,7 +163,6 @@ impl NonEmptyPath {
         Path::from_segments(segments)
     }
 
-    /// Joins this prefix with a suffix path.
     #[must_use]
     pub fn join(&self, suffix: &Path) -> Self {
         let mut tail = self.tail.clone();
@@ -197,7 +173,6 @@ impl NonEmptyPath {
         }
     }
 
-    /// Joins this prefix with a non-empty suffix path.
     #[must_use]
     pub fn join_non_empty(&self, suffix: &Self) -> Self {
         let mut tail = self.tail.clone();

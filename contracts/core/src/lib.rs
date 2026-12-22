@@ -1,5 +1,3 @@
-//! Runtime-free shared domain identifiers, document addresses, task/signal primitives, and errors.
-
 mod address;
 mod ids;
 mod task;

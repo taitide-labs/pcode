@@ -1,5 +1,3 @@
-//! Crash recovery reconciliation, cascade/fail-fast graph maintenance, and handler resolution.
-
 use pcode_delta::JsonValue;
 use std::collections::BTreeMap;
 use std::sync::Arc;

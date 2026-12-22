@@ -1,5 +1,3 @@
-//! Read, cursor-paginated scan, and historical document materialization queries for SQLite.
-
 use pcode_delta::{JsonValue, apply};
 use pcode_session::{
     ConversationId, ConversationOwner, ConversationParent, ConversationQuery, ConversationRecord,

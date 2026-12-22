@@ -1,10 +1,3 @@
-//! Black-box BDD acceptance tests for kernel contracts:
-//! 3-phase `pcode.tool` v5 replay safety, schema validation, output truncation, `cancel`,
-//! generation hooks (`before_request`, `before_provider_request`, `after_response`, `on_run_end`),
-//! `pcode.provider.sessionId`, deferred `Poll` phase, compaction `Retry` + policy override,
-//! `Harness::root`/`inspect`/`abort_submission`/`on_wake`/`read_only`,
-//! and exhaustive Crash-After-Every-Commit verification.
-
 #![expect(
     clippy::expect_used,
     reason = "black-box acceptance test helpers fail loudly on unexpected setup errors"

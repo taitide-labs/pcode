@@ -1,6 +1,3 @@
-//! Helper routines for spawning and interpreting `onYield`, `afterTools`, and `afterRun` hook tasks
-//!.
-
 use pcode_delta::JsonValue;
 use pcode_extension::{HookContext, HookTaskRequest};
 use pcode_session::{

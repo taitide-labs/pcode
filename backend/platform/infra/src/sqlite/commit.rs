@@ -1,5 +1,3 @@
-//! Prefix-atomic multi-batch commit execution inside a single SQLite IMMEDIATE transaction.
-
 use pcode_delta::{JsonValue, apply};
 use pcode_session::{
     ConversationRecord, DocumentContent, DocumentCreate, DocumentId, DocumentPoint, DocumentScope,

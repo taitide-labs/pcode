@@ -1,5 +1,3 @@
-//! Task reservation, off-line phase & abort execution, restart-limit enforcement, and handover.
-
 use serde_json::json;
 use std::sync::Arc;
 

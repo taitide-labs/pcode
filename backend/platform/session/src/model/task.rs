@@ -1,5 +1,3 @@
-//! Typed durable task state machine envelope and explicit ownership options.
-
 use pcode_delta::JsonValue;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,29 +10,24 @@ pub use pcode_contracts_core::{
     Wake, WakeReason, signal_memo_key,
 };
 
-/// Full six-state task lifecycle envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum TaskEnvelopeState {
-    /// Ready for reservation by the scheduler.
     Pending {
         checkpoint: JsonValue,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wake: Option<WakeReason>,
     },
-    /// Currently reserved and running off the commit line.
     Running {
         checkpoint: JsonValue,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wake: Option<WakeReason>,
     },
-    /// Parked waiting for other tasks in `on` according to `policy`.
     Waiting {
         checkpoint: JsonValue,
         on: Vec<TaskId>,
         policy: JoinPolicy,
     },
-    /// Parked waiting for `until` and/or `signals`.
     Sleeping {
         checkpoint: JsonValue,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,14 +35,15 @@ pub enum TaskEnvelopeState {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         signals: Vec<SignalKey>,
     },
-    /// Outcome finalized; holding until ordinary owned children finish.
-    Completing { outcome: TaskOutcome },
-    /// Final immutable terminal receipt.
-    Terminal { outcome: TaskOutcome },
+    Completing {
+        outcome: TaskOutcome,
+    },
+    Terminal {
+        outcome: TaskOutcome,
+    },
 }
 
 impl TaskEnvelopeState {
-    /// Maps this rich state to its persisted [`TaskStatus`] discriminant.
     #[must_use]
     pub const fn status(&self) -> TaskStatus {
         match self {
@@ -62,7 +56,6 @@ impl TaskEnvelopeState {
         }
     }
 
-    /// Returns the checkpoint JSON if the task has not entered `Completing`/`Terminal`.
     #[must_use]
     pub const fn checkpoint(&self) -> Option<&JsonValue> {
         match self {
@@ -74,7 +67,6 @@ impl TaskEnvelopeState {
         }
     }
 
-    /// Returns the held or terminal outcome if present.
     #[must_use]
     pub const fn outcome(&self) -> Option<&TaskOutcome> {
         match self {
@@ -86,7 +78,6 @@ impl TaskEnvelopeState {
         }
     }
 
-    /// Returns the preserved [`WakeReason`] for `Pending` or `Running` states.
     #[must_use]
     pub const fn wake(&self) -> Option<&WakeReason> {
         match self {
@@ -98,7 +89,6 @@ impl TaskEnvelopeState {
         }
     }
 
-    /// Compares two states ignoring `wake`, used to detect durable progress.
     #[must_use]
     pub fn eq_ignoring_wake(&self, other: &Self) -> bool {
         match (self, other) {
@@ -143,45 +133,38 @@ impl TaskEnvelopeState {
     }
 }
 
-/// Next state a task handler is allowed to commit for itself (cannot write `Pending`, `Completing`, or `wake`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextTaskState {
-    /// Continue running with a replacement checkpoint.
-    Running { checkpoint: JsonValue },
-    /// Park waiting on target tasks.
+    Running {
+        checkpoint: JsonValue,
+    },
     Waiting {
         checkpoint: JsonValue,
         on: Vec<TaskId>,
         policy: JoinPolicy,
     },
-    /// Park sleeping on a deadline and/or signals.
     Sleeping {
         checkpoint: JsonValue,
         until: Option<u64>,
         signals: Vec<SignalKey>,
     },
-    /// Finalize outcome (automatically downgraded to `Completing` if ordinary owned work is live).
-    Terminal { outcome: TaskOutcome },
+    Terminal {
+        outcome: TaskOutcome,
+    },
 }
 
-/// Persisted JSON payload stored inside [`TaskRecord::state_data`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEnvelopeData {
-    /// Typed six-state task machine state.
     pub state: TaskEnvelopeState,
-    /// First-writer-wins memos and signal entries (cleared on `Completing`/`Terminal`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub memos: BTreeMap<String, JsonValue>,
-    /// Optional restart-abandonment reason on an abort mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<AbortReason>,
-    /// True if this task should be abandoned with `AbortReason::Restart` after host restart.
     #[serde(default)]
     pub abandon_on_restart: bool,
 }
 
 impl TaskEnvelopeData {
-    /// Encodes this envelope into `TaskRecord.state_data` and synchronizes `TaskRecord.status`.
     pub fn write_into(&self, record: &mut TaskRecord) -> Result<(), SessionError> {
         record.status = self.state.status();
         record.state_data =
@@ -191,7 +174,6 @@ impl TaskEnvelopeData {
         Ok(())
     }
 
-    /// Decodes a [`TaskEnvelopeData`] from a [`TaskRecord`].
     pub fn from_record(record: &TaskRecord) -> Result<Self, SessionError> {
         serde_json::from_value(record.state_data.clone()).map_err(|err| {
             SessionError::InvalidTaskState {
@@ -200,7 +182,6 @@ impl TaskEnvelopeData {
         })
     }
 
-    /// Reads a decoded [`SignalMemoEntry`] for `(signal, key)` if present.
     pub fn get_signal_memo(
         &self,
         signal: &str,
@@ -217,7 +198,6 @@ impl TaskEnvelopeData {
             })
     }
 
-    /// Writes a [`SignalMemoEntry`] into `memos` for `(signal, key)`.
     pub fn set_signal_memo(
         &mut self,
         signal: &str,
@@ -234,24 +214,16 @@ impl TaskEnvelopeData {
     }
 }
 
-/// Required explicit ownership declaration when creating a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskOwnership {
-    /// Top-level task owned directly by its conversation.
     Conversation,
-    /// Child task owned by a live parent task.
     Task(TaskId),
 }
 
-/// Options supplied to `WriteTx::create_task`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCreateOptions {
-    /// Owning conversation or owning parent task.
     pub ownership: TaskOwnership,
-    /// Target conversation scope.
     pub conversation_id: ConversationId,
-    /// Background boundary flag (valid only for conversation-owned tasks).
     pub background: bool,
-    /// Mark task for abandonment on host restart.
     pub abandon_on_restart: bool,
 }

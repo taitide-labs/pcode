@@ -1,6 +1,3 @@
-//! `Tools` and `AfterTools` phases of `pcode.generation`: Parallel & Sequential tool execution,
-//! `unoffered` marking, `afterTools` hook tasks, and atomic in-transaction round completion.
-
 use pcode_extension::ToolControl;
 use pcode_harness_domain::{
     AssistantStopReason, BoundaryKind, DOC_AGENT, DOC_LIVE, ENTRY_ASSISTANT, ENTRY_RESET,

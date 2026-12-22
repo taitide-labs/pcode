@@ -1,6 +1,3 @@
-//! Black-box BDD acceptance tests for adversarial concurrency, storage faults,
-//! `abandon_on_restart`, and real SQLite cross-restart recovery.
-
 use crate::support::{
     FaultInjectingStorage, assert_harness_invariants, input_draft, open_memory_env,
     read_live_state, text_response,

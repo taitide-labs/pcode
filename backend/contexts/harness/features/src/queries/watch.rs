@@ -1,11 +1,8 @@
-//! Incremental document watch entrypoints exposing `Session::watch_doc` for Harness views.
-
 use pcode_harness_domain::{DOC_LIVE, HarnessError};
 use pcode_session::{ConversationId, DocumentWatch, Session, SessionError};
 
 use crate::doc_ops::conv_doc_addr;
 
-/// Subscribes to incremental `pcode-delta` frames for a conversation-scoped document kind.
 pub async fn watch_conversation_doc(
     session: &Session,
     conversation_id: ConversationId,
@@ -19,7 +16,6 @@ pub async fn watch_conversation_doc(
     })
 }
 
-/// Subscribes to live streaming generation & tool slot deltas on `pcode.live` (§9`).
 pub async fn watch_live(
     session: &Session,
     conversation_id: ConversationId,

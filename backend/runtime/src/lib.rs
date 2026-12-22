@@ -1,5 +1,3 @@
-//! Top-level backend Composition Root assembling durable storage, clock, Harness, and extensions.
-
 pub mod composition;
 pub mod wiring;
 

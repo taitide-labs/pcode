@@ -1,19 +1,13 @@
-//! Slow-consumer pending operation queue with leaf folding and overflow fallback.
-
 use std::collections::BTreeMap;
 use std::mem;
 
 use crate::{JsonValue, NonEmptyPath, Op, is_primitive, is_replace};
 
-/// Pending op threshold past which the queue degrades to a full root replacement.
 pub const MAX_PENDING_OPS: usize = 10_000;
 
-/// Output of [`PendingOps::take`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingTake {
-    /// Folded operations ready to replay.
     Ops(Vec<Op>),
-    /// Queue overflowed [`MAX_PENDING_OPS`]; caller should emit `Op::ReplaceRoot(current)`.
     Replace,
 }
 
@@ -32,14 +26,12 @@ enum State {
     Replace,
 }
 
-/// Accumulates and folds delta batches for a slow consumer.
 #[derive(Debug, Default, Clone)]
 pub struct PendingOps {
     state: State,
 }
 
 impl PendingOps {
-    /// Creates an empty pending queue.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -47,7 +39,6 @@ impl PendingOps {
         }
     }
 
-    /// Pushes one committed batch into the queue.
     pub fn push(&mut self, ops: &[Op]) {
         if ops.is_empty() {
             return;
@@ -81,7 +72,6 @@ impl PendingOps {
         };
     }
 
-    /// Returns the number of pending operations after folding (1 when overflowed).
     #[must_use]
     pub fn len(&self) -> usize {
         match &self.state {
@@ -92,13 +82,11 @@ impl PendingOps {
         }
     }
 
-    /// Returns true if no operations are pending.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         matches!(self.state, State::Empty)
     }
 
-    /// Drains all pending operations and resets the queue to empty.
     pub fn take(&mut self) -> PendingTake {
         match mem::take(&mut self.state) {
             State::Empty => PendingTake::Ops(Vec::new()),

@@ -1,5 +1,3 @@
-//! Behavioral conformance suite verifying JSON delta operations, revision tracking, and wire encoding.
-
 use pcode_delta::{
     Decoder, DeltaError, Encoder, MAX_PENDING_OPS, NonEmptyPath, Op, Path, PathRef, PendingOps,
     PendingTake, Permutation, Segment, WireOp, apply, apply_immutable, apply_immutable_batches,

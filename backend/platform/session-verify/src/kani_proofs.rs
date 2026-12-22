@@ -1,5 +1,3 @@
-//! Bounded formal verification harnesses executed exclusively via `cargo kani -p pcode-session-verify`.
-
 use pcode_delta::Permutation;
 use pcode_session::{ConversationDocPolicy, LatestForkPolicy, RewindableForkPolicy, Seq};
 

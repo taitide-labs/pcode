@@ -1,5 +1,3 @@
-//! Shared black-box acceptance test DSL, Global Invariant Oracle, and fault/crash storage decorators.
-
 #![expect(
     clippy::expect_used,
     reason = "black-box acceptance test helpers fail loudly on unexpected setup errors"
@@ -26,13 +24,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub struct TestEnv {
+pub(crate) struct TestEnv {
     pub harness: Harness,
     pub provider: Arc<FakeModelProvider>,
     pub clock: Arc<SimClock>,
 }
 
-pub fn open_memory_env(settings: HarnessSettings) -> TestEnv {
+pub(crate) fn open_memory_env(settings: HarnessSettings) -> TestEnv {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let clock = Arc::new(SimClock::new(10_000));
     let provider = Arc::new(FakeModelProvider::new());
@@ -50,7 +48,7 @@ pub fn open_memory_env(settings: HarnessSettings) -> TestEnv {
     }
 }
 
-pub fn text_response(content: &str) -> ModelResponse {
+pub(crate) fn text_response(content: &str) -> ModelResponse {
     ModelResponse {
         content: content.to_owned(),
         tool_calls: Vec::new(),
@@ -63,7 +61,7 @@ pub fn text_response(content: &str) -> ModelResponse {
     }
 }
 
-pub fn tool_response(calls: Vec<ModelToolCall>) -> ModelResponse {
+pub(crate) fn tool_response(calls: Vec<ModelToolCall>) -> ModelResponse {
     ModelResponse {
         content: String::new(),
         tool_calls: calls,
@@ -76,7 +74,7 @@ pub fn tool_response(calls: Vec<ModelToolCall>) -> ModelResponse {
     }
 }
 
-pub fn input_draft(
+pub(crate) fn input_draft(
     content: &str,
     request_id: Option<&str>,
     when_busy: WhenBusy,
@@ -94,7 +92,7 @@ pub fn input_draft(
     }
 }
 
-pub async fn read_live_state(harness: &Harness, cid: ConversationId) -> LiveState {
+pub(crate) async fn read_live_state(harness: &Harness, cid: ConversationId) -> LiveState {
     let view = harness
         .conversation_view(cid, ConversationWindow::default())
         .await
@@ -106,9 +104,7 @@ pub async fn read_live_state(harness: &Harness, cid: ConversationId) -> LiveStat
     serde_json::from_value(JsonValue::Object(obj.clone())).expect("decode pcode.live")
 }
 
-/// Global Invariant Oracle executed at the end of acceptance scenarios to catch collateral state
-/// corruption across entries, live projection, inbox submissions, and derived context.
-pub async fn assert_harness_invariants(harness: &Harness, cid: ConversationId) {
+pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: ConversationId) {
     let view = harness
         .conversation_view(cid, ConversationWindow::default())
         .await
@@ -197,8 +193,7 @@ pub async fn assert_harness_invariants(harness: &Harness, cid: ConversationId) {
     }
 }
 
-/// Storage decorator supporting refusal/fatal fault injection and deterministic crash-at-commit.
-pub struct FaultInjectingStorage {
+pub(crate) struct FaultInjectingStorage {
     inner: Arc<dyn Storage>,
     refuse_commits: AtomicUsize,
     fatal_commits: AtomicUsize,
@@ -207,7 +202,7 @@ pub struct FaultInjectingStorage {
 }
 
 impl FaultInjectingStorage {
-    pub fn new(inner: Arc<dyn Storage>) -> Self {
+    pub(crate) fn new(inner: Arc<dyn Storage>) -> Self {
         Self {
             inner,
             refuse_commits: AtomicUsize::new(0),
@@ -217,21 +212,21 @@ impl FaultInjectingStorage {
         }
     }
 
-    pub fn refuse_next_commits(&self, count: usize) {
+    pub(crate) fn refuse_next_commits(&self, count: usize) {
         self.refuse_commits.store(count, Ordering::SeqCst);
     }
 
     #[expect(dead_code, reason = "used by fatal storage fault scenarios")]
-    pub fn fail_next_commits_fatally(&self, count: usize) {
+    pub(crate) fn fail_next_commits_fatally(&self, count: usize) {
         self.fatal_commits.store(count, Ordering::SeqCst);
     }
 
-    pub fn crash_after(&self, allowed_commits: usize) {
+    pub(crate) fn crash_after(&self, allowed_commits: usize) {
         self.crash_after_commits
             .store(allowed_commits, Ordering::SeqCst);
     }
 
-    pub fn total_commits(&self) -> usize {
+    pub(crate) fn total_commits(&self) -> usize {
         self.commit_count.load(Ordering::SeqCst)
     }
 }

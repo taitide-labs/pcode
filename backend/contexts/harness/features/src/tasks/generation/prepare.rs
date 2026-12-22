@@ -1,6 +1,3 @@
-//! `Prepare` phase of `pcode.generation`: blocking compaction verification, threshold auto-compaction,
-//! and incremental system prompt diff calculation.
-
 use pcode_delta::JsonValue;
 use pcode_extension::PromptInput;
 use pcode_harness_domain::{

@@ -1,6 +1,3 @@
-//! Pure structured-concurrency ownership traversal, wait-for cycle detection, cascade abort,
-//! and wakeup evaluation algorithms.
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
@@ -8,14 +5,10 @@ use crate::{
     TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskRecord, TaskStatus, Wake, WakeReason,
 };
 
-/// Result of evaluating whether a `Sleeping` task is currently eligible to wake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SleepWakeup {
-    /// Reason written to `TaskEnvelopeState::Running.wake`.
     pub reason: WakeReason,
-    /// Signal key that must be marked `consumed = true` in the reservation commit, if any.
     pub consume_key: Option<SignalKey>,
-    /// Signal keys that must be marked `expired = true` when the deadline elapsed.
     pub expire_keys: Vec<SignalKey>,
 }
 
@@ -107,7 +100,6 @@ impl<'a> OwnershipIndex<'a> {
     }
 }
 
-/// Returns all live ordinary owned task IDs below `owner_task_id` (skipping background boundaries).
 #[must_use]
 pub fn ordinary_owned_live_tasks(
     owner_task_id: TaskId,
@@ -118,7 +110,6 @@ pub fn ordinary_owned_live_tasks(
     index.traverse_from_task(owner_task_id, false)
 }
 
-/// Returns true if `owner_task_id` still has any live ordinary owned work below it (`session:INV-08`).
 #[must_use]
 pub fn has_live_ordinary_owned_work(
     owner_task_id: TaskId,
@@ -128,7 +119,6 @@ pub fn has_live_ordinary_owned_work(
     !ordinary_owned_live_tasks(owner_task_id, tasks, conversations).is_empty()
 }
 
-/// Returns live task IDs reachable from `conversation_id` via ordinary (or full background) traversal.
 #[must_use]
 pub fn ordinary_conversation_live_tasks(
     conversation_id: ConversationId,
@@ -180,9 +170,6 @@ fn find_path_to_target(
     false
 }
 
-/// Detects whether adding a durable wait from `waiting_task_id` on `on` closes a wait-for cycle (`session:INV-08`).
-///
-/// Follows both durable `waiting.on` edges (for non-abort-marked tasks) and live ordinary owned-work edges.
 #[must_use]
 pub fn detect_wait_cycle(
     waiting_task_id: TaskId,
@@ -292,10 +279,6 @@ impl OwnershipIndex<'_> {
     }
 }
 
-/// Derives live non-background tasks that must receive an abort mark from cancelled live owners.
-///
-/// When multiple ancestors carry cancellation intent, each descendant inherits the reason from its
-/// nearest cancelling ancestor (ties favor user abort `None` over `AbortReason::Restart`).
 #[must_use]
 pub fn derive_cascade_marks(
     tasks: &[TaskRecord],
@@ -346,7 +329,6 @@ pub fn derive_cascade_marks(
         .collect()
 }
 
-/// Derives live sibling tasks in `Waiting(FailFast)` groups that must be abort-marked.
 #[must_use]
 pub fn derive_fail_fast_marks(tasks: &[TaskRecord]) -> Vec<TaskId> {
     let by_id: BTreeMap<TaskId, &TaskRecord> = tasks.iter().map(|t| (t.id, t)).collect();
@@ -392,7 +374,6 @@ pub fn derive_fail_fast_marks(tasks: &[TaskRecord]) -> Vec<TaskId> {
     to_mark.into_iter().collect()
 }
 
-/// Evaluates whether a `Sleeping` task envelope can wake at `now_ms`.
 #[must_use]
 pub fn evaluate_sleep_wakeup(envelope: &TaskEnvelopeData, now_ms: u64) -> Option<SleepWakeup> {
     let TaskEnvelopeState::Sleeping { until, signals, .. } = &envelope.state else {
@@ -445,7 +426,6 @@ pub fn evaluate_sleep_wakeup(envelope: &TaskEnvelopeData, now_ms: u64) -> Option
     None
 }
 
-/// Evaluates whether a `Waiting` task with `(on, policy)` can resume given committed `tasks`.
 #[must_use]
 pub fn evaluate_wait_wakeup(
     on: &[TaskId],
@@ -474,7 +454,6 @@ pub fn evaluate_wait_wakeup(
     }
 }
 
-/// Computes host [`Wake`] (`{ active, at }`) from current durable task states.
 #[must_use]
 pub fn compute_wake(
     tasks: &[TaskRecord],

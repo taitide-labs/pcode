@@ -1,5 +1,3 @@
-//! Pure versioned Extension Contract for zero-intrusion Harness extensions (`ADR-0004`).
-
 mod traits;
 mod types;
 

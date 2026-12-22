@@ -1,6 +1,3 @@
-//! Hot-reloadable [`ExtensionRegistry`] resolving tools, callers, deferred discovery,
-//! namespaces, wrappers, sections, hooks, and custom tasks by name.
-
 use pcode_delta::JsonValue;
 use pcode_extension::{
     ExtensionBundle, ExtensionHooks, ExtensionNamespace, ExtensionTaskHandler, ExtensionTaskStep,
@@ -16,22 +13,14 @@ use std::sync::{Arc, RwLock};
 
 use crate::tasks::hook_ctx::ScopedTaskContext;
 
-/// Resolved tools, callable tools, deferred catalog, namespaces, sections, and hooks for one turn.
 #[derive(Clone, Default)]
 pub struct ResolvedAgent {
-    /// Extension registry generation when this snapshot was captured.
     pub generation: u64,
-    /// Model-visible tools offered in the turn's `ModelRequest` (`callers` includes `Model`, non-deferred or activated).
     pub tools: BTreeMap<String, Arc<dyn ToolHandler>>,
-    /// Tools callable by other tools via nested `execute_tool` (`callers` includes `Tools`).
     pub callable: BTreeMap<String, Arc<dyn ToolHandler>>,
-    /// Deferred tool names declared by extensions but not yet activated in `tools`.
     pub deferred: BTreeSet<String>,
-    /// Declared tool namespaces keyed by namespace name.
     pub namespaces: BTreeMap<String, ExtensionNamespace>,
-    /// Ordered prompt sections from selected extensions (later extensions replace same key in place).
     pub sections: Vec<Arc<dyn PromptSectionHandler>>,
-    /// Ordered lifecycle hooks from selected extensions.
     pub hooks: Vec<Arc<dyn ExtensionHooks>>,
 }
 
@@ -160,7 +149,6 @@ struct RegistryState {
     bundles: BTreeMap<String, Arc<dyn ExtensionBundle>>,
 }
 
-/// Thread-safe catalog of versioned [`ExtensionBundle`]s; updates apply only to new work/re-entries.
 #[derive(Clone)]
 pub struct ExtensionRegistry {
     inner: Arc<RwLock<RegistryState>>,
@@ -179,7 +167,6 @@ impl std::fmt::Debug for ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    /// Creates an empty extension registry backed by `session`, `task_registry`, and `settings`.
     #[must_use]
     pub fn new(
         session: Arc<Session>,
@@ -194,13 +181,11 @@ impl ExtensionRegistry {
         }
     }
 
-    /// Returns the underlying [`TaskRegistry`] for validating custom hook task kinds.
     #[must_use]
     pub const fn task_registry(&self) -> &TaskRegistry {
         &self.task_registry
     }
 
-    /// Registers or hot-reloads an extension bundle, adapting its custom tasks into [`TaskRegistry`].
     pub fn register(&self, bundle: Arc<dyn ExtensionBundle>) {
         let meta = bundle.metadata();
         for ext_task in bundle.tasks() {
@@ -218,7 +203,6 @@ impl ExtensionRegistry {
         }
     }
 
-    /// Unregisters an extension bundle by name.
     pub fn unregister(&self, name: &str) {
         if let Ok(mut guard) = self.inner.write() {
             guard.generation = guard.generation.saturating_add(1);
@@ -230,13 +214,11 @@ impl ExtensionRegistry {
         }
     }
 
-    /// Returns the monotonic extension publication generation.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.inner.read().map_or(0, |g| g.generation)
     }
 
-    /// Resolves tools, callable tools, deferred catalog, namespaces, wrapped sections, and hooks.
     #[must_use]
     pub fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
         let Ok(guard) = self.inner.read() else {

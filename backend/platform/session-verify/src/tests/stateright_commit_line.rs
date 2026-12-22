@@ -1,6 +1,3 @@
-//! Explicit-state model checking of the `CommitLine + GroupCommit + KeyTouchGate + DeferredCommit`
-//! protocol (§4, §4.1, §10.1`) via Stateright.
-
 use stateright::{Checker, Model, Property};
 
 const MAX_COMMITS: u8 = 3;
@@ -16,25 +13,15 @@ struct PendingCommit {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CommitLineState {
     next_id: u8,
-    /// Commits logically admitted on the line and waiting for a storage round trip.
     admitted: Vec<PendingCommit>,
-    /// Batch currently in flight to Storage (empty when no write is in flight).
     in_flight: Vec<PendingCommit>,
-    /// Sequence of commit IDs durably stored in Storage.
     stored: Vec<u8>,
-    /// Sequence of commit IDs published to observers in line order.
     published: Vec<u8>,
-    /// Whether any deferred write is held in memory ahead of Storage.
     deferred_held_keys: Vec<u8>,
-    /// Whether a callback observed an unpublished key (must ALWAYS be false: `session:INV-06`).
     observed_unpublished: bool,
-    /// Whether Storage failed or refused a batch (`session:INV-07`).
     failed: bool,
-    /// Whether Group Commit ever coalesced >= 2 commits into one Storage call.
     coalesced_group: bool,
-    /// Whether KeyTouchGate ever paused a conflicting callback.
     gate_blocked: bool,
-    /// Whether a partial prefix succeeded before a refusal.
     partial_refusal: bool,
 }
 

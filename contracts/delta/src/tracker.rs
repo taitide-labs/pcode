@@ -1,5 +1,3 @@
-//! Transactional revision tracker producing immutable snapshots and exact delta batches.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
@@ -8,7 +6,6 @@ use crate::{
 
 static NEXT_TRACKER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Tracks authoritative immutable JSON revisions and prepares atomic delta batches.
 #[derive(Debug, Clone)]
 pub struct Tracker {
     id: u64,
@@ -16,14 +13,12 @@ pub struct Tracker {
     revision: u64,
 }
 
-/// Convenience constructor matching `track(initial)`.
 #[must_use]
 pub fn track(initial: JsonValue) -> Tracker {
     Tracker::new(initial)
 }
 
 impl Tracker {
-    /// Creates a tracker owning `initial` at revision 0.
     #[must_use]
     pub fn new(initial: JsonValue) -> Self {
         Self {
@@ -33,19 +28,16 @@ impl Tracker {
         }
     }
 
-    /// Returns the latest adopted revision value.
     #[must_use]
     pub const fn value(&self) -> &JsonValue {
         &self.value
     }
 
-    /// Returns the monotonically increasing adoption revision counter.
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Opens a transactional draft over the current adopted revision.
     #[must_use]
     pub fn begin_change(&self) -> Change<'_> {
         Change {
@@ -56,7 +48,6 @@ impl Tracker {
         }
     }
 
-    /// Prepares a whole-root replacement (emitting an empty batch if deeply equal).
     #[must_use]
     pub fn prepare_replace(&self, next: JsonValue) -> Prepared {
         let ops = if next == self.value {
@@ -78,7 +69,6 @@ impl Tracker {
         }
     }
 
-    /// Adopts a prepared change if it matches this tracker and revision.
     pub fn adopt(&mut self, prepared: Prepared) -> Result<(), DeltaError> {
         if prepared.tracker_id != self.id {
             return Err(DeltaError::InvalidAdoption {
@@ -96,7 +86,6 @@ impl Tracker {
     }
 }
 
-/// Open transactional draft scoped to a tracker borrow.
 #[derive(Debug)]
 pub struct Change<'t> {
     tracker: &'t Tracker,
@@ -106,20 +95,17 @@ pub struct Change<'t> {
 }
 
 impl Change<'_> {
-    /// Returns an immutable view of the current draft.
     #[must_use]
     pub const fn state(&self) -> &JsonValue {
         &self.draft
     }
 
-    /// Returns a mutable handle to edit the draft directly.
     #[must_use]
     pub fn state_mut(&mut self) -> &mut JsonValue {
         self.dirty_direct = true;
         &mut self.draft
     }
 
-    /// Appends `chunk` to a string leaf in O(chunk) without re-scanning the prefix.
     pub fn append_text(&mut self, path: NonEmptyPath, chunk: &str) -> Result<(), DeltaError> {
         if chunk.is_empty() {
             return Ok(());
@@ -136,7 +122,6 @@ impl Change<'_> {
         Ok(())
     }
 
-    /// Materializes the candidate value and exact operation batch without adopting yet.
     #[must_use]
     pub fn prepare(mut self) -> Prepared {
         let ops = if !self.dirty_direct {
@@ -161,11 +146,9 @@ impl Change<'_> {
         }
     }
 
-    /// Discards the draft without mutating the tracker.
     pub fn abort(self) {}
 }
 
-/// Prepared immutable candidate revision and its exact operation batch.
 #[derive(Debug, Clone)]
 pub struct Prepared {
     tracker_id: u64,
@@ -176,19 +159,16 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// Returns the base revision this preparation was computed from.
     #[must_use]
     pub const fn base(&self) -> &JsonValue {
         &self.base
     }
 
-    /// Returns the candidate value produced by this preparation.
     #[must_use]
     pub const fn value(&self) -> &JsonValue {
         &self.value
     }
 
-    /// Returns the exact operations transforming [`Self::base`] into [`Self::value`].
     #[must_use]
     pub fn ops(&self) -> &[Op] {
         &self.ops

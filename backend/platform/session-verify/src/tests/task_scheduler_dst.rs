@@ -1,6 +1,3 @@
-//! End-to-end TaskScheduler, Effect Sandwich, Memo, Structured Concurrency, Signals,
-//! and Deterministic Crash Simulation (DST) tests.
-
 use pcode_backend_core::SimClock;
 use pcode_backend_infra::SqliteStorage;
 use pcode_delta::{JsonObject, JsonValue};

@@ -1,5 +1,3 @@
-//! Built-in `pcode.generation` v3 task handler.
-
 mod hooks;
 mod prepare;
 mod request;
@@ -22,7 +20,6 @@ use crate::{ExtensionRegistry, ModelProvider};
 
 use self::settle::settle_run_inputs_in_tx;
 
-/// Built-in `pcode.generation` v3 task handler.
 pub struct GenerationTaskHandler {
     pub(super) session: Arc<Session>,
     pub(super) provider: Arc<dyn ModelProvider>,
@@ -39,7 +36,6 @@ impl std::fmt::Debug for GenerationTaskHandler {
 }
 
 impl GenerationTaskHandler {
-    /// Creates a `pcode.generation` handler wired to `session`, `provider`, `extensions`, and `settings`.
     #[must_use]
     pub fn new(
         session: Arc<Session>,

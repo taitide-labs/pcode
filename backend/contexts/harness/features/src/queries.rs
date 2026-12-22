@@ -1,5 +1,3 @@
-//! CQRS zero-replay read slices and incremental observation watches.
-
 mod views;
 mod watch;
 

@@ -1,5 +1,3 @@
-//! Structural revision diffing and rolling-window string overlap detection.
-
 use std::collections::BTreeMap;
 
 use crate::{JsonObject, JsonValue, NonEmptyPath, Op, Path, Permutation, Segment};
@@ -9,7 +7,6 @@ const MAX_DELTA_OPERATIONS: usize = 4_096;
 const PROBE_BYTES: usize = 64;
 const MAX_CANDIDATES: usize = 8;
 
-/// Finds the longest suffix of `before` (within the trailing `scan` bytes) that prefixes `after`.
 #[must_use]
 pub fn overlap(before: &str, after: &str, scan: usize) -> usize {
     if before.is_empty() || after.is_empty() || scan == 0 {
@@ -98,7 +95,6 @@ impl DiffCollector {
     }
 }
 
-/// Computes an exact operation batch transforming `before` into `after`.
 #[must_use]
 pub fn diff_revisions(before: &JsonValue, after: &JsonValue) -> Vec<Op> {
     if before == after {

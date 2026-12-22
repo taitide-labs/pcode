@@ -1,5 +1,3 @@
-//! `beforeTool` gate evaluation with deterministic allow/block/sleep resolution.
-
 use pcode_delta::JsonObject;
 use pcode_extension::BeforeToolDecision;
 use pcode_session::{SignalKey, TaskRuntime};

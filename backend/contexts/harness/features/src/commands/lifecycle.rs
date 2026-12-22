@@ -1,5 +1,3 @@
-//! Conversation lifecycle write commands (create, fork, configure, atomic abort, reset).
-
 use pcode_harness_domain::{
     DOC_AGENT, DOC_INBOX, ENTRY_RESET, HarnessError, InboxState, ModelMessage, agent_doc_spec,
     inbox_doc_spec, withdraw_on_abort,
@@ -21,10 +19,6 @@ use crate::doc_ops::{
 
 use super::submit::submit;
 
-/// Creates a new Harness conversation with all 5 built-in documents.
-///
-/// For `Task`-owned conversations when `agent` is `None`, performs a one-time copy of the owner
-/// conversation's persisted `pcode.agent`.
 pub async fn create_conversation(
     session: &Session,
     ownership: ConversationOwnership,
@@ -58,7 +52,6 @@ pub async fn create_conversation(
     Ok(cid)
 }
 
-/// Forks a conversation at `at_entry_id`, preserving `AsOf` `pcode.agent` and fresh live/inbox/usage/provider docs.
 pub async fn fork_conversation(
     session: &Session,
     parent_id: ConversationId,
@@ -81,7 +74,6 @@ pub async fn fork_conversation(
     Ok(cid)
 }
 
-/// Updates `pcode.agent` configuration for `conversation_id`.
 pub async fn configure_agent(
     session: &Session,
     conversation_id: ConversationId,
@@ -96,8 +88,6 @@ pub async fn configure_agent(
     Ok(())
 }
 
-/// Atomically withdraws non-kept queued inputs and marks live tasks for cancellation in a single
-/// commit.
 pub async fn abort_conversation(
     scheduler: &TaskScheduler,
     conversation_id: ConversationId,
@@ -186,7 +176,6 @@ pub async fn abort_conversation(
     })
 }
 
-/// Submits a `pcode.reset` write with `head: SelfEntry` and optional handoff text.
 pub async fn reset_conversation(
     session: &Session,
     settings: &HarnessSettings,

@@ -1,5 +1,3 @@
-//! Published Language (cross-context DTOs, settings, and read views) of the Harness bounded context.
-
 pub mod api;
 
 pub use api::{

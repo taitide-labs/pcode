@@ -1,5 +1,3 @@
-//! Intent-driven tests for all 10 deterministic context derivation rules and fork traversal.
-
 use pcode_session::{
     ContextEdit, ConversationId, ConversationParent, ConversationRecord, EntryId, EntryRecord,
     ROOT_CONVERSATION_ID, derive_context, visible_entries,

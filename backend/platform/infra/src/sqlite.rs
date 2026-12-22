@@ -1,5 +1,3 @@
-//! SQLite WAL implementation of [`pcode_session::Storage`] with prefix-atomic multi-batch commits.
-
 mod commit;
 mod queries;
 mod schema;
@@ -14,14 +12,12 @@ use rusqlite::Connection;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-/// Embedded SQLite storage backend supporting both in-memory and WAL file databases.
 #[derive(Debug)]
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
 }
 
 impl SqliteStorage {
-    /// Opens an in-memory SQLite database initialized with the session schema.
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory().map_err(schema::db_err)?;
         schema::init_schema(&conn, false)?;
@@ -30,7 +26,6 @@ impl SqliteStorage {
         })
     }
 
-    /// Opens a file-backed SQLite database in WAL mode initialized with the session schema.
     pub fn open_file(path: &Path) -> Result<Self, StorageError> {
         let conn = Connection::open(path).map_err(schema::db_err)?;
         schema::init_schema(&conn, true)?;

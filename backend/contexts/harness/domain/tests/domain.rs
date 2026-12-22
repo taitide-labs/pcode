@@ -1,5 +1,3 @@
-//! Pure domain unit tests for Harness inbox boundaries, prompt diff, compaction cut, checkpoints, and messages.
-
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_domain::{
     AssistantStopReason, BoundaryKind, CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_TOOL_RESULT,

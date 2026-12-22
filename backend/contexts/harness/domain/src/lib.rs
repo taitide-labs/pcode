@@ -1,5 +1,3 @@
-//! Zero-I/O domain model and pure business rules for the Harness bounded context.
-
 mod checkpoints;
 mod compaction;
 mod docs;

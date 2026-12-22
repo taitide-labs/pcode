@@ -1,8 +1,5 @@
-//! Mutable and copy-on-write immutable operation appliers.
-
 use crate::{DeltaError, JsonValue, NonEmptyPath, Op, Path, Permutation, Segment};
 
-/// Applies decoded operations in place to an owned JSON value.
 pub fn apply(target: Option<JsonValue>, ops: &[Op]) -> Result<JsonValue, DeltaError> {
     let mut root = target;
     for op in ops {
@@ -13,12 +10,10 @@ pub fn apply(target: Option<JsonValue>, ops: &[Op]) -> Result<JsonValue, DeltaEr
     })
 }
 
-/// Applies one decoded batch without mutating the input JSON value.
 pub fn apply_immutable(target: Option<&JsonValue>, ops: &[Op]) -> Result<JsonValue, DeltaError> {
     apply(target.cloned(), ops)
 }
 
-/// Applies multiple decoded batches sequentially without mutating the input JSON value.
 pub fn apply_immutable_batches<'a>(
     target: Option<&JsonValue>,
     batches: impl IntoIterator<Item = &'a [Op]>,

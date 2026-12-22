@@ -1,27 +1,19 @@
-//! Pure compaction cut-point selection, token estimation, and O(1)-checkpoint range extraction.
-
 use pcode_delta::JsonValue;
 use pcode_session::{DerivedContext, EntryContribution, EntryId};
 
-/// Result of selecting a prefix to summarize during `pcode.compaction`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionSelection {
-    /// Newest entry included in the context from which this cut was chosen.
     pub tail: EntryId,
-    /// First kept verbatim entry; written as the summary entry's `head`.
     pub first_kept: EntryId,
-    /// Ordered messages from the summarized prefix (including any prior head marker).
     pub messages_to_summarize: Vec<JsonValue>,
 }
 
-/// Deterministic lightweight token estimator for one model message (`chars / 4`, min 1).
 #[must_use]
 pub fn estimate_message_tokens(message: &JsonValue) -> usize {
     let serialized_len = serde_json::to_string(message).map_or(0, |s| s.len());
     (serialized_len / 4).max(1)
 }
 
-/// Estimates total active context tokens across all messages in `context`.
 #[must_use]
 pub fn estimate_context_tokens(context: &DerivedContext) -> usize {
     context
@@ -31,8 +23,6 @@ pub fn estimate_context_tokens(context: &DerivedContext) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-/// Returns true when `threshold_tokens` is configured and `context` meets or exceeds it
-/// with a valid compactable prefix.
 #[must_use]
 pub fn should_trigger_threshold_compaction(
     context: &DerivedContext,
@@ -78,8 +68,6 @@ fn is_cut_candidate(non_markers: &[&EntryContribution], idx: usize) -> bool {
     true
 }
 
-/// Re-extracts the exact prefix messages before `first_kept` from an immutable context snapshot
-/// (`at: tail`), keeping `CompactionCheckpoint::Summarize` O(1) in size.
 #[must_use]
 pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec<JsonValue> {
     let head_id = context.head;
@@ -105,7 +93,6 @@ pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec
     messages
 }
 
-/// Pure range selection (rules 1–3). Returns `None` if nothing should be compacted.
 #[must_use]
 pub fn select_compaction_range(
     context: &DerivedContext,

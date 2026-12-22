@@ -1,5 +1,3 @@
-//! Black-box BDD tests for Group Commit failure semantics (`session:INV-07`).
-
 use pcode_backend_core::{Clock, SimClock};
 use pcode_session::{
     CommitOptions, CommitOutcome, ConversationId, ConversationOwnership, ConversationQuery,

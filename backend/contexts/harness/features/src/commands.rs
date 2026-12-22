@@ -1,5 +1,3 @@
-//! CQRS write slices grouped by responsibility (lifecycle, submission/inbox, compaction).
-
 mod compaction;
 mod lifecycle;
 mod submit;

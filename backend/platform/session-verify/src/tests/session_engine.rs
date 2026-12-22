@@ -1,6 +1,3 @@
-//! Integration, fault-injection, Group Commit / KeyTouchGate, Deferred Commit, Watch, and Oracle tests
-//! covering `session:INV-01..07`.
-
 use pcode_backend_core::SimClock;
 use pcode_backend_infra::SqliteStorage;
 use pcode_delta::{JsonObject, NonEmptyPath, Segment};

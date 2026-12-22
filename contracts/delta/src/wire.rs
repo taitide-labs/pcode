@@ -1,5 +1,3 @@
-//! Compact wire codec with second-use path interning and intra-batch path omission.
-
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -8,12 +6,9 @@ use std::fmt;
 
 use crate::{DeltaError, JsonValue, Op, Path, Permutation};
 
-/// Either an inline path or a dictionary ID defined earlier by `WireOp::DefinePath`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathRef {
-    /// Inline path array.
     Inline(Path),
-    /// Interned numeric path identifier.
     Id(u32),
 }
 
@@ -41,32 +36,34 @@ impl<'de> Deserialize<'de> for PathRef {
     }
 }
 
-/// Compact wire operation tuple crossing storage or transport boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireOp {
-    /// Defines a path dictionary entry (`["#", id, path]`).
-    DefinePath { id: u32, path: Path },
-    /// Root replacement (`["r", value]`).
+    DefinePath {
+        id: u32,
+        path: Path,
+    },
     ReplaceRoot(JsonValue),
-    /// Set with explicit or omitted previous path.
     Set {
         path: Option<PathRef>,
         value: JsonValue,
     },
-    /// Delete with explicit or omitted previous path.
-    Delete { path: Option<PathRef> },
-    /// Append string with explicit or omitted previous path.
-    AppendString { path: Option<PathRef>, text: String },
-    /// Truncate string with explicit or omitted previous path.
-    TruncateString { path: Option<PathRef>, count: usize },
-    /// Splice array with explicit or omitted previous path.
+    Delete {
+        path: Option<PathRef>,
+    },
+    AppendString {
+        path: Option<PathRef>,
+        text: String,
+    },
+    TruncateString {
+        path: Option<PathRef>,
+        count: usize,
+    },
     SpliceArray {
         path: Option<PathRef>,
         index: usize,
         remove: usize,
         items: Vec<JsonValue>,
     },
-    /// Permute array with explicit or omitted previous path.
     PermuteArray {
         path: Option<PathRef>,
         permutation: Permutation,
@@ -200,10 +197,7 @@ fn parse_wire_tuple(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
     }
 }
 
-fn from_json<T: serde::de::DeserializeOwned>(
-    val: &JsonValue,
-    label: &str,
-) -> Result<T, DeltaError> {
+fn from_json<T: de::DeserializeOwned>(val: &JsonValue, label: &str) -> Result<T, DeltaError> {
     serde_json::from_value(val.clone()).map_err(|err| DeltaError::InvalidWireOp {
         detail: format!("invalid {label}: {err}"),
     })
@@ -332,7 +326,6 @@ impl<'de> Deserialize<'de> for WireOp {
     }
 }
 
-/// Stateful stream encoder that interns repeated paths on second use and omits consecutive paths.
 #[derive(Debug, Default, Clone)]
 pub struct Encoder {
     seen: BTreeSet<Path>,
@@ -341,13 +334,11 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// Creates a fresh encoder with an empty path dictionary.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Encodes one batch of decoded operations into compact wire operations.
     pub fn encode(&mut self, ops: &[Op]) -> Vec<WireOp> {
         let mut previous: Option<Path> = None;
         let mut out = Vec::with_capacity(ops.len());
@@ -441,20 +432,17 @@ fn build_wire_op(op: &Op, path: Option<PathRef>) -> WireOp {
     }
 }
 
-/// Stateful stream decoder paired with one [`Encoder`].
 #[derive(Debug, Default, Clone)]
 pub struct Decoder {
     paths: BTreeMap<u32, Path>,
 }
 
 impl Decoder {
-    /// Creates a fresh decoder with an empty path dictionary.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Validates and decodes one batch of wire operations into full [`Op`]s.
     pub fn decode(&mut self, wire: &[WireOp]) -> Result<Vec<Op>, DeltaError> {
         let mut previous: Option<Path> = None;
         let mut out = Vec::with_capacity(wire.len());

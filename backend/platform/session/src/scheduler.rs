@@ -1,6 +1,3 @@
-//! Durable task scheduler orchestrating Effect Sandwich execution, structured concurrency,
-//! restart reconciliation, cascade abort, signals, and host [`Wake`] notifications.
-
 mod invoke;
 mod reconcile;
 
@@ -18,17 +15,12 @@ use crate::{
 
 use self::reconcile::{ResolvedHandler, resolve_handler_for_task, write_scheduler_outcome};
 
-/// Callback invoked when the Session's [`Wake`] state changes.
 pub type OnWakeFn = Arc<dyn Fn(Wake) + Send + Sync>;
 
-/// Configuration for [`TaskScheduler`].
 #[derive(Clone)]
 pub struct SchedulerOptions {
-    /// Maximum consecutive host-crash restarts without progress (`None` = unlimited; default `Some(5)`).
     pub restart_limit: Option<u32>,
-    /// Optional callback notified whenever [`Wake`] changes.
     pub on_wake: Option<OnWakeFn>,
-    /// Optional upper-layer cleanup hook invoked when scheduler finalizes `Faulted` or `Orphaned`.
     pub cleanup_hook: Option<Arc<dyn TaskCleanupHook>>,
 }
 
@@ -50,20 +42,14 @@ impl std::fmt::Debug for SchedulerOptions {
     }
 }
 
-/// Result returned by [`TaskScheduler::abort_task`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortTaskResult {
-    /// Task received a durable abort mark (or was already marked).
     Marked,
-    /// Task was already terminal.
     AlreadyTerminal,
-    /// Blocked task with no owned work was settled directly as `Orphaned`.
     Orphaned,
-    /// Task ID does not exist.
     NotFound,
 }
 
-/// Durable structured-concurrency task scheduler running atop a [`Session`].
 pub struct TaskScheduler {
     session: Arc<Session>,
     registry: TaskRegistry,
@@ -82,7 +68,6 @@ impl std::fmt::Debug for TaskScheduler {
 }
 
 impl TaskScheduler {
-    /// Constructs a [`TaskScheduler`] bound to `session` and `registry`.
     #[must_use]
     pub fn new(session: Arc<Session>, registry: TaskRegistry, options: SchedulerOptions) -> Self {
         Self {
@@ -94,13 +79,11 @@ impl TaskScheduler {
         }
     }
 
-    /// Returns a reference to the underlying [`Session`].
     #[must_use]
     pub fn session(&self) -> &Arc<Session> {
         &self.session
     }
 
-    /// Returns a reference to the task definition [`TaskRegistry`].
     #[must_use]
     pub fn registry(&self) -> &TaskRegistry {
         &self.registry
@@ -138,8 +121,6 @@ impl TaskScheduler {
         Ok(current)
     }
 
-    /// Reconciles surviving `Running` tasks (incrementing `restarts`), evaluates `Completing` holds,
-    /// and derives cascade/fail-fast abort marks after reopening storage.
     pub async fn reconcile_on_open(&self) -> Result<(), SessionError> {
         reconcile::reconcile_on_open(&self.session, self.options.cleanup_hook.as_ref()).await?;
         self.abandon_pass_pending.store(true, Ordering::SeqCst);
@@ -147,8 +128,6 @@ impl TaskScheduler {
         Ok(())
     }
 
-    /// Performs one deterministic scheduling/reconciliation pass (reconcile + reserve & run ready work).
-    /// Returns `true` if any durable state transition or handler step occurred.
     pub async fn step_once(&self) -> Result<bool, SessionError> {
         if self.abandon_pass_pending.swap(false, Ordering::SeqCst)
             && reconcile::mark_abandon_on_restart_tasks(&self.session).await?
@@ -238,13 +217,11 @@ impl TaskScheduler {
         Ok(false)
     }
 
-    /// Drives scheduling passes until no task can make progress at the current clock time.
     pub async fn run_until_idle(&self) -> Result<(), SessionError> {
         while self.step_once().await? {}
         Ok(())
     }
 
-    /// Delivers a typed signal to a live task in its own commit.
     pub async fn deliver_signal(
         &self,
         task_id: TaskId,
@@ -266,7 +243,6 @@ impl TaskScheduler {
         Ok(result)
     }
 
-    /// Durably marks a live task (or directly orphans a blocked leaf task) for cancellation.
     pub async fn abort_task(&self, task_id: TaskId) -> Result<AbortTaskResult, SessionError> {
         let registry = self.registry.clone();
         let cleanup_hook = self.options.cleanup_hook.clone();
@@ -327,7 +303,6 @@ impl TaskScheduler {
         Ok(result)
     }
 
-    /// Marks all live tasks reachable from `conversation_id` (optionally crossing background boundaries).
     pub async fn abort_conversation(
         &self,
         conversation_id: ConversationId,
@@ -347,7 +322,6 @@ impl TaskScheduler {
         Ok(marked)
     }
 
-    /// Computes current host [`Wake`] (`{ active, at }`) without starting invocations.
     pub async fn wake(&self) -> Result<Wake, SessionError> {
         let tasks = self.session.scan_all_tasks().await?;
         let convs = self.session.scan_all_conversations().await?;
@@ -356,7 +330,6 @@ impl TaskScheduler {
         Ok(compute_wake(&tasks, &convs, &blocked, now_ms, false))
     }
 
-    /// Drives scheduling until `task_id` reaches `Terminal` and returns its final [`TaskOutcome`].
     pub async fn wait_for_task(&self, task_id: TaskId) -> Result<TaskOutcome, SessionError> {
         loop {
             let Some(record) = self.session.get_task_published(task_id).await? else {
@@ -372,8 +345,6 @@ impl TaskScheduler {
         }
     }
 
-    /// Wakes `Sleeping` tasks matching `predicate` back to `Pending` (e.g., on registry reload or reopen,
-    /// ). Tasks whose `until` deadline already elapsed follow the expiry path.
     pub async fn wake_sleeping_tasks<F>(&self, predicate: F) -> Result<usize, SessionError>
     where
         F: Fn(&TaskRecord, &JsonValue) -> bool + Send + 'static,
@@ -437,8 +408,6 @@ impl TaskScheduler {
         Ok(woken)
     }
 
-    /// Gracefully closes the scheduler, writing stopped running tasks back as `Pending` without
-    /// incrementing `restarts`.
     pub async fn close(&self) -> Result<(), SessionError> {
         reconcile::close_running_tasks(&self.session).await
     }

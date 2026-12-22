@@ -1,6 +1,3 @@
-//! Shared Storage Conformance Suite verifying storage contract invariants across backends.
-//! Both `MemoryStorage` and `SqliteStorage` must pass the exact same assertions with zero special cases.
-
 use pcode_backend_infra::SqliteStorage;
 use pcode_delta::{JsonObject, NonEmptyPath, Op, Segment};
 use pcode_session::{

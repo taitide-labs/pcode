@@ -1,5 +1,3 @@
-//! Two-phase Typestate transaction handles ([`ReadTx`], [`WriteTx`], [`CommitDecision`]).
-
 use pcode_delta::{Change, JsonValue, Tracker};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -16,7 +14,6 @@ use crate::{
 
 use super::state::{CachedDoc, DocWatchUpdate, SessionInner, StagedAction, StagedDocChange};
 
-/// Sealed outcome produced by a two-phase transaction callback (`ADR-0003`).
 pub struct CommitDecision<R> {
     pub(super) output: R,
     pub(super) actions: Vec<StagedAction>,
@@ -45,7 +42,6 @@ impl<R> CommitDecision<R> {
     }
 }
 
-/// Phase-1 async read handle (`ADR-0003`): supports keyed reads through `KeyTouchGate` and no writes.
 pub struct ReadTx<'tx> {
     inner: &'tx SessionInner,
 }
@@ -61,7 +57,6 @@ impl<'tx> ReadTx<'tx> {
         Self { inner }
     }
 
-    /// Reads a conversation record by ID.
     pub async fn conversation(
         &self,
         id: ConversationId,
@@ -70,19 +65,16 @@ impl<'tx> ReadTx<'tx> {
         Ok(self.inner.storage.get_conversation(id)?)
     }
 
-    /// Reads an entry record by ID.
     pub async fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>, SessionError> {
         self.inner.wait_for_key(&TouchKey::Entry(id)).await?;
         Ok(self.inner.storage.get_entry(id)?)
     }
 
-    /// Reads a task record by ID.
     pub async fn task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
         self.inner.wait_for_key(&TouchKey::Task(id)).await?;
         Ok(self.inner.storage.get_task(id)?)
     }
 
-    /// Reads a submission record by ID.
     pub async fn submission(
         &self,
         id: SubmissionId,
@@ -91,7 +83,6 @@ impl<'tx> ReadTx<'tx> {
         Ok(self.inner.storage.get_submission(id)?)
     }
 
-    /// Reads a submission by conversation-scoped idempotency request ID.
     pub async fn submission_by_request_id(
         &self,
         conversation_id: ConversationId,
@@ -106,7 +97,6 @@ impl<'tx> ReadTx<'tx> {
             .get_submission_by_request_id(conversation_id, request_id)?)
     }
 
-    /// Reads an existing live document at `address` without creating it.
     pub async fn find_doc(
         &self,
         address: &DocumentAddress,
@@ -136,7 +126,6 @@ impl<'tx> ReadTx<'tx> {
         Ok(stored)
     }
 
-    /// Consumes the read phase and enters the strictly synchronous write phase (`ADR-0003`).
     pub fn write<R, F>(self, f: F) -> Result<CommitDecision<R>, SessionError>
     where
         F: FnOnce(&mut WriteTx<'tx>) -> Result<R, SessionError>,
@@ -169,7 +158,6 @@ impl<'tx> ReadTx<'tx> {
         })
     }
 
-    /// Finishes the transaction with no writes.
     #[must_use]
     pub fn read_only<R>(self, output: R) -> CommitDecision<R> {
         let counters = self
@@ -186,7 +174,6 @@ impl<'tx> ReadTx<'tx> {
     }
 }
 
-/// Phase-2 strictly synchronous write handle (`ADR-0003`): cannot `.await` or read table rows.
 pub struct WriteTx<'tx> {
     inner: &'tx SessionInner,
     counters: StorageCounters,
@@ -444,7 +431,6 @@ impl WriteTx<'_> {
         Ok(())
     }
 
-    /// Allocates and creates a new conversation record.
     pub fn create_conversation(
         &mut self,
         ownership: ConversationOwnership,
@@ -472,7 +458,6 @@ impl WriteTx<'_> {
         Ok(id)
     }
 
-    /// Forks a parent conversation at `at_entry_id`, copying parent documents per fork policy.
     pub fn fork_conversation(
         &mut self,
         parent_id: ConversationId,
@@ -613,7 +598,6 @@ impl WriteTx<'_> {
         Ok(())
     }
 
-    /// Appends an immutable entry to `conversation_id`.
     pub fn append_entry(
         &mut self,
         conversation_id: ConversationId,
@@ -696,7 +680,6 @@ impl WriteTx<'_> {
         self.collect_all_conversations()
     }
 
-    /// Creates a new durable task with explicit ownership and initial checkpoint.
     pub fn create_task(
         &mut self,
         kind: impl Into<String>,
@@ -775,7 +758,6 @@ impl WriteTx<'_> {
         Ok(id)
     }
 
-    /// Delivers a structured signal to a live task inside the current transaction.
     pub fn deliver_signal(
         &mut self,
         task_id: TaskId,
@@ -844,7 +826,6 @@ impl WriteTx<'_> {
         Ok(crate::SignalDeliveryResult::Delivered)
     }
 
-    /// Retires all live documents scoped to `task_id`.
     pub fn retire_task_docs(&mut self, task_id: TaskId) -> Result<usize, SessionError> {
         let mut to_retire = BTreeSet::new();
         let stored_docs = self.inner.storage.query_documents(&DocumentQuery {
@@ -871,7 +852,6 @@ impl WriteTx<'_> {
         Ok(count)
     }
 
-    /// Creates or replaces a task record.
     pub fn upsert_task(&mut self, record: TaskRecord) -> Result<(), SessionError> {
         if record.id.get() > self.counters.last_task_id {
             self.counters.last_task_id = record.id.get();
@@ -886,7 +866,6 @@ impl WriteTx<'_> {
         Ok(())
     }
 
-    /// Allocates a fresh globally unique [`SubmissionId`] within this transaction.
     pub fn alloc_submission_id(&mut self) -> Result<SubmissionId, SessionError> {
         let next = self.alloc_global_id();
         SubmissionId::new(next).ok_or_else(|| {
@@ -896,7 +875,6 @@ impl WriteTx<'_> {
         })
     }
 
-    /// Resolves the live [`DocumentId`] currently occupying `address` (including staged creates).
     pub fn find_doc_id(
         &self,
         address: &DocumentAddress,
@@ -913,7 +891,6 @@ impl WriteTx<'_> {
             .map(|d| d.record.id))
     }
 
-    /// Returns the newest `head` entry target in `conversation_id` (including staged entries) for atomic stale-head checks.
     pub fn latest_active_head(
         &self,
         conversation_id: ConversationId,
@@ -955,7 +932,6 @@ impl WriteTx<'_> {
         Ok(best.map(|(_, h)| h))
     }
 
-    /// Reads the latest candidate JSON value of the live document at `address` (including staged/deferred writes).
     pub fn read_candidate_doc(
         &self,
         address: &DocumentAddress,
@@ -984,7 +960,6 @@ impl WriteTx<'_> {
             .map(|d| d.value))
     }
 
-    /// Reads the latest candidate [`SubmissionRecord`] for `id` during commit assembly.
     pub fn read_candidate_submission(
         &self,
         id: SubmissionId,
@@ -995,7 +970,6 @@ impl WriteTx<'_> {
         Ok(self.inner.storage.get_submission(id)?)
     }
 
-    /// Creates or replaces a submission record.
     pub fn upsert_submission(&mut self, record: SubmissionRecord) -> Result<(), SessionError> {
         if record.id.get() > self.counters.last_submission_id {
             self.counters.last_submission_id = record.id.get();
@@ -1014,7 +988,6 @@ impl WriteTx<'_> {
         Ok(())
     }
 
-    /// Explicitly creates a document incarnation at `scope` (with optional family `key`).
     pub fn create_doc(
         &mut self,
         spec: &DocumentSpec,
@@ -1075,7 +1048,6 @@ impl WriteTx<'_> {
         Ok(id)
     }
 
-    /// Mutates a live document through a scoped [`Change`] tracker draft.
     pub fn change_doc<F>(
         &mut self,
         id: DocumentId,
@@ -1144,7 +1116,6 @@ impl WriteTx<'_> {
         Ok(())
     }
 
-    /// Retires an existing live document incarnation.
     pub fn retire_doc(&mut self, id: DocumentId) -> Result<(), SessionError> {
         if self.copied_sources.contains(&id) {
             return Err(SessionError::Refused(StorageRefusal::InvalidReference {

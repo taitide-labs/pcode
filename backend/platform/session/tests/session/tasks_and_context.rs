@@ -1,7 +1,3 @@
-//! Black-box BDD tests for cascade abort nearest-ancestor reason (`P0-1`),
-//! abort restart-count reset, `abandon_on_restart` first-pass & owner-tool exemption,
-//! and baseline system hoisting with omitted prior system messages (`P1-5`).
-
 use pcode_backend_core::{Clock, SimClock};
 use pcode_session::{
     AbortReason, CommitOptions, ContextEdit, ConversationId, ConversationOwnership, EntryId,

@@ -1,5 +1,3 @@
-//! Black-box BDD acceptance test suite for the Harness bounded context.
-
 mod compaction;
 mod crash_recovery;
 mod generation;

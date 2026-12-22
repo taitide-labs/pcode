@@ -1,5 +1,3 @@
-//! Background Group Commit batch flusher, line-order publisher, and fatal-failure handler.
-
 use std::sync::Arc;
 
 use crate::{CommitOutcome, Seq, SessionError, StorageError, WatchEnd};
@@ -102,7 +100,6 @@ fn fail_remaining_queue(state: &mut EngineState, detail: String) {
     state.fire_close_listeners();
 }
 
-/// Processes a storage outcome and returns `true` when the Session has been fatally poisoned.
 fn handle_storage_outcome(
     inner: &SessionInner,
     items: Vec<QueuedCommit>,

@@ -1,7 +1,3 @@
-//! `Request`, `Retry`, and `Poll` phases of `pcode.generation`: streaming deferred progress to
-//! `pcode.live`, `beforeRequest`/`beforeProviderRequest`/`afterResponse` hooks, `pcode.provider.sessionId`
-//! pass-through, exponential retry backoff, deferred provider polling, and overflow compaction.
-
 use pcode_delta::JsonValue;
 use pcode_extension::ToolDescriptor;
 use pcode_harness_domain::{

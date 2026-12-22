@@ -1,5 +1,3 @@
-//! Single-writer Session engine with Group Commit, Key Touch Gate, Deferred Commit, and two-phase Typestate Tx.
-
 mod flusher;
 mod state;
 mod tx;
@@ -23,32 +21,24 @@ use self::state::{
 };
 pub use self::tx::{CommitDecision, ReadTx, WriteTx};
 
-/// Durability timing requested for one [`Session::commit`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Persistence {
-    /// Wait until Storage durably stores and publishes the commit before resolving.
     #[default]
     Immediate,
-    /// Permit holding the commit in memory up to `within_ms` when eligible (`session:INV-03`).
-    Deferred { within_ms: u64 },
+    Deferred {
+        within_ms: u64,
+    },
 }
 
-/// Options controlling one [`Session::commit`] invocation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CommitOptions {
-    /// Persistence mode (`Immediate` or `Deferred`).
     pub persistence: Persistence,
 }
 
-/// Configuration for opening a [`Session`].
 pub struct SessionOptions {
-    /// Deterministic or system clock for timestamps, deferred deadlines, and cache retention.
     pub clock: Arc<dyn Clock>,
-    /// When true, all mutations reject with [`SessionError::ReadOnlySession`].
     pub read_only: bool,
-    /// Idle cache retention window in milliseconds for unobserved documents.
     pub document_retention_ms: u64,
-    /// Default flush window for deferred commits in milliseconds.
     pub default_persist_within_ms: u64,
 }
 
@@ -62,30 +52,19 @@ impl std::fmt::Debug for SessionOptions {
     }
 }
 
-/// Logical key tracked by the `KeyTouchGate` to prevent observing unpublished commits (`session:INV-06`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TouchKey {
-    /// Conversation metadata record.
     Conversation(crate::ConversationId),
-    /// Entry record.
     Entry(crate::EntryId),
-    /// Newest entries tail of a conversation.
     ConversationTail(crate::ConversationId),
-    /// Live document address.
     DocumentAddress(DocumentAddress),
-    /// Specific document incarnation.
     DocumentId(crate::DocumentId),
-    /// Task record.
     Task(crate::TaskId),
-    /// Submission record.
     Submission(crate::SubmissionId),
-    /// Conversation-scoped submission idempotency key.
     RequestId(crate::ConversationId, String),
-    /// Global barrier key touched by unkeyed scans.
     All,
 }
 
-/// Open durable Session owning one mutation line over a [`Storage`] backend.
 pub struct Session {
     inner: Arc<SessionInner>,
 }
@@ -283,14 +262,12 @@ fn materialize_immediate_actions(
 }
 
 impl Session {
-    /// Opens a Session over `storage`, initializing monotonic ID allocators from stored state.
     pub fn open(storage: Arc<dyn Storage>, options: SessionOptions) -> Result<Self, SessionError> {
         let counters = storage.next_counters()?;
         let inner = Arc::new(SessionInner::new(storage, options, counters));
         Ok(Self { inner })
     }
 
-    /// Executes an atomic two-phase transaction on the single mutation line.
     pub async fn commit<R, F>(&self, options: CommitOptions, callback: F) -> Result<R, SessionError>
     where
         R: Send + 'static,
@@ -364,7 +341,6 @@ impl Session {
         }
     }
 
-    /// Returns the latest committed (or held deferred) immutable snapshot of a live document.
     pub async fn snapshot_doc(
         &self,
         address: &DocumentAddress,
@@ -391,7 +367,6 @@ impl Session {
         Ok(stored.map(|doc| Arc::new(doc.value)))
     }
 
-    /// Acquires a buffered PendingOps-coalesced [`DocumentWatch`] on `address` atomically on the mutation line.
     pub async fn watch_doc(
         &self,
         address: &DocumentAddress,
@@ -440,7 +415,6 @@ impl Session {
         Ok(Some(watch))
     }
 
-    /// Registers a listener invoked synchronously once when the Session begins closing or fatally fails.
     pub fn subscribe_close(&self, listener: CloseListenerFn) -> Result<u64, SessionError> {
         let mut guard = self.inner.lock_state()?;
         if guard.close_fired {
@@ -456,21 +430,18 @@ impl Session {
         Ok(id)
     }
 
-    /// Idempotently removes a previously registered close listener.
     pub fn unsubscribe_close(&self, id: u64) {
         if let Ok(mut guard) = self.inner.state.lock() {
             drop(guard.close_listeners.remove(&id));
         }
     }
 
-    /// Evicts unobserved, non-deferred documents idle for at least `document_retention_ms`.
     pub fn evict_idle_docs(&self) -> Result<usize, SessionError> {
         let now_ms = self.inner.options.clock.now_ms();
         let mut guard = self.inner.lock_state()?;
         Ok(guard.evict_idle_docs(now_ms, self.inner.options.document_retention_ms))
     }
 
-    /// Returns the number of currently cached documents in memory.
     #[must_use]
     pub fn cached_doc_count(&self) -> usize {
         self.inner
@@ -479,7 +450,6 @@ impl Session {
             .map_or(0, |guard| guard.doc_cache.len())
     }
 
-    /// Attaches a stored-commit observer receiving line-ordered [`crate::CommitPublication`]s.
     pub fn observe_commits(&self) -> Result<CommitObservation, SessionError> {
         let mut guard = self.inner.lock_state()?;
         guard.check_open()?;
@@ -488,7 +458,6 @@ impl Session {
         Ok(CommitObservation::new(rx))
     }
 
-    /// Flushes all currently held deferred document changes to Storage.
     pub async fn flush_deferred(&self) -> Result<(), SessionError> {
         let line_guard = self.inner.line_lock.lock().await;
         let done_rx = {
@@ -551,7 +520,6 @@ impl Session {
         }
     }
 
-    /// Closes the Session, flushing held deferred writes and ending all watches.
     pub async fn close(&self) -> Result<(), SessionError> {
         let should_flush = {
             let guard = self.inner.lock_state()?;
@@ -573,19 +541,16 @@ impl Session {
         Ok(())
     }
 
-    /// Returns true if the Session suffered a fatal storage error and must be reopened.
     #[must_use]
     pub fn is_failed(&self) -> bool {
         self.inner.state.lock().is_ok_and(|guard| guard.failed)
     }
 
-    /// Returns the clock backing this Session.
     #[must_use]
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.inner.options.clock
     }
 
-    /// Reads a committed conversation record by ID through `KeyTouchGate`.
     pub async fn get_conversation(
         &self,
         id: crate::ConversationId,
@@ -595,7 +560,6 @@ impl Session {
         Ok(self.inner.storage.get_conversation(id)?)
     }
 
-    /// Reads a committed entry record by ID through `KeyTouchGate`.
     pub async fn get_entry(
         &self,
         id: crate::EntryId,
@@ -605,7 +569,6 @@ impl Session {
         Ok(self.inner.storage.get_entry(id)?)
     }
 
-    /// Reads a committed submission record by ID through `KeyTouchGate`.
     pub async fn get_submission(
         &self,
         id: crate::SubmissionId,
@@ -615,7 +578,6 @@ impl Session {
         Ok(self.inner.storage.get_submission(id)?)
     }
 
-    /// Scans entries matching `query` with cursor pagination after ensuring pending writes published.
     pub async fn scan_entries(
         &self,
         query: &crate::EntryQuery,
@@ -629,7 +591,6 @@ impl Session {
         Ok(self.inner.storage.scan_entries(query, limit, cursor)?)
     }
 
-    /// Scans all committed task records across the Session.
     pub async fn scan_all_tasks(&self) -> Result<Vec<crate::TaskRecord>, SessionError> {
         self.inner.check_open()?;
         self.inner.wait_for_all_published().await?;
@@ -649,7 +610,6 @@ impl Session {
         Ok(out)
     }
 
-    /// Scans all committed conversation records across the Session.
     pub async fn scan_all_conversations(
         &self,
     ) -> Result<Vec<crate::ConversationRecord>, SessionError> {
@@ -672,7 +632,6 @@ impl Session {
         Ok(out)
     }
 
-    /// Reads a committed task record by ID through `KeyTouchGate`.
     pub async fn get_task_published(
         &self,
         id: crate::TaskId,

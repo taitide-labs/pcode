@@ -1,6 +1,3 @@
-//! Black-box BDD acceptance tests for `pcode.tool` v5: unoffered calls, sequential execution order,
-//! `beforeTool` gate sleep + reload wake, and streaming `report_output`.
-
 use crate::support::{
     assert_harness_invariants, input_draft, open_memory_env, text_response, tool_response,
 };

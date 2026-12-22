@@ -1,6 +1,3 @@
-//! Black-box BDD tests for document cache retention, watch PendingOps coalescing,
-//! same-tx fork+mutate rejection, and identity text validation.
-
 use pcode_backend_core::{Clock, SimClock};
 use pcode_delta::{JsonObject, JsonValue, MAX_PENDING_OPS, Op};
 use pcode_session::{

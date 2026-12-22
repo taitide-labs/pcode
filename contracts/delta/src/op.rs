@@ -1,5 +1,3 @@
-//! Decoded JSON delta operations and validated permutation bijections.
-
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -7,7 +5,6 @@ use std::fmt;
 
 use crate::{DeltaError, JsonValue, NonEmptyPath, Path};
 
-/// A validated bijection over `0..len` representing an in-place array reorder (`new[i] = old[perm[i]]`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Permutation {
@@ -15,7 +12,6 @@ pub struct Permutation {
 }
 
 impl Permutation {
-    /// Validates whether `indices` is a bijection over `0..indices.len()` without formatting allocations.
     #[must_use]
     pub fn is_valid_bijection(indices: &[usize]) -> bool {
         let len = indices.len();
@@ -32,7 +28,6 @@ impl Permutation {
         true
     }
 
-    /// Constructs a validated permutation, rejecting non-bijections.
     pub fn try_new(indices: Vec<usize>) -> Result<Self, DeltaError> {
         if !Self::is_valid_bijection(&indices) {
             return Err(DeltaError::InvalidPermutation {
@@ -42,19 +37,16 @@ impl Permutation {
         Ok(Self { indices })
     }
 
-    /// Returns the underlying index mapping.
     #[must_use]
     pub fn as_slice(&self) -> &[usize] {
         &self.indices
     }
 
-    /// Returns the array length required by this permutation.
     #[must_use]
     pub fn len(&self) -> usize {
         self.indices.len()
     }
 
-    /// Returns true if this permutation targets an empty array.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty()
@@ -68,49 +60,46 @@ impl<'de> Deserialize<'de> for Permutation {
     }
 }
 
-/// Decoded delta operation over a strict JSON value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
-    /// Replaces the entire root value (`["r", value]`).
     ReplaceRoot(JsonValue),
-    /// Sets an object property or dense array element (`["s", path, value]`).
     Set {
         path: NonEmptyPath,
         value: JsonValue,
     },
-    /// Deletes an object property or removes an array element (`["d", path]`).
-    Delete { path: NonEmptyPath },
-    /// Appends text to a string leaf (`["a", path, text]`).
-    AppendString { path: NonEmptyPath, text: String },
-    /// Removes `count` leading Unicode scalar values from a string leaf (`["t", path, count]`).
-    TruncateString { path: NonEmptyPath, count: usize },
-    /// Splices an array (`["p", path, index, remove, items]`).
+    Delete {
+        path: NonEmptyPath,
+    },
+    AppendString {
+        path: NonEmptyPath,
+        text: String,
+    },
+    TruncateString {
+        path: NonEmptyPath,
+        count: usize,
+    },
     SpliceArray {
         path: Path,
         index: usize,
         remove: usize,
         items: Vec<JsonValue>,
     },
-    /// Reorders an array in place (`["m", path, permutation]`).
     PermuteArray {
         path: Path,
         permutation: Permutation,
     },
 }
 
-/// Returns true if the operation replaces the root value.
 #[must_use]
 pub const fn is_replace(op: &Op) -> bool {
     matches!(op, Op::ReplaceRoot(_))
 }
 
-/// Returns true if a batch starts with a root replacement.
 #[must_use]
 pub fn is_base(ops: &[Op]) -> bool {
     ops.first().is_some_and(is_replace)
 }
 
-/// Lifts an operation made on a child value to an operation at `prefix` inside a larger value.
 #[must_use]
 pub fn op_at(prefix: &NonEmptyPath, op: Op) -> Op {
     match op {

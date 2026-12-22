@@ -1,5 +1,3 @@
-//! Shared internal state, KeyTouchGate synchronization, cache retention, and watch tracking for [`crate::Session`].
-
 use pcode_delta::{JsonObject, Op, PendingOps};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,10 +10,8 @@ use crate::{
     WatchFrame,
 };
 
-/// Maximum admitted in-flight commits before mutation line applies backpressure.
 pub(super) const MAX_OUTSTANDING: usize = 256;
 
-/// Callback invoked once when a Session begins closing or fatally fails.
 pub type CloseListenerFn = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone)]

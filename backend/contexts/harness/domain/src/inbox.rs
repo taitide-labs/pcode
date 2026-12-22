@@ -1,43 +1,29 @@
-//! Pure submission inbox ordering, display-only write checks, stale-head rejection,
-//! and deterministic boundary selection (`harness:INV-02, INV-07`).
-
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode};
 use pcode_session::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Durable state stored in `pcode.inbox`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxState {
-    /// Queued items in strictly ascending `SubmissionId` order.
     #[serde(default)]
     pub items: Vec<InboxItem>,
 }
 
-/// Placement boundary kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundaryKind {
-    /// Between tool rounds: drains all writes + steers (upgraded to `Final` if a reset write is selected).
     PostTools,
-    /// End of run or idle drain: drains all writes + steers + follow-ups.
     Final,
 }
 
-/// Pure selection result produced by [`select_boundary`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoundarySelection {
-    /// Selected write items to place first, in ID order.
     pub writes: Vec<InboxItem>,
-    /// Selected user items (`Steer` / `FollowUp`) to place after writes, in ID order.
     pub user_items: Vec<InboxItem>,
-    /// Remaining items left in `pcode.inbox` preserving original relative order.
     pub remaining: Vec<InboxItem>,
-    /// True if a `head: "self"` reset write was selected (forces `Final` behavior at `PostTools`).
     pub selected_reset: bool,
 }
 
-/// Encodes an [`EntryDraft`] into the plain JSON object stored in [`InboxItem::Write`].
 #[must_use]
 pub fn encode_entry_draft(draft: &EntryDraft) -> JsonObject {
     let mut obj = JsonObject::new();
@@ -69,7 +55,6 @@ pub fn encode_entry_draft(draft: &EntryDraft) -> JsonObject {
     obj
 }
 
-/// Decodes a plain JSON object stored in [`InboxItem::Write`] back into an [`EntryDraft`].
 #[must_use]
 pub fn decode_entry_draft(obj: &JsonObject) -> Option<EntryDraft> {
     let kind = obj.get("kind").and_then(JsonValue::as_str)?.to_owned();
@@ -102,13 +87,11 @@ fn is_reset_write_obj(entry: &JsonObject) -> bool {
     entry.get("head").and_then(JsonValue::as_str) == Some("self")
 }
 
-/// Returns true if `draft` is a display-only write (no `model`, no `head`, no `edits`, `harness:INV-02`).
 #[must_use]
 pub fn is_display_only_write(draft: &EntryDraft) -> bool {
     draft.model.is_none() && draft.head.is_none() && draft.edits.is_empty()
 }
 
-/// Returns true if `inbox` contains any queued reset write (`head == "self"`).
 #[must_use]
 pub fn has_queued_reset(inbox: &InboxState) -> bool {
     inbox.items.iter().any(|item| match item {
@@ -117,7 +100,6 @@ pub fn has_queued_reset(inbox: &InboxState) -> bool {
     })
 }
 
-/// Returns true if a write with `head` is stale relative to `active_range_start` (`harness:INV-07`).
 #[must_use]
 pub fn is_stale_head_write(head: Option<EntryHead>, active_range_start: Option<EntryId>) -> bool {
     match (head, active_range_start) {
@@ -126,7 +108,6 @@ pub fn is_stale_head_write(head: Option<EntryHead>, active_range_start: Option<E
     }
 }
 
-/// Deterministically selects writes and user items from `inbox` for `boundary`.
 #[must_use]
 pub fn select_boundary(
     inbox: &InboxState,
@@ -182,7 +163,6 @@ pub fn select_boundary(
     }
 }
 
-/// Splits `inbox` on conversation abort into `(withdrawn_inputs, retained_items)`.
 #[must_use]
 pub fn withdraw_on_abort(inbox: &InboxState) -> (Vec<InboxItem>, Vec<InboxItem>) {
     let mut withdrawn = Vec::new();

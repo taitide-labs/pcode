@@ -1,5 +1,3 @@
-//! Built-in `pcode.tool` v5 three-phase task handler (`Call -> Execute -> Parked`).
-
 mod execute;
 mod gate;
 
@@ -25,7 +23,6 @@ use self::execute::{
 };
 use self::gate::{GateEvaluation, evaluate_before_tool_gates};
 
-/// Built-in `pcode.tool` v5 task handler.
 pub struct ToolTaskHandler {
     pub(super) session: Arc<Session>,
     pub(super) extensions: ExtensionRegistry,
@@ -41,7 +38,6 @@ impl std::fmt::Debug for ToolTaskHandler {
 }
 
 impl ToolTaskHandler {
-    /// Creates a `pcode.tool` handler wired to `session`, `extensions`, and `settings`.
     #[must_use]
     pub fn new(
         session: Arc<Session>,

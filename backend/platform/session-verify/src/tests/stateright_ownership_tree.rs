@@ -1,6 +1,3 @@
-//! Explicit-state Stateright verification of structured-concurrency ownership tree,
-//! `Completing` hold, bottom-up abort order, background isolation, and single-use signals (`session:INV-08`).
-
 use stateright::{Checker, Model, Property};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

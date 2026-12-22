@@ -1,5 +1,3 @@
-//! Core domain records, strongly-typed identifiers, document policies, and errors.
-
 mod document;
 mod error;
 mod ids;

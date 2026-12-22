@@ -1,5 +1,3 @@
-//! Deterministic in-memory Storage implementation conforming to the full storage contract.
-
 use pcode_delta::{JsonObject, JsonValue, apply};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -30,14 +28,12 @@ struct MemoryState {
     live_addresses: BTreeMap<DocumentAddress, DocumentId>,
 }
 
-/// In-memory [`Storage`] backend suitable for fast unit, property, and simulation tests.
 #[derive(Debug, Default)]
 pub struct MemoryStorage {
     state: Mutex<MemoryState>,
 }
 
 impl MemoryStorage {
-    /// Creates an empty in-memory storage instance.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -680,5 +676,4 @@ impl Storage for MemoryStorage {
     }
 }
 
-/// Ensures [`JsonObject`] stays imported cleanly if needed by callers.
 const _: Option<JsonObject> = None;

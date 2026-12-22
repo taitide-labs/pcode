@@ -1,9 +1,6 @@
-//! Production wall-clock adapter backed by `std::time::SystemTime`.
-
 use pcode_backend_core::Clock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// System wall clock implementing [`Clock`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 

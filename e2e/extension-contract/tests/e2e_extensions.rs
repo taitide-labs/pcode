@@ -1,8 +1,3 @@
-//! L3 Zero-Intrusion Extension Contract E2E Suite (`harness:INV-08`).
-//!
-//! All four extensions live in `pcode_extension_contract_e2e` whose `[dependencies]` contain
-//! ONLY `pcode-extension`, `pcode-delta`, and `serde_json`.
-
 use pcode_backend_core::{Clock, SimClock};
 use pcode_delta::JsonValue;
 use pcode_extension_contract_e2e::{

@@ -1,5 +1,3 @@
-//! SQLite DDL initialization and deterministic encoding helpers.
-
 use pcode_session::{ConversationId, DocumentId, EntryId, Seq, StorageError, SubmissionId, TaskId};
 use rusqlite::Connection;
 use serde::Serialize;

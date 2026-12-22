@@ -1,5 +1,3 @@
-//! Zero-replay read projections (`ConversationView`, `TaskGraph`, `DerivedContext`, `Usage`).
-
 use pcode_delta::JsonValue;
 use pcode_harness_domain::{DOC_USAGE, HarnessError, UsageState};
 use pcode_harness_public::{
@@ -46,7 +44,6 @@ fn derive_blocked_reason(
     None
 }
 
-/// Reads the sliding-window [`ConversationView`] with mounted built-in documents.
 pub async fn conversation_view(
     session: &Session,
     conversation_id: ConversationId,
@@ -93,7 +90,6 @@ pub async fn conversation_view(
     })
 }
 
-/// Projects the live [`TaskGraph`] across the Session with derived `blocked` reasons.
 pub async fn task_graph(
     session: &Session,
     registry: &TaskRegistry,
@@ -167,7 +163,6 @@ pub async fn task_graph(
     Ok(TaskGraph { tasks: nodes })
 }
 
-/// Derives active model context for `conversation_id`, optionally cut off at `at`.
 pub async fn derived_context(
     session: &Session,
     conversation_id: ConversationId,
@@ -177,7 +172,6 @@ pub async fn derived_context(
     Ok(derive_context(&visible))
 }
 
-/// Reads the conversation's `pcode.usage` spend ledger.
 pub async fn conversation_usage(
     session: &Session,
     conversation_id: ConversationId,

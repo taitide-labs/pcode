@@ -1,8 +1,3 @@
-//! `Yield`, `Finish`, `Drain`, and `fail_run` phases of `pcode.generation`.
-//!
-//! All `pcode.live` and `pcode.inbox` mutations read the latest candidate state inside `WriteTx`,
-//! preventing lost updates under concurrent `submit` calls.
-
 use pcode_extension::{HookTaskRequest, RunEndKind, RunEndSummary, YieldHookDecision};
 use pcode_harness_domain::{
     BoundaryKind, DOC_AGENT, ENTRY_ASSISTANT, GenerationCheckpoint, GenerationTaskResult,

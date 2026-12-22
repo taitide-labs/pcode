@@ -1,5 +1,3 @@
-//! Business-agnostic durable execution session engine (five primitives).
-
 mod context;
 mod engine;
 mod model;

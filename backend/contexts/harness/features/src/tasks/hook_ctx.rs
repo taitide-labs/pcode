@@ -1,6 +1,3 @@
-//! Scoped [`HookContext`], [`ToolExecutionContext`], and [`ExtensionTaskRuntime`] implementations
-//! bridging `contracts/extension` with `Session`, `ExtensionRegistry`, and `TaskRuntime`.
-
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
     ExtensionTaskRuntime, HookContext, NestedToolExecutionResult, NestedToolOutcome,
@@ -204,7 +201,7 @@ impl ScopedTaskContext<'_> {
         parent_tid: TaskId,
         target_name: String,
         nested_call_id: String,
-        tool: Arc<dyn pcode_extension::ToolHandler>,
+        tool: Arc<dyn ToolHandler>,
         req: NestedToolRequest,
     ) -> Result<NestedToolOutcome, String> {
         let abandon = self.caller_is_unsafe;
@@ -285,7 +282,7 @@ impl ScopedTaskContext<'_> {
         parent_tid: TaskId,
         nested_call_id: String,
         ext_reg: &ExtensionRegistry,
-        tool: Arc<dyn pcode_extension::ToolHandler>,
+        tool: Arc<dyn ToolHandler>,
         req: NestedToolRequest,
     ) -> Result<NestedToolOutcome, String> {
         let started_ms = self.runtime.now_ms();

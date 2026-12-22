@@ -1,5 +1,3 @@
-//! Business-agnostic task handler contract, hot-reloadable registry, cleanup hook, and [`TaskRuntime`].
-
 use pcode_delta::{JsonObject, JsonValue};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,18 +12,13 @@ use crate::{
 
 pub use pcode_contracts_core::BoxFuture;
 
-/// Business-agnostic durable task state-machine definition.
 pub trait TaskHandler: Send + Sync {
-    /// Stable persisted task kind name (e.g., `pcode.generation`, `app.ask-person`).
     fn kind(&self) -> &str;
 
-    /// Positive definition schema version.
     fn version(&self) -> u32;
 
-    /// Computes the initial checkpoint JSON from durable task `input`.
     fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, SessionError>;
 
-    /// Migrates an older task `(input, checkpoint)` from `from_version` to [`Self::version`].
     fn migrate(
         &self,
         input: JsonValue,
@@ -42,7 +35,6 @@ pub trait TaskHandler: Send + Sync {
         })
     }
 
-    /// Runs one phase handler off the Session commit line.
     fn run_phase<'a>(
         &'a self,
         task: &'a TaskRecord,
@@ -51,7 +43,6 @@ pub trait TaskHandler: Send + Sync {
         runtime: &'a TaskRuntime,
     ) -> BoxFuture<'a, Result<(), SessionError>>;
 
-    /// Runs the task's durable abort handler once its ordinary owned work has drained.
     fn run_abort<'a>(
         &'a self,
         task: &'a TaskRecord,
@@ -60,10 +51,7 @@ pub trait TaskHandler: Send + Sync {
     ) -> BoxFuture<'a, Result<(), SessionError>>;
 }
 
-/// Optional domain cleanup hook invoked inside the final terminal commit for scheduler-written
-/// `Faulted` or `Orphaned` outcomes.
 pub trait TaskCleanupHook: Send + Sync {
-    /// Runs synchronously inside [`WriteTx`] when the scheduler finalizes a faulted/orphaned task.
     fn on_scheduler_terminal(
         &self,
         tx: &mut WriteTx<'_>,
@@ -78,7 +66,6 @@ struct RegistryInner {
     handlers: BTreeMap<String, (u64, Arc<dyn TaskHandler>)>,
 }
 
-/// Thread-safe, hot-reloadable registry mapping task `kind` names to [`TaskHandler`] implementations.
 #[derive(Clone, Default)]
 pub struct TaskRegistry {
     inner: Arc<RwLock<RegistryInner>>,
@@ -94,13 +81,11 @@ impl std::fmt::Debug for TaskRegistry {
 }
 
 impl TaskRegistry {
-    /// Creates an empty task registry.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers or replaces a handler by `handler.kind`, advancing the registry generation.
     pub fn register(&self, handler: Arc<dyn TaskHandler>) {
         if let Ok(mut guard) = self.inner.write() {
             guard.generation = guard.generation.saturating_add(1);
@@ -111,7 +96,6 @@ impl TaskRegistry {
         }
     }
 
-    /// Removes a handler by `kind`, advancing the registry generation.
     pub fn unregister(&self, kind: &str) {
         if let Ok(mut guard) = self.inner.write() {
             guard.generation = guard.generation.saturating_add(1);
@@ -119,7 +103,6 @@ impl TaskRegistry {
         }
     }
 
-    /// Resolves `(definition_generation, handler)` for `kind`, if registered.
     #[must_use]
     pub fn resolve(&self, kind: &str) -> Option<(u64, Arc<dyn TaskHandler>)> {
         let guard = self.inner.read().ok()?;
@@ -129,14 +112,12 @@ impl TaskRegistry {
             .map(|(def_gen, handler)| (*def_gen, Arc::clone(handler)))
     }
 
-    /// Returns the monotonic publication generation counter.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.inner.read().map_or(0, |g| g.generation)
     }
 }
 
-/// Scoped Effect-Sandwich runtime passed to a running or aborting [`TaskHandler`].
 pub struct TaskRuntime {
     session: Arc<Session>,
     task_id: TaskId,
@@ -326,37 +307,31 @@ impl TaskRuntime {
         Ok(())
     }
 
-    /// Returns this task's identifier.
     #[must_use]
     pub const fn task_id(&self) -> TaskId {
         self.task_id
     }
 
-    /// Returns the conversation this task is attached to.
     #[must_use]
     pub const fn conversation_id(&self) -> ConversationId {
         self.conversation_id
     }
 
-    /// Returns true if this invocation is running the task's abort handler.
     #[must_use]
     pub const fn is_abort_mode(&self) -> bool {
         self.abort_mode
     }
 
-    /// Returns the current clock timestamp in epoch milliseconds.
     #[must_use]
     pub fn now_ms(&self) -> u64 {
         self.session.clock().now_ms()
     }
 
-    /// Returns true if this invocation has been cancelled or ended.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst)
     }
 
-    /// Executes a gated atomic commit for this task.
     pub async fn commit<F>(&self, options: CommitOptions, change: F) -> Result<(), SessionError>
     where
         F: FnOnce(&mut WriteTx<'_>, &TaskRecord) -> Result<Option<NextTaskState>, SessionError>
@@ -404,7 +379,6 @@ impl TaskRuntime {
             .await
     }
 
-    /// Reads a committed memo value by `name` without writing.
     pub async fn memo_get(&self, name: &str) -> Result<Option<JsonValue>, SessionError> {
         self.ensure_live()?;
         let Some(record) = self.session.get_task_published(self.task_id).await? else {
@@ -414,7 +388,6 @@ impl TaskRuntime {
         Ok(env.memos.get(name).cloned())
     }
 
-    /// Atomically inserts `candidate` under `name` if absent and returns the durable winner.
     pub async fn memo_put(
         &self,
         name: &str,
@@ -453,7 +426,6 @@ impl TaskRuntime {
             .await
     }
 
-    /// Reads and migrates the committed state of signal `(spec, key)` in this task.
     pub async fn read_signal(
         &self,
         spec: &SignalSpec,
@@ -474,7 +446,6 @@ impl TaskRuntime {
         }
     }
 
-    /// Executes a deferred progress commit eligible for memory-buffered group commit.
     pub async fn commit_deferred<F>(&self, within_ms: u64, change: F) -> Result<(), SessionError>
     where
         F: FnOnce(&mut WriteTx<'_>, &TaskRecord) -> Result<(), SessionError> + Send + 'static,
@@ -491,7 +462,6 @@ impl TaskRuntime {
         .await
     }
 
-    /// Commits a durable time-only sleep until `until` epoch ms.
     pub async fn sleep_until(&self, until: u64, checkpoint: JsonValue) -> Result<(), SessionError> {
         self.commit(CommitOptions::default(), move |_tx, _cur| {
             Ok(Some(NextTaskState::Sleeping {
@@ -503,13 +473,11 @@ impl TaskRuntime {
         .await
     }
 
-    /// Reads a committed task record by ID.
     pub async fn get_task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
         self.ensure_live()?;
         self.session.get_task_published(id).await
     }
 
-    /// Reads terminal outcomes for `ids` in order; fails with [`SessionError::TaskNotTerminal`] if any is live.
     pub async fn outcomes(&self, ids: &[TaskId]) -> Result<Vec<TaskOutcome>, SessionError> {
         self.ensure_live()?;
         let mut out = Vec::with_capacity(ids.len());
@@ -532,7 +500,6 @@ impl TaskRuntime {
         Ok(out)
     }
 
-    /// Lists live tasks directly owned by this task in ID order.
     pub async fn owned_tasks(&self) -> Result<Vec<TaskRecord>, SessionError> {
         self.ensure_live()?;
         let all = self.session.scan_all_tasks().await?;
@@ -542,7 +509,6 @@ impl TaskRuntime {
             .collect())
     }
 
-    /// Reads an immutable committed snapshot of a live document.
     pub async fn snapshot_doc(
         &self,
         address: &DocumentAddress,

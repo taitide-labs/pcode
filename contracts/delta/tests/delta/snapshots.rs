@@ -1,5 +1,3 @@
-//! Golden JSON wire-format snapshot tests for `Op` and `WireOp`.
-
 use pcode_delta::{DeltaError, Encoder, NonEmptyPath, Op, Permutation, Segment};
 use serde_json::json;
 

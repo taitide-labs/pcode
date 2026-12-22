@@ -1,5 +1,3 @@
-//! Infrastructure adapters for persistence, system clock, and external runtimes.
-
 mod clock;
 mod sqlite;
 

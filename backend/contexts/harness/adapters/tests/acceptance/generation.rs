@@ -1,6 +1,3 @@
-//! Black-box BDD acceptance tests for `pcode.generation` v3: streaming deferred deltas,
-//! retryable backoff, overflow blocking compaction, `onYield` continue, and two-phase `afterRun`.
-
 use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
 use pcode_delta::JsonValue;
 use pcode_extension::{

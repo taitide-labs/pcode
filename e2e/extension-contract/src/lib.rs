@@ -1,13 +1,3 @@
-//! Zero-intrusion reference extensions proving `harness:INV-08`:
-//! this crate's `[dependencies]` contain ONLY `pcode-extension`, `pcode-delta`, and `serde_json`.
-//!
-//! Includes four canonical real-world extensions:
-//! 1. **Coding Tools** (`read_file` Safe + `write_file` Unsafe + schema validation)
-//! 2. **Approval Gate** (`before_tool` parking on `approve` signal)
-//! 3. **Zero-Process Subagent** (durable task-owned child conversation + `pcode.submission-settled` signal)
-//! 4. **Composite MCP + `tool_search`** (`ToolCaller::Tools`, `deferred`, `ExtensionNamespace`,
-//!    `execute_tool` sync/async nested calls with `subject`, `wrap_tool`, and `ToolControl.add_tools`)
-
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
     BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionHooks, ExtensionMetadata,
@@ -20,13 +10,11 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// 1. Coding Tools Extension (`read_file` + `write_file` backed by an in-memory workspace map).
 pub struct CodingToolsExtension {
     files: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl CodingToolsExtension {
-    /// Creates a new Coding Tools extension with initial file contents.
     #[must_use]
     pub fn new(initial: BTreeMap<String, String>) -> Self {
         Self {
@@ -34,7 +22,6 @@ impl CodingToolsExtension {
         }
     }
 
-    /// Reads the current content of `path` from the extension's workspace.
     #[must_use]
     pub fn read_workspace(&self, path: &str) -> Option<String> {
         self.files.lock().ok().and_then(|m| m.get(path).cloned())
@@ -155,13 +142,11 @@ impl ExtensionBundle for CodingToolsExtension {
     }
 }
 
-/// 2. Approval Gate Extension parking `write_file` until an `approve` signal arrives.
 pub struct ApprovalGateExtension {
     target_tool: String,
 }
 
 impl ApprovalGateExtension {
-    /// Creates an approval gate for `target_tool`.
     #[must_use]
     pub fn new(target_tool: impl Into<String>) -> Self {
         Self {
@@ -215,7 +200,6 @@ impl ExtensionBundle for ApprovalGateExtension {
     }
 }
 
-/// 3. Zero-Process Subagent Extension delegating prompts to a task-owned child conversation.
 pub struct SubagentExtension;
 
 struct SubagentTool;
@@ -291,14 +275,11 @@ impl ExtensionBundle for SubagentExtension {
     }
 }
 
-/// Composite MCP + `tool_search` Extension demonstrating `ToolCaller::Tools`, `deferred`,
-/// `ExtensionNamespace`, `execute_tool` (sync + async), `wrap_tool`, and `ToolControl.add_tools`.
 pub struct CompositeMcpExtension {
     wrapped_invocations: Arc<AtomicUsize>,
 }
 
 impl CompositeMcpExtension {
-    /// Creates a new Composite MCP + `tool_search` extension with an invocation counter.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -306,7 +287,6 @@ impl CompositeMcpExtension {
         }
     }
 
-    /// Returns how many times `wrap_tool` observed tool execution.
     #[must_use]
     pub fn wrapped_invocations(&self) -> usize {
         self.wrapped_invocations.load(Ordering::SeqCst)

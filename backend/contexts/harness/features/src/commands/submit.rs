@@ -1,6 +1,3 @@
-//! Submission admission, idempotency deduplication (`harness:INV-01`), display-only write fast path
-//! (`harness:INV-02`), and atomic in-transaction boundary placement.
-
 use pcode_harness_domain::{
     BoundaryKind, DOC_INBOX, HarnessError, InboxState, LiveState, RunState, decode_entry_draft,
     encode_entry_draft, has_queued_reset, inbox_doc_spec, is_display_only_write,
@@ -46,27 +43,17 @@ fn submission_data(notify: Option<&SubmissionNotify>) -> serde_json::Value {
     }
 }
 
-/// Parameters bundled for [`apply_boundary_in_tx`].
 pub struct BoundaryParams<'a> {
-    /// Target conversation.
     pub conversation_id: ConversationId,
-    /// Boundary kind (`PostTools` or `Final`).
     pub boundary: BoundaryKind,
-    /// Active Harness queue settings.
     pub settings: &'a HarnessSettings,
-    /// Current clock timestamp in epoch ms.
     pub now_ms: u64,
-    /// Optional writing task ID.
     pub by_task_id: Option<TaskId>,
 }
 
-/// Output of applying a placement boundary inside a single Session commit.
 pub struct BoundaryApplied {
-    /// Placed user submission IDs (to join an active run or start a successor run).
     pub placed_user_ids: Vec<SubmissionId>,
-    /// First placed entry ID, if any.
     pub first_entry_id: Option<EntryId>,
-    /// True if a `head: "self"` reset write was placed.
     pub placed_reset: bool,
 }
 
@@ -180,7 +167,6 @@ fn place_selected_users(
     Ok(placed_user_ids)
 }
 
-/// Applies `boundary` against the latest candidate `pcode.inbox` inside [`WriteTx`] (zero lost updates).
 pub fn apply_boundary_in_tx(
     w: &mut WriteTx<'_>,
     inbox: &mut InboxState,
@@ -243,21 +229,14 @@ pub(crate) struct AdmitContext<'a> {
     pub(crate) now_ms: u64,
 }
 
-/// Admits an Input, Write, or Continue submission with idempotency and atomic in-tx RMW.
-/// Result returned by [`abort_submission`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortSubmissionResult {
-    /// Queued submission was atomically withdrawn and settled as `Unanswered("aborted")`.
     Withdrawn,
-    /// Submission was already placed into a running transcript.
     AlreadyPlaced,
-    /// Submission had already settled (`Done` or `Unanswered`).
     Settled,
-    /// Submission ID does not exist.
     NotFound,
 }
 
-/// Atomically withdraws a queued submission from `pcode.inbox`.
 pub async fn abort_submission(
     session: &Session,
     submission_id: SubmissionId,

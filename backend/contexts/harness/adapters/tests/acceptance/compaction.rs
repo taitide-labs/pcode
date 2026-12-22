@@ -1,6 +1,3 @@
-//! Black-box BDD acceptance tests for `pcode.compaction` v1 (`live.compactions` lifecycle,
-//! `beforeCompact` hooks, write-submission placement, O(1) checkpoint) and CQRS read views.
-
 use crate::support::{
     assert_harness_invariants, input_draft, open_memory_env, read_live_state, text_response,
 };

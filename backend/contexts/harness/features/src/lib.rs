@@ -1,6 +1,3 @@
-//! CQRS vertical slices, ports, extension registry, cleanup hook, and built-in durable tasks
-//! (`pcode.generation` v3, `pcode.tool` v5, `pcode.compaction` v1) for the Harness bounded context.
-
 pub mod cleanup;
 pub mod commands;
 pub mod doc_ops;

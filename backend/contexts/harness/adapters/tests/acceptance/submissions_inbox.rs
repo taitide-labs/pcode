@@ -1,6 +1,3 @@
-//! Black-box BDD acceptance tests for conversation lifecycle, submission idempotency,
-//! display-only writes, abort keep/withdraw, afterFailedRun policies, and fork semantics.
-
 use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
 use pcode_harness_domain::HarnessError;
 use pcode_harness_features::ModelProviderError;

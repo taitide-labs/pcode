@@ -1,6 +1,3 @@
-//! Committed-intent tool execution, dual-Safe replay protection (`harness:INV-03`),
-//! output truncation/diagnostics, duration tracking, `afterTool`, and `pcode.tool-result` commits.
-
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
     AfterToolInput, NestedToolExecutionResult, ReplayPolicy, ToolControl, ToolExecutionOutput,
@@ -28,7 +25,6 @@ use super::ToolTaskHandler;
 const MAX_OUTPUT_BYTES: usize = 50 * 1_024;
 const MAX_OUTPUT_LINES: usize = 2_000;
 
-/// Validated argument check against JSON Schema `required` and `properties.<k>.type`.
 pub(super) fn validate_arguments_against_schema(
     args: &JsonObject,
     schema: &JsonValue,
