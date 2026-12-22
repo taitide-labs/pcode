@@ -16,6 +16,9 @@ pub enum HarnessError {
     #[error("invalid entry kind: {detail}")]
     InvalidEntryKind { detail: String },
 
+    #[error("invalid request id: {detail}")]
+    InvalidRequestId { detail: String },
+
     #[error("invalid conversation window: min={min}, max={max}")]
     InvalidWindow { min: usize, max: usize },
 

@@ -36,11 +36,23 @@ impl EntryKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(String);
 
+impl std::fmt::Display for EntryKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for EntryKind {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl RequestId {
     pub fn try_new(raw: impl Into<String>) -> Result<Self, HarnessError> {
         let value = raw.into();
         if value.is_empty() || value.contains('\0') {
-            return Err(HarnessError::InvalidEntryKind {
+            return Err(HarnessError::InvalidRequestId {
                 detail: "request id must be non-empty and contain no NUL bytes".to_owned(),
             });
         }
@@ -55,6 +67,18 @@ impl RequestId {
     #[must_use]
     pub fn into_inner(self) -> String {
         self.0
+    }
+}
+
+impl std::fmt::Display for RequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for RequestId {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 

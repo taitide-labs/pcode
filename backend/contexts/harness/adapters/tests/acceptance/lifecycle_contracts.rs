@@ -256,3 +256,97 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_without_propagating
     })
     .await;
 }
+
+#[tokio::test]
+async fn drain_inbox_with_write_returns_entry_id_and_rejects_empty_request_id() {
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conv");
+
+        let bad_req = env
+            .harness
+            .submit(
+                cid,
+                input_draft("bad", Some(""), WhenBusy::Steer, OnAbortPolicy::Withdraw),
+            )
+            .await;
+        assert!(
+            matches!(
+                bad_req,
+                Err(pcode_harness_domain::HarnessError::InvalidRequestId { .. })
+            ),
+            "empty request id must be rejected with InvalidRequestId"
+        );
+
+        let _running = env
+            .harness
+            .submit(
+                cid,
+                input_draft("first", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
+            )
+            .await
+            .expect("submit first");
+        let _keep = env
+            .harness
+            .submit(
+                cid,
+                input_draft("kept", None, WhenBusy::FollowUp, OnAbortPolicy::Keep),
+            )
+            .await
+            .expect("submit kept");
+        let _abort = env
+            .harness
+            .abort_conversation(cid, false)
+            .await
+            .expect("abort conv");
+        env.harness.run_until_idle().await.expect("drain abort");
+
+        env.provider
+            .push_response(Ok(text_response("answered kept")));
+        let write_outcome = env
+            .harness
+            .submit(
+                cid,
+                SubmitDraft::Write {
+                    draft: pcode_durable_engine::EntryDraft {
+                        kind: "app.model-note".to_owned(),
+                        model: Some(vec![json!({ "role": "user", "content": "injected" })]),
+                        data: None,
+                        head: None,
+                        edits: Vec::new(),
+                        by_task_id: None,
+                    },
+                    request_id: Some("w-drain-1".to_owned()),
+                    notify: None,
+                },
+            )
+            .await
+            .expect("submit write while idle with queued item");
+        assert!(
+            write_outcome.entry_id.is_some(),
+            "DrainInboxWithWrite must return the settled answerEntryId in SubmitOutcome.entry_id"
+        );
+        env.harness
+            .run_until_idle()
+            .await
+            .expect("drain promoted run");
+
+        let ghost_cid = pcode_durable_engine::ConversationId::new(999_999).expect("valid id");
+        let missing = env.harness.abort_conversation(ghost_cid, false).await;
+        assert!(
+            matches!(
+                missing,
+                Err(pcode_harness_domain::HarnessError::Session(
+                    pcode_durable_engine::SessionError::ConversationNotFound { .. }
+                ))
+            ),
+            "abort_conversation must return ConversationNotFound for nonexistent id"
+        );
+
+        (env, cid)
+    })
+    .await;
+}

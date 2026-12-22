@@ -4,9 +4,10 @@ use pcode_durable_engine::{
 };
 use pcode_harness_domain::{
     BoundaryKind, ConversationActivity, EntryKind, HarnessError, InboxState,
-    InputAdmissionDecision, LiveState, QueuedInputMode, RunState, SubmissionKind, UnansweredReason,
-    WriteAdmissionDecision, WriteKind, decide_input_admission, decide_write_admission,
-    encode_entry_draft, has_queued_reset, inbox_doc_spec, is_stale_head_write, live_doc_spec,
+    InputAdmissionDecision, LiveState, QueuedInputMode, RequestId, RunState, SubmissionKind,
+    UnansweredReason, WriteAdmissionDecision, WriteKind, decide_input_admission,
+    decide_write_admission, encode_entry_draft, has_queued_reset, inbox_doc_spec,
+    is_stale_head_write, live_doc_spec,
 };
 use pcode_harness_public::{
     HarnessSettings, InboxItem, OnAbortPolicy, SubmissionNotify, SubmitDraft, SubmitOutcome,
@@ -15,9 +16,9 @@ use pcode_harness_public::{
 use serde_json::json;
 
 use crate::shared::doc_ops::{
-    active_range_start_from_visible, append_user_input_entry, load_candidate_submissions,
-    load_visible_entries, read_candidate_live_and_inbox, settle_submission, spawn_generation_task,
-    write_doc_diff,
+    active_range_start_from_visible, append_user_input_entry, extract_answer_entry_id,
+    load_candidate_submissions, load_visible_entries, read_candidate_live_and_inbox,
+    settle_submission, spawn_generation_task, write_doc_diff,
 };
 
 use super::workflow::{BoundaryParams, apply_boundary_in_tx};
@@ -46,6 +47,9 @@ fn submission_data(notify: Option<&SubmissionNotify>) -> serde_json::Value {
 }
 
 fn validate_draft(draft: &SubmitDraft) -> Result<(), HarnessError> {
+    if let Some(req_id) = draft_request_id(draft) {
+        let _validated_req = RequestId::try_new(req_id.to_owned())?;
+    }
     match draft {
         SubmitDraft::Input {
             entry_kind: Some(kind),
@@ -398,9 +402,7 @@ fn flush_idle_queue_with_write(
         .map_or(SubmissionStatus::Done, |s| s.status);
     let entry_id = settled
         .get(&sid)
-        .and_then(|s| s.data.get("entryId"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(EntryId::new);
+        .and_then(|s| extract_answer_entry_id(&s.data));
     Ok(Ok(SubmitOutcome {
         submission_id: sid,
         status: final_status,

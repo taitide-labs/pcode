@@ -227,9 +227,21 @@ impl ExtensionRegistry {
             }
         }
 
-        let mut guard = self.inner.write().map_err(|err| {
-            ExtensionError::execution(format!("extension registry lock poisoned: {err}"))
-        })?;
+        let new_kinds: BTreeSet<String> = tasks.iter().map(|t| t.kind().to_owned()).collect();
+        let previous = {
+            let mut guard = self.inner.write().map_err(|err| {
+                ExtensionError::execution(format!("extension registry lock poisoned: {err}"))
+            })?;
+            guard.generation = guard.generation.saturating_add(1);
+            guard.bundles.insert(meta.name, bundle)
+        };
+        if let Some(old_bundle) = previous {
+            for old_task in old_bundle.tasks() {
+                if !new_kinds.contains(old_task.kind()) {
+                    self.task_registry.unregister(old_task.kind());
+                }
+            }
+        }
         for ext_task in tasks {
             self.task_registry.register(Arc::new(ExtensionTaskAdapter {
                 inner: ext_task,
@@ -237,8 +249,6 @@ impl ExtensionRegistry {
                 settings: self.settings.clone(),
             }));
         }
-        guard.generation = guard.generation.saturating_add(1);
-        guard.bundles.insert(meta.name, bundle);
         Ok(())
     }
 
@@ -260,20 +270,22 @@ impl ExtensionRegistry {
 
     #[must_use]
     pub fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
-        let Ok(guard) = self.inner.read() else {
-            return ResolvedAgent::default();
+        let (generation, selected): (u64, Vec<Arc<dyn ExtensionBundle>>) = {
+            let Ok(guard) = self.inner.read() else {
+                return ResolvedAgent::default();
+            };
+            let selected = match &agent.extensions {
+                Some(names) => names
+                    .iter()
+                    .filter_map(|name| guard.bundles.get(name).cloned())
+                    .collect(),
+                None => guard.bundles.values().cloned().collect(),
+            };
+            (guard.generation, selected)
         };
         let mut resolved = ResolvedAgent {
-            generation: guard.generation,
+            generation,
             ..ResolvedAgent::default()
-        };
-
-        let selected: Vec<Arc<dyn ExtensionBundle>> = match &agent.extensions {
-            Some(names) => names
-                .iter()
-                .filter_map(|name| guard.bundles.get(name).cloned())
-                .collect(),
-            None => guard.bundles.values().cloned().collect(),
         };
 
         let mut raw_tools: BTreeMap<String, Arc<dyn ToolHandler>> = BTreeMap::new();

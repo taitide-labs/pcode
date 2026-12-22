@@ -686,8 +686,8 @@ fn entry_draft_wire_roundtrip_distinguishes_self_entry_id_and_unknown_head() {
     let mut invalid_head = encoded_self;
     invalid_head.insert("head".to_owned(), JsonValue::String("not-self".to_owned()));
     assert_eq!(
-        decode_entry_draft(&invalid_head).and_then(|d| d.head),
+        decode_entry_draft(&invalid_head),
         None,
-        "non-'self' string head must not decode as SelfEntry"
+        "non-'self' string head must fail draft decoding"
     );
 }

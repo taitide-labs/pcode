@@ -270,6 +270,12 @@ pub(crate) fn extract_notify(data: &JsonValue) -> Option<SubmissionNotify> {
         .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
+pub(crate) fn extract_answer_entry_id(data: &JsonValue) -> Option<EntryId> {
+    data.get("answerEntryId")
+        .and_then(JsonValue::as_u64)
+        .and_then(EntryId::new)
+}
+
 pub(crate) fn settle_submission(
     w: &mut WriteTx<'_>,
     mut record: SubmissionRecord,

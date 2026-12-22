@@ -63,12 +63,13 @@ pub enum AbortTaskResult {
     NotFound,
 }
 
+#[derive(Clone)]
 pub struct TaskScheduler {
     session: Session,
     registry: TaskRegistry,
     options: SchedulerOptions,
-    last_wake: Mutex<Option<Wake>>,
-    abandon_pass_pending: AtomicBool,
+    last_wake: Arc<Mutex<Option<Wake>>>,
+    abandon_pass_pending: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for TaskScheduler {
@@ -87,8 +88,8 @@ impl TaskScheduler {
             session,
             registry,
             options,
-            last_wake: Mutex::new(None),
-            abandon_pass_pending: AtomicBool::new(false),
+            last_wake: Arc::new(Mutex::new(None)),
+            abandon_pass_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 

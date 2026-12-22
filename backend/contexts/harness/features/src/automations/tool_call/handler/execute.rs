@@ -78,6 +78,7 @@ pub(super) fn validate_arguments_against_schema(
 }
 
 fn truncate_output(content: String) -> (String, usize, usize, Vec<JsonValue>) {
+    let original_bytes = content.len();
     let mut diagnostics = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
     let (mut kept, dropped_lines) = if lines.len() > MAX_OUTPUT_LINES {
@@ -90,17 +91,14 @@ fn truncate_output(content: String) -> (String, usize, usize, Vec<JsonValue>) {
         (content, 0)
     };
 
-    let dropped_bytes = if kept.len() > MAX_OUTPUT_BYTES {
-        let original_len = kept.len();
+    if kept.len() > MAX_OUTPUT_BYTES {
         let mut cut = MAX_OUTPUT_BYTES;
         while cut > 0 && !kept.is_char_boundary(cut) {
             cut = cut.saturating_sub(1);
         }
         kept.truncate(cut);
-        original_len.saturating_sub(cut)
-    } else {
-        0
-    };
+    }
+    let dropped_bytes = original_bytes.saturating_sub(kept.len());
 
     if dropped_bytes > 0 || dropped_lines > 0 {
         diagnostics.push(json!({

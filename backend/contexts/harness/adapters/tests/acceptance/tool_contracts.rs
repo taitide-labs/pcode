@@ -596,3 +596,184 @@ async fn extension_registry_rejects_reserved_sys_namespace_for_bundles() {
     })
     .await;
 }
+
+struct DummyExtTask(&'static str);
+
+impl pcode_extension::ExtensionTaskHandler for DummyExtTask {
+    fn kind(&self) -> &str {
+        self.0
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, ExtensionError> {
+        Ok(json!({ "phase": "init" }))
+    }
+
+    fn run_phase<'a>(
+        &'a self,
+        _input: &'a JsonValue,
+        _checkpoint: &'a JsonValue,
+        _wake: Option<&'a pcode_durable_engine::WakeReason>,
+        _ctx: &'a dyn pcode_extension::ExtensionTaskRuntime,
+    ) -> BoxFuture<'a, Result<pcode_extension::ExtensionTaskStep, ExtensionError>> {
+        Box::pin(async {
+            Ok(pcode_extension::ExtensionTaskStep::Terminal {
+                outcome: TaskOutcome::Completed {
+                    result: json!({ "ok": true }),
+                },
+            })
+        })
+    }
+}
+
+struct TaskBundle {
+    name: &'static str,
+    version: u32,
+    tasks: Vec<Arc<dyn pcode_extension::ExtensionTaskHandler>>,
+}
+
+impl ExtensionBundle for TaskBundle {
+    fn metadata(&self) -> ExtensionMetadata {
+        ExtensionMetadata {
+            name: self.name.to_owned(),
+            version: self.version,
+        }
+    }
+
+    fn tasks(&self) -> Vec<Arc<dyn pcode_extension::ExtensionTaskHandler>> {
+        self.tasks.clone()
+    }
+}
+
+#[tokio::test]
+async fn reloading_extension_without_previous_task_kind_unregisters_stale_handler() {
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        env.harness
+            .register_extension(Arc::new(TaskBundle {
+                name: "removable",
+                version: 1,
+                tasks: vec![Arc::new(DummyExtTask("ext.removable.job"))],
+            }))
+            .expect("register v1");
+
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conv");
+
+        let tid = env
+            .harness
+            .session()
+            .commit(
+                pcode_durable_engine::CommitOptions::default(),
+                async move |tx| {
+                    tx.write(|w| {
+                        w.create_task(
+                            "ext.removable.job",
+                            1,
+                            json!({}),
+                            json!({ "phase": "init" }),
+                            &pcode_durable_engine::TaskCreateOptions {
+                                ownership: pcode_durable_engine::TaskOwnership::Conversation,
+                                conversation_id: cid,
+                                background: true,
+                                abandon_on_restart: false,
+                            },
+                        )
+                    })
+                },
+            )
+            .await
+            .expect("seed durable task");
+
+        env.harness
+            .reload_extension(Arc::new(TaskBundle {
+                name: "removable",
+                version: 2,
+                tasks: Vec::new(),
+            }))
+            .await
+            .expect("reload v2 without task kind");
+
+        let graph = env.harness.inspect().await.expect("inspect graph");
+        let entry = graph
+            .tasks
+            .get(&tid.to_string())
+            .expect("task present in graph");
+        assert_eq!(
+            entry.blocked,
+            Some(pcode_durable_engine::TaskBlockedReason::MissingTask),
+            "removed task kind must be unregistered and reported as MissingTask"
+        );
+        (env, cid)
+    })
+    .await;
+}
+
+struct ReentrantBundle {
+    harness: Harness,
+    invoked: Arc<AtomicUsize>,
+}
+
+impl ExtensionBundle for ReentrantBundle {
+    fn metadata(&self) -> ExtensionMetadata {
+        ExtensionMetadata {
+            name: "reentrant".to_owned(),
+            version: 1,
+        }
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn ToolHandler>> {
+        let _registered = self.harness.register_extension(Arc::new(TaskBundle {
+            name: "reentrant-probe",
+            version: 1,
+            tasks: Vec::new(),
+        }));
+        self.invoked.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn extension_bundle_callback_can_write_lock_registry_during_resolve_agent_without_deadlock() {
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let invoked = Arc::new(AtomicUsize::new(0));
+        env.harness
+            .register_extension(Arc::new(ReentrantBundle {
+                harness: env.harness.clone(),
+                invoked: Arc::clone(&invoked),
+            }))
+            .expect("register reentrant bundle");
+        env.provider.push_response(Ok(text_response("ok")));
+
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conv");
+        let _ = env
+            .harness
+            .submit(
+                cid,
+                input_draft("ping", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+            )
+            .await
+            .expect("submit");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            env.harness.run_until_idle(),
+        )
+        .await
+        .expect("resolve_agent must not deadlock when bundle acquires write lock")
+        .expect("run until idle");
+
+        assert!(invoked.load(Ordering::SeqCst) >= 1);
+        (env, cid)
+    })
+    .await;
+}

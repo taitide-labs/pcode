@@ -210,71 +210,73 @@ impl ScopedTaskContext<'_> {
         let req_args = req.arguments;
         let req_tool = req.tool_name;
         let nested_id_for_live = nested_call_id.clone();
-        let child_tid = self
-            .session
-            .commit(CommitOptions::default(), async move |tx| {
-                tx.write(move |w| {
-                    let cp = ToolCheckpoint::Execute {
-                        tool: target_name.clone(),
-                        arguments: req_args.clone(),
-                        intent_safe: tool.descriptor().replay_policy == ReplayPolicy::Safe,
-                        wake: None,
-                        checkpoint: None,
-                    }
-                    .to_json()?;
-                    let child_id = w.create_task(
-                        TASK_TOOL,
-                        5,
-                        json!({
-                            "nested": true,
-                            "callId": nested_id_for_live,
-                            "tool": target_name,
-                            "arguments": req_args,
-                            "parentTaskId": parent_tid.get(),
-                            "nestedKey": req_key,
-                        }),
-                        cp,
-                        &TaskCreateOptions {
-                            ownership: TaskOwnership::Task(parent_tid),
-                            conversation_id: cid,
-                            background: false,
-                            abandon_on_restart: abandon,
-                        },
-                    )?;
-                    let mut spec = nested_call_doc_spec();
-                    spec.initial.insert("tool".to_owned(), json!(req_tool));
-                    spec.initial
-                        .insert("arguments".to_owned(), JsonValue::Object(req_args));
-                    spec.initial
-                        .insert("taskId".to_owned(), json!(child_id.get()));
-                    let _doc = w.create_doc(
-                        &spec,
-                        DocumentScope::Task {
-                            task_id: parent_tid,
-                        },
-                        Some(req_key),
-                    )?;
-                    mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
-                        live.nested_tools.push(ToolSlot {
-                            task_id: Some(child_id),
-                            call_id: nested_call_id,
-                            tool_name: target_name,
-                            status: ToolSlotStatus::Pending,
-                            unoffered: false,
-                            output: String::new(),
-                            result_entry_id: None,
-                            dropped_bytes: 0,
-                            dropped_lines: 0,
-                            duration_ms: None,
-                            diagnostics: Vec::new(),
-                        });
-                        Ok(())
-                    })?;
-                    Ok(child_id)
-                })
+        let spawned_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let spawned_ref = Arc::clone(&spawned_slot);
+        self.runtime
+            .commit(CommitOptions::default(), move |w, _cur| {
+                let cp = ToolCheckpoint::Execute {
+                    tool: target_name.clone(),
+                    arguments: req_args.clone(),
+                    intent_safe: tool.descriptor().replay_policy == ReplayPolicy::Safe,
+                    wake: None,
+                    checkpoint: None,
+                }
+                .to_json()?;
+                let child_id = w.create_task(
+                    TASK_TOOL,
+                    5,
+                    json!({
+                        "nested": true,
+                        "callId": nested_id_for_live,
+                        "tool": target_name,
+                        "arguments": req_args,
+                        "parentTaskId": parent_tid.get(),
+                        "nestedKey": req_key,
+                    }),
+                    cp,
+                    &TaskCreateOptions {
+                        ownership: TaskOwnership::Task(parent_tid),
+                        conversation_id: cid,
+                        background: false,
+                        abandon_on_restart: abandon,
+                    },
+                )?;
+                let mut spec = nested_call_doc_spec();
+                spec.initial.insert("tool".to_owned(), json!(req_tool));
+                spec.initial
+                    .insert("arguments".to_owned(), JsonValue::Object(req_args));
+                spec.initial
+                    .insert("taskId".to_owned(), json!(child_id.get()));
+                let _doc = w.create_doc(
+                    &spec,
+                    DocumentScope::Task {
+                        task_id: parent_tid,
+                    },
+                    Some(req_key),
+                )?;
+                mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                    live.nested_tools.push(ToolSlot {
+                        task_id: Some(child_id),
+                        call_id: nested_call_id,
+                        tool_name: target_name,
+                        status: ToolSlotStatus::Pending,
+                        unoffered: false,
+                        output: String::new(),
+                        result_entry_id: None,
+                        dropped_bytes: 0,
+                        dropped_lines: 0,
+                        duration_ms: None,
+                        diagnostics: Vec::new(),
+                    });
+                    Ok(())
+                })?;
+                spawned_ref.store(child_id.get(), std::sync::atomic::Ordering::Release);
+                Ok(None)
             })
             .await
             .map_err(|e| ExtensionError::execution(e.to_string()))?;
+        let child_tid = TaskId::new(spawned_slot.load(std::sync::atomic::Ordering::Acquire))
+            .ok_or_else(|| ExtensionError::execution("nested child task id not recorded"))?;
         Ok(NestedToolOutcome::Handle { task_id: child_tid })
     }
 
@@ -462,10 +464,12 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
             task_id: self.runtime.task_id(),
         };
         Box::pin(async move {
-            let agent = match agent_patch {
-                Some(obj) => serde_json::from_value::<AgentState>(JsonValue::Object(obj)).ok(),
-                None => None,
-            };
+            let agent = agent_patch
+                .map(|obj| serde_json::from_value::<AgentState>(JsonValue::Object(obj)))
+                .transpose()
+                .map_err(|err| {
+                    ExtensionError::invalid_input(format!("invalid agent patch: {err}"))
+                })?;
             commands::create_conversation(&session, ConversationOwnership::Task(owner), agent)
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))

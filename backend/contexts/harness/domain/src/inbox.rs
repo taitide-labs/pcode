@@ -163,7 +163,8 @@ pub fn decode_entry_draft(obj: &JsonObject) -> Option<EntryDraft> {
     let head = match wire.head {
         Some(WireEntryHead::SelfMarker(ref s)) if s == "self" => Some(EntryHead::SelfEntry),
         Some(WireEntryHead::Entry(id)) => Some(EntryHead::Entry(id)),
-        Some(WireEntryHead::SelfMarker(_)) | None => None,
+        Some(WireEntryHead::SelfMarker(_)) => return None,
+        None => None,
     };
     Some(EntryDraft {
         kind: wire.kind,

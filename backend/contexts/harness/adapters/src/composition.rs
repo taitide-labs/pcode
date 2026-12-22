@@ -42,6 +42,7 @@ impl std::fmt::Debug for HarnessHostOptions {
     }
 }
 
+#[derive(Clone)]
 pub struct Harness {
     session: Session,
     scheduler: TaskScheduler,
@@ -363,7 +364,11 @@ impl Harness {
 
     pub async fn close(&self) -> Result<(), HarnessError> {
         self.scheduler.close().await?;
-        self.session.close().await?;
         Ok(())
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Harness>();
+};

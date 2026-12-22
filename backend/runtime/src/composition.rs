@@ -14,7 +14,7 @@ pub struct BackendRuntime {
 
 impl BackendRuntime {
     pub fn open_sqlite(
-        db_path: &Path,
+        db_path: impl AsRef<Path>,
         clock: Arc<dyn Clock>,
         provider: Arc<dyn ModelProvider>,
         settings: HarnessSettings,

@@ -178,7 +178,7 @@ fn find_baseline_system_entry(
     None
 }
 
-fn hoist_baseline_system(messages: &mut Vec<TaggedMessage>, baseline_entry: Option<EntryId>) {
+fn hoist_baseline_system(messages: &mut [TaggedMessage], baseline_entry: Option<EntryId>) {
     let target_idx = match baseline_entry {
         Some(base_id) => messages
             .iter()
@@ -195,9 +195,9 @@ fn hoist_baseline_system(messages: &mut Vec<TaggedMessage>, baseline_entry: Opti
 
     if let Some(idx) = target_idx
         && idx > 0
+        && let Some(prefix) = messages.get_mut(..=idx)
     {
-        let sys_msg = messages.remove(idx);
-        messages.insert(0, sys_msg);
+        prefix.rotate_right(1);
     }
 }
 

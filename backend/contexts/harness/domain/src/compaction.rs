@@ -11,10 +11,24 @@ pub struct CompactionSelection {
     pub messages_to_summarize: Vec<JsonValue>,
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[must_use]
 pub fn estimate_message_tokens(message: &JsonValue) -> usize {
-    let serialized_len = serde_json::to_string(message).map_or(0, |s| s.len());
-    (serialized_len / 4).max(1)
+    let mut counter = ByteCounter(0);
+    let _written = serde_json::to_writer(&mut counter, message);
+    (counter.0 / 4).max(1)
 }
 
 #[must_use]

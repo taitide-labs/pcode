@@ -27,9 +27,13 @@ pub async fn abort_conversation(
         &all_convs,
     );
 
-    let (withdrawn, aborted_tasks) = session
+    let (mut withdrawn, aborted_tasks) = session
         .commit(CommitOptions::default(), async move |tx| {
-            let _conv = tx.conversation(conversation_id).await?;
+            let Some(_conv) = tx.conversation(conversation_id).await? else {
+                return Err(pcode_durable_engine::SessionError::ConversationNotFound {
+                    id: conversation_id,
+                });
+            };
             let mut fetched_tasks = Vec::with_capacity(target_ids.len());
             for tid in target_ids {
                 if let Some(rec) = tx.task(tid).await? {
@@ -91,6 +95,7 @@ pub async fn abort_conversation(
         })
         .await?;
 
+    withdrawn.sort_by_key(|w| (w.conversation_id, w.item.submission_id()));
     Ok(ConversationAbortResult {
         withdrawn,
         aborted_tasks,
