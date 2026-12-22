@@ -237,7 +237,7 @@ impl ToolHandler for SubagentTool {
             if let Some(cp) = ctx.checkpoint()
                 && cp.get("childConversationId").is_some()
             {
-                let spec = SignalSpec::new("pcode.submission-settled", 1, Arc::new(|_| true), None)
+                let spec = SignalSpec::new("sys.submission-settled", 1, Arc::new(|_| true), None)
                     .map_err(|e| ExtensionError::invalid_input(e.to_string()))?;
                 let sig = ctx.read_signal(&spec, "subagent-done").await?;
                 return Ok(ToolExecutionOutput::Result {
@@ -252,7 +252,7 @@ impl ToolHandler for SubagentTool {
             let sub_id = ctx
                 .submit_input(child_cid, prompt, Some("subagent-done".to_owned()))
                 .await?;
-            let key = SignalKey::new("pcode.submission-settled", "subagent-done")
+            let key = SignalKey::new("sys.submission-settled", "subagent-done")
                 .map_err(|e| ExtensionError::invalid_input(e.to_string()))?;
             Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
                 checkpoint: json!({

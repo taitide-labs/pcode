@@ -19,10 +19,11 @@ pub use compaction::{
 };
 pub use context::{DerivedContext, EntryContribution, derive_context};
 pub use docs::{
-    DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT, ENTRY_COMPACTION,
-    ENTRY_RESET, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER, SIGNAL_SUBMISSION_SETTLED,
-    TASK_COMPACTION, TASK_GENERATION, TASK_TOOL, agent_doc_spec, inbox_doc_spec, live_doc_spec,
-    provider_doc_spec, submission_settled_signal_spec, usage_doc_spec,
+    DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_NESTED_CALL, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT,
+    ENTRY_COMPACTION, ENTRY_RESET, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER,
+    RESERVED_SYS_PREFIX, SIGNAL_SUBMISSION_SETTLED, TASK_COMPACTION, TASK_GENERATION, TASK_TOOL,
+    agent_doc_spec, inbox_doc_spec, live_doc_spec, provider_doc_spec,
+    submission_settled_signal_spec, usage_doc_spec,
 };
 pub use error::HarnessError;
 pub use inbox::{

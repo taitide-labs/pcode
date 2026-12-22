@@ -4,24 +4,28 @@ use serde::{Deserialize, Serialize};
 use crate::{ConversationId, EntryId, SubmissionId, TaskId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationParent {
     pub conversation_id: ConversationId,
     pub at: EntryId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationOwner {
     pub conversation_id: ConversationId,
     pub task_id: TaskId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ConversationOwnership {
     Ownerless,
     Task(ConversationOwner),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationRecord {
     pub id: ConversationId,
     pub parent: Option<ConversationParent>,
@@ -41,6 +45,7 @@ pub enum ContextEdit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EntryRecord {
     pub id: EntryId,
     pub conversation_id: ConversationId,
@@ -71,6 +76,7 @@ pub struct EntryDraft {
 pub use pcode_contracts_core::TaskStatus;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
     pub id: TaskId,
     pub conversation_id: ConversationId,
@@ -97,6 +103,7 @@ pub enum SubmissionStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubmissionRecord {
     pub id: SubmissionId,
     pub conversation_id: ConversationId,

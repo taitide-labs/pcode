@@ -55,37 +55,37 @@ fn fork_traversal_respects_parent_at_cap_across_generations() {
         mk_entry(
             1,
             1,
-            "pcode.user",
+            "sys.user",
             Some(vec![json!({"role":"user","content":"u1"})]),
         ),
         mk_entry(
             2,
             1,
-            "pcode.assistant",
+            "sys.assistant",
             Some(vec![json!({"role":"assistant","content":"a1"})]),
         ),
         mk_entry(
             3,
             1,
-            "pcode.user",
+            "sys.user",
             Some(vec![json!({"role":"user","content":"parent_after_fork"})]),
         ),
         mk_entry(
             4,
             2,
-            "pcode.user",
+            "sys.user",
             Some(vec![json!({"role":"user","content":"c2_u"})]),
         ),
         mk_entry(
             5,
             2,
-            "pcode.assistant",
+            "sys.assistant",
             Some(vec![json!({"role":"assistant","content":"c2_after_fork"})]),
         ),
         mk_entry(
             6,
             3,
-            "pcode.user",
+            "sys.user",
             Some(vec![json!({"role":"user","content":"c3_u"})]),
         ),
     ];
@@ -99,25 +99,25 @@ fn head_truncation_and_latest_edits_apply_deterministically() {
     let mut e1 = mk_entry(
         1,
         1,
-        "pcode.user",
+        "sys.user",
         Some(vec![json!({"role":"user","content":"old"})]),
     );
     let e2 = mk_entry(
         2,
         1,
-        "pcode.user",
+        "sys.user",
         Some(vec![json!({"role":"user","content":"kept1"})]),
     );
     let e3 = mk_entry(
         3,
         1,
-        "pcode.user",
+        "sys.user",
         Some(vec![json!({"role":"user","content":"secret"})]),
     );
     let mut e4 = mk_entry(
         4,
         1,
-        "pcode.compaction",
+        "sys.compaction",
         Some(vec![json!({"role":"user","content":"summary"})]),
     );
     e4.head = Some(eid(2));
@@ -147,7 +147,7 @@ fn tool_results_reordered_missing_synthesized_orphans_dropped_and_errors_filtere
     let e1 = mk_entry(
         1,
         1,
-        "pcode.assistant",
+        "sys.assistant",
         Some(vec![json!({
             "role": "assistant",
             "stopReason": "toolUse",
@@ -157,13 +157,13 @@ fn tool_results_reordered_missing_synthesized_orphans_dropped_and_errors_filtere
     let e2 = mk_entry(
         2,
         1,
-        "pcode.user",
+        "sys.user",
         Some(vec![json!({"role":"user","content":"steer"})]),
     );
     let e3 = mk_entry(
         3,
         1,
-        "pcode.tool-result",
+        "sys.tool-result",
         Some(vec![
             json!({"role":"toolResult","toolCallId":"c2","toolName":"edit","content":"ok2","isError":false}),
         ]),
@@ -171,7 +171,7 @@ fn tool_results_reordered_missing_synthesized_orphans_dropped_and_errors_filtere
     let e4 = mk_entry(
         4,
         1,
-        "pcode.tool-result",
+        "sys.tool-result",
         Some(vec![
             json!({"role":"toolResult","toolCallId":"orphan","toolName":"x","content":"drop","isError":false}),
         ]),
@@ -179,7 +179,7 @@ fn tool_results_reordered_missing_synthesized_orphans_dropped_and_errors_filtere
     let e5 = mk_entry(
         5,
         1,
-        "pcode.assistant",
+        "sys.assistant",
         Some(vec![
             json!({"role":"assistant","stopReason":"aborted","content":"partial"}),
         ]),
@@ -187,7 +187,7 @@ fn tool_results_reordered_missing_synthesized_orphans_dropped_and_errors_filtere
     let e6 = mk_entry(
         6,
         1,
-        "pcode.assistant",
+        "sys.assistant",
         Some(vec![
             json!({"role":"assistant","stopReason":"stop","content":"final"}),
         ]),
@@ -226,13 +226,13 @@ fn baseline_system_message_moves_to_front_while_mid_conversation_system_stays_in
     let e1 = mk_entry(
         1,
         1,
-        "pcode.user",
+        "sys.user",
         Some(vec![json!({"role":"user","content":"u1"})]),
     );
     let e2 = mk_entry(
         2,
         1,
-        "pcode.system",
+        "sys.system",
         Some(vec![
             json!({"role":"system","content":"","sections":{"base":"sys1"}}),
         ]),
@@ -240,7 +240,7 @@ fn baseline_system_message_moves_to_front_while_mid_conversation_system_stays_in
     let e3 = mk_entry(
         3,
         1,
-        "pcode.assistant",
+        "sys.assistant",
         Some(vec![
             json!({"role":"assistant","stopReason":"stop","content":"a1"}),
         ]),
@@ -248,7 +248,7 @@ fn baseline_system_message_moves_to_front_while_mid_conversation_system_stays_in
     let e4 = mk_entry(
         4,
         1,
-        "pcode.system",
+        "sys.system",
         Some(vec![
             json!({"role":"system","content":"","sections":{"extra":"sys2"}}),
         ]),
@@ -278,14 +278,14 @@ fn post_head_baseline_system_hoists_while_edited_system_and_older_heads_follow_s
     let mut old_head = mk_entry(
         1,
         1,
-        "pcode.compaction",
+        "sys.compaction",
         Some(vec![json!({"role":"user","content":"stale_head"})]),
     );
     old_head.head = Some(eid(1));
     let e2 = mk_entry(
         2,
         1,
-        "pcode.assistant",
+        "sys.assistant",
         Some(vec![
             json!({"role":"assistant","stopReason":"stop","content":"a_before_sys"}),
         ]),
@@ -293,13 +293,13 @@ fn post_head_baseline_system_hoists_while_edited_system_and_older_heads_follow_s
     let e3 = mk_entry(
         3,
         1,
-        "pcode.system",
+        "sys.system",
         Some(vec![json!({"role":"system","content":"post_head_base"})]),
     );
     let mut new_head = mk_entry(
         4,
         1,
-        "pcode.compaction",
+        "sys.compaction",
         Some(vec![json!({"role":"user","content":"active_head"})]),
     );
     new_head.head = Some(eid(1));
@@ -345,7 +345,7 @@ fn custom_system_hoists_only_when_preceded_solely_by_user_and_multi_msg_contribu
     let e1 = mk_entry(
         1,
         1,
-        "pcode.user",
+        "sys.user",
         Some(vec![
             json!({"role":"user","content":"u1"}),
             json!({"role":"user","content":"u2"}),
@@ -374,7 +374,7 @@ fn custom_system_hoists_only_when_preceded_solely_by_user_and_multi_msg_contribu
     let e_asst = mk_entry(
         2,
         1,
-        "pcode.assistant",
+        "sys.assistant",
         Some(vec![
             json!({"role":"assistant","stopReason":"stop","content":"a1"}),
         ]),
@@ -400,7 +400,7 @@ fn back_to_back_tool_calling_assistants_keep_their_own_results_isolated() {
     let a1 = mk_entry(
         1,
         1,
-        "pcode.assistant",
+        "sys.assistant",
         Some(vec![json!({
             "role": "assistant",
             "stopReason": "toolUse",
@@ -410,7 +410,7 @@ fn back_to_back_tool_calling_assistants_keep_their_own_results_isolated() {
     let a2 = mk_entry(
         2,
         1,
-        "pcode.assistant",
+        "sys.assistant",
         Some(vec![json!({
             "role": "assistant",
             "stopReason": "toolUse",
@@ -420,7 +420,7 @@ fn back_to_back_tool_calling_assistants_keep_their_own_results_isolated() {
     let r2 = mk_entry(
         3,
         1,
-        "pcode.tool-result",
+        "sys.tool-result",
         Some(vec![json!({
             "role": "toolResult",
             "toolCallId": "c2",

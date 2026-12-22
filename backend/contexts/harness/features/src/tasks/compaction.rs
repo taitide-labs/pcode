@@ -27,6 +27,13 @@ use crate::{ExtensionRegistry, ModelProvider, ModelProviderError, ModelRequest};
 
 use super::hook_ctx::ScopedTaskContext;
 
+struct CompactionRetryRequest {
+    tail: EntryId,
+    first_kept: EntryId,
+    attempt: u32,
+    detail: String,
+}
+
 pub struct CompactionTaskHandler {
     session: Session,
     provider: Arc<dyn ModelProvider>,
@@ -319,32 +326,29 @@ impl CompactionTaskHandler {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal retry scheduling helper carrying checkpoint fields"
-    )]
     async fn schedule_compaction_retry(
         &self,
         cid: ConversationId,
         tid: TaskId,
-        tail: EntryId,
-        first_kept: EntryId,
-        attempt: u32,
-        detail: String,
+        retry: CompactionRetryRequest,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let from_ms = runtime.now_ms();
-        let delay = self.settings.retry.delay_ms(attempt.saturating_sub(1));
+        let delay = self
+            .settings
+            .retry
+            .delay_ms(retry.attempt.saturating_sub(1));
         let until = from_ms.saturating_add(delay);
-        let next_attempt = attempt.saturating_add(1);
+        let next_attempt = retry.attempt.saturating_add(1);
         let cp = CompactionCheckpoint::Retry {
-            tail,
-            first_kept,
+            tail: retry.tail,
+            first_kept: retry.first_kept,
             attempt: next_attempt,
             until,
-            error: detail.clone(),
+            error: retry.detail.clone(),
         }
         .to_json()?;
+        let detail = retry.detail;
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
                 mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
@@ -365,6 +369,42 @@ impl CompactionTaskHandler {
                 }))
             })
             .await
+    }
+
+    async fn build_compaction_request(
+        &self,
+        cid: ConversationId,
+        instructions: Option<String>,
+        to_summarize: Vec<JsonValue>,
+    ) -> Result<(String, ModelRequest), SessionError> {
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let provider_state: ProviderState =
+            read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
+        let model = agent
+            .model
+            .unwrap_or_else(|| self.settings.default_model.clone());
+        let prompt = instructions.unwrap_or_else(|| {
+            "Summarize the earlier conversation concisely while preserving key facts.".to_owned()
+        });
+
+        let mut messages = Vec::with_capacity(to_summarize.len().saturating_add(1));
+        messages.push(
+            ModelMessage::System {
+                content: prompt,
+                sections: BTreeMap::new(),
+            }
+            .to_json(),
+        );
+        messages.extend(to_summarize);
+
+        let request = ModelRequest {
+            model: model.clone(),
+            messages,
+            tools: Vec::new(),
+            session_id: provider_state.session_id,
+            thinking_level: agent.thinking_level,
+        };
+        Ok((model, request))
     }
 
     async fn run_summarize(
@@ -399,40 +439,26 @@ impl CompactionTaskHandler {
                 .await;
         }
 
-        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let provider_state: ProviderState =
-            read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
-        let model = agent
-            .model
-            .unwrap_or_else(|| self.settings.default_model.clone());
-        let instructions = input.instructions.unwrap_or_else(|| {
-            "Summarize the earlier conversation concisely while preserving key facts.".to_owned()
-        });
-
-        let mut messages = Vec::with_capacity(to_summarize.len().saturating_add(1));
-        messages.push(
-            ModelMessage::System {
-                content: instructions,
-                sections: BTreeMap::new(),
-            }
-            .to_json(),
-        );
-        messages.extend(to_summarize);
-
-        let request = ModelRequest {
-            model: model.clone(),
-            messages,
-            tools: Vec::new(),
-            session_id: provider_state.session_id,
-            thinking_level: agent.thinking_level,
-        };
+        let (model, request) = self
+            .build_compaction_request(cid, input.instructions, to_summarize)
+            .await?;
         let response = match self.provider.complete(&request).await {
             Ok(resp) => resp,
             Err(ModelProviderError::Retryable { detail })
                 if attempt <= self.settings.retry.max_retries =>
             {
                 return self
-                    .schedule_compaction_retry(cid, tid, tail, first_kept, attempt, detail, runtime)
+                    .schedule_compaction_retry(
+                        cid,
+                        tid,
+                        CompactionRetryRequest {
+                            tail,
+                            first_kept,
+                            attempt,
+                            detail,
+                        },
+                        runtime,
+                    )
                     .await;
             }
             Err(err) => {

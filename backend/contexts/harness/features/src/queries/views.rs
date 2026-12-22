@@ -44,6 +44,20 @@ fn derive_blocked_reason(
     if handler.version() < task.version {
         return Some(TaskBlockedReason::TaskTooOld);
     }
+    if handler.version() > task.version {
+        let Ok(env) = TaskEnvelopeData::from_record(task) else {
+            return Some(TaskBlockedReason::MigrationFailed);
+        };
+        let Some(cp) = env.state.checkpoint().cloned() else {
+            return Some(TaskBlockedReason::MigrationFailed);
+        };
+        if handler
+            .migrate(task.input.clone(), cp, task.version)
+            .is_err()
+        {
+            return Some(TaskBlockedReason::MigrationFailed);
+        }
+    }
     None
 }
 

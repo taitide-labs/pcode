@@ -19,8 +19,8 @@ use crate::doc_ops::read_doc_typed;
 use crate::tasks::hook_ctx::ScopedTaskContext;
 
 use self::execute::{
-    ToolResultPayload, commit_tool_result, execute_committed_intent, update_slot_status_in_tx,
-    validate_arguments_against_schema,
+    CommittedToolIntent, ToolResultPayload, commit_tool_result, execute_committed_intent,
+    update_slot_status_in_tx, validate_arguments_against_schema,
 };
 use self::gate::{GateEvaluation, evaluate_before_tool_gates};
 
@@ -315,11 +315,13 @@ impl TaskHandler for ToolTaskHandler {
                     execute_committed_intent(
                         self,
                         task,
-                        tool,
-                        arguments,
-                        intent_safe,
-                        saved_wake.or_else(|| wake.cloned()),
-                        inner_cp,
+                        CommittedToolIntent {
+                            tool_name: tool,
+                            args: arguments,
+                            intent_safe,
+                            wake: saved_wake.or_else(|| wake.cloned()),
+                            checkpoint: inner_cp,
+                        },
                         runtime,
                     )
                     .await

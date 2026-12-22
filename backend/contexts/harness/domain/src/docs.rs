@@ -6,24 +6,27 @@ use pcode_harness_session::{
 use serde_json::json;
 use std::sync::Arc;
 
-pub const DOC_AGENT: &str = "pcode.agent";
-pub const DOC_LIVE: &str = "pcode.live";
-pub const DOC_INBOX: &str = "pcode.inbox";
-pub const DOC_PROVIDER: &str = "pcode.provider";
-pub const DOC_USAGE: &str = "pcode.usage";
+pub const RESERVED_SYS_PREFIX: &str = "sys.";
 
-pub const TASK_GENERATION: &str = "pcode.generation";
-pub const TASK_TOOL: &str = "pcode.tool";
-pub const TASK_COMPACTION: &str = "pcode.compaction";
+pub const DOC_AGENT: &str = "sys.agent";
+pub const DOC_LIVE: &str = "sys.live";
+pub const DOC_INBOX: &str = "sys.inbox";
+pub const DOC_PROVIDER: &str = "sys.provider";
+pub const DOC_USAGE: &str = "sys.usage";
+pub const DOC_NESTED_CALL: &str = "sys.tool.nested-call";
 
-pub const ENTRY_USER: &str = "pcode.user";
-pub const ENTRY_ASSISTANT: &str = "pcode.assistant";
-pub const ENTRY_TOOL_RESULT: &str = "pcode.tool-result";
-pub const ENTRY_SYSTEM: &str = "pcode.system";
-pub const ENTRY_COMPACTION: &str = "pcode.compaction";
-pub const ENTRY_RESET: &str = "pcode.reset";
+pub const TASK_GENERATION: &str = "sys.generation";
+pub const TASK_TOOL: &str = "sys.tool";
+pub const TASK_COMPACTION: &str = "sys.compaction";
 
-pub const SIGNAL_SUBMISSION_SETTLED: &str = "pcode.submission-settled";
+pub const ENTRY_USER: &str = "sys.user";
+pub const ENTRY_ASSISTANT: &str = "sys.assistant";
+pub const ENTRY_TOOL_RESULT: &str = "sys.tool-result";
+pub const ENTRY_SYSTEM: &str = "sys.system";
+pub const ENTRY_COMPACTION: &str = "sys.compaction";
+pub const ENTRY_RESET: &str = "sys.reset";
+
+pub const SIGNAL_SUBMISSION_SETTLED: &str = "sys.submission-settled";
 
 fn json_obj(val: JsonValue) -> JsonObject {
     match val {

@@ -4,8 +4,8 @@ use pcode_extension::{
     ToolPark,
 };
 use pcode_harness_domain::{
-    DOC_AGENT, ENTRY_TOOL_RESULT, LiveState, ModelMessage, ToolCheckpoint, ToolSlotStatus,
-    ToolTaskInput, ToolTaskResult, live_doc_spec,
+    DOC_AGENT, DOC_NESTED_CALL, ENTRY_TOOL_RESULT, LiveState, ModelMessage, ToolCheckpoint,
+    ToolSlotStatus, ToolTaskInput, ToolTaskResult, live_doc_spec,
 };
 use pcode_harness_public::AgentState;
 use pcode_harness_session::{
@@ -264,20 +264,35 @@ fn interrupted_tool_payload(call_id: String, tool_name: String) -> ToolResultPay
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "committed intent execution carries task, tool name/args, replay safety, wake, and checkpoint"
-)]
+pub(super) struct CommittedToolIntent {
+    pub(super) tool_name: String,
+    pub(super) args: JsonObject,
+    pub(super) intent_safe: bool,
+    pub(super) wake: Option<WakeReason>,
+    pub(super) checkpoint: Option<JsonValue>,
+}
+
+struct NestedToolSettlement {
+    content: String,
+    details: Option<JsonValue>,
+    is_error: bool,
+    task_failed: bool,
+    diagnostics: Vec<JsonValue>,
+}
+
 pub(super) async fn execute_committed_intent(
     handler: &ToolTaskHandler,
     task: &TaskRecord,
-    tool_name: String,
-    args: JsonObject,
-    intent_safe: bool,
-    wake: Option<WakeReason>,
-    tool_cp: Option<JsonValue>,
+    intent: CommittedToolIntent,
     runtime: &TaskRuntime,
 ) -> Result<(), SessionError> {
+    let CommittedToolIntent {
+        tool_name,
+        args,
+        intent_safe,
+        wake,
+        checkpoint: tool_cp,
+    } = intent;
     let cid = task.conversation_id;
     let tid = task.id;
     let (nested, call_id) = parse_tool_call_meta(task)?;
@@ -340,35 +355,31 @@ pub(super) async fn execute_committed_intent(
                     task,
                     &tool,
                     &args,
-                    truncated,
-                    details,
-                    is_error,
-                    threw_err,
-                    diagnostics,
+                    NestedToolSettlement {
+                        content: truncated,
+                        details,
+                        is_error,
+                        task_failed: threw_err,
+                        diagnostics,
+                    },
                     runtime,
                 )
                 .await;
             }
-            commit_tool_result(
-                handler,
-                task,
-                &resolved,
-                ToolResultPayload {
-                    call_id,
-                    tool_name,
-                    content: truncated,
-                    details,
-                    is_error,
-                    control,
-                    aborted: false,
-                    task_failed: threw_err,
-                    diagnostics,
-                    dropped_bytes,
-                    dropped_lines,
-                },
-                runtime,
-            )
-            .await
+            let payload = ToolResultPayload {
+                call_id,
+                tool_name,
+                content: truncated,
+                details,
+                is_error,
+                control,
+                aborted: false,
+                task_failed: threw_err,
+                diagnostics,
+                dropped_bytes,
+                dropped_lines,
+            };
+            commit_tool_result(handler, task, &resolved, payload, runtime).await
         }
         ToolExecutionOutput::Park(park) => {
             commit_tool_park(cid, tid, tool_name, args, park, runtime).await
@@ -376,21 +387,20 @@ pub(super) async fn execute_committed_intent(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "nested tool settlement carries task, tool, result payload, diagnostics, and runtime"
-)]
 async fn commit_nested_tool_result(
     task: &TaskRecord,
     tool: &Arc<dyn pcode_extension::ToolHandler>,
     args: &JsonObject,
-    content: String,
-    details: Option<JsonValue>,
-    is_error: bool,
-    task_failed: bool,
-    mut diagnostics: Vec<JsonValue>,
+    settlement: NestedToolSettlement,
     runtime: &TaskRuntime,
 ) -> Result<(), SessionError> {
+    let NestedToolSettlement {
+        content,
+        details,
+        is_error,
+        task_failed,
+        mut diagnostics,
+    } = settlement;
     let cid = task.conversation_id;
     let tid = task.id;
     let duration_ms = task.started_at.map(|s| runtime.now_ms().saturating_sub(s));
@@ -428,13 +438,13 @@ async fn commit_nested_tool_result(
             update_slot_status_in_tx(w, cid, tid, ToolSlotStatus::Done, None, false)?;
             if let (Some(ptid), Some(key)) = (parent_tid, nested_key) {
                 let addr = DocumentAddress {
-                    kind: "pcode.tool.nested-call".to_owned(),
+                    kind: DOC_NESTED_CALL.to_owned(),
                     scope: DocumentScopeKey::Task(ptid),
                     key: Some(key),
                 };
                 if let Some(doc_id) = w.find_doc_id(&addr)? {
                     let spec = pcode_harness_session::DocumentSpec {
-                        kind: "pcode.tool.nested-call".to_owned(),
+                        kind: DOC_NESTED_CALL.to_owned(),
                         version: 1,
                         scope_kind: pcode_harness_session::DocumentScopeKind::Task,
                         initial: JsonObject::new(),

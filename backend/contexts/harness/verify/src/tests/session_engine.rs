@@ -22,7 +22,7 @@ fn json_obj(val: &serde_json::Value) -> JsonObject {
 
 fn live_spec() -> DocumentSpec {
     DocumentSpec {
-        kind: "pcode.live".to_owned(),
+        kind: "sys.live".to_owned(),
         version: 1,
         scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Latest {
             fork: LatestForkPolicy::Initial,
@@ -34,7 +34,7 @@ fn live_spec() -> DocumentSpec {
 
 fn agent_spec() -> DocumentSpec {
     DocumentSpec {
-        kind: "pcode.agent".to_owned(),
+        kind: "sys.agent".to_owned(),
         version: 1,
         scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Rewindable {
             fork: RewindableForkPolicy::AsOf,
@@ -216,7 +216,7 @@ async fn atomic_commit_rollback_and_read_only_enforcement() {
                     let eid = w.append_entry(
                         cid,
                         EntryDraft {
-                            kind: "pcode.user".to_owned(),
+                            kind: "sys.user".to_owned(),
                             model: Some(vec![json!({"role":"user","content":"hello"})]),
                             data: None,
                             head: Some(EntryHead::SelfEntry),
@@ -290,7 +290,7 @@ async fn deferred_commit_is_visible_in_watch_before_storage_and_flushes_atomical
         assert!(setup.is_ok());
         if let Ok((cid, did)) = setup {
             let addr = DocumentAddress {
-                kind: "pcode.live".to_owned(),
+                kind: "sys.live".to_owned(),
                 scope: DocumentScopeKey::Conversation(cid),
                 key: None,
             };
@@ -492,7 +492,7 @@ async fn setup_parent_with_agent_doc(
                 let e1 = w.append_entry(
                     cid,
                     EntryDraft {
-                        kind: "pcode.user".to_owned(),
+                        kind: "sys.user".to_owned(),
                         model: Some(vec![json!({"role":"user","content":"u1"})]),
                         data: None,
                         head: None,
@@ -557,7 +557,7 @@ async fn fork_copies_as_of_rewindable_doc_over_sqlite_and_watch_reports_retireme
                 if let Ok(child_id) = forked {
                     let child_snap = session
                         .snapshot_doc(&DocumentAddress {
-                            kind: "pcode.agent".to_owned(),
+                            kind: "sys.agent".to_owned(),
                             scope: DocumentScopeKey::Conversation(child_id),
                             key: None,
                         })
@@ -569,7 +569,7 @@ async fn fork_copies_as_of_rewindable_doc_over_sqlite_and_watch_reports_retireme
                 }
 
                 let addr = DocumentAddress {
-                    kind: "pcode.agent".to_owned(),
+                    kind: "sys.agent".to_owned(),
                     scope: DocumentScopeKey::Conversation(parent_id),
                     key: None,
                 };
@@ -670,7 +670,7 @@ impl OracleState {
                     w.append_entry(
                         cid,
                         EntryDraft {
-                            kind: "pcode.user".to_owned(),
+                            kind: "sys.user".to_owned(),
                             model: Some(vec![json!({"role":"user","content":t})]),
                             data: None,
                             head: None,
@@ -779,7 +779,7 @@ async fn run_oracle_sequence(ops: Vec<OracleOp>) {
         cid,
         did,
         addr: DocumentAddress {
-            kind: "pcode.live".to_owned(),
+            kind: "sys.live".to_owned(),
             scope: DocumentScopeKey::Conversation(cid),
             key: None,
         },
@@ -837,7 +837,7 @@ async fn open_sqlite_live_doc_fixture() -> Result<
         })
         .await?;
     let addr = DocumentAddress {
-        kind: "pcode.live".to_owned(),
+        kind: "sys.live".to_owned(),
         scope: DocumentScopeKey::Conversation(cid),
         key: None,
     };
@@ -888,7 +888,7 @@ async fn regular_commit_read_touching_deferred_doc_flushes_before_regular_writes
                 w.append_entry(
                     cid,
                     EntryDraft {
-                        kind: "pcode.user".to_owned(),
+                        kind: "sys.user".to_owned(),
                         model: Some(vec![json!({"role":"user","content":"after"})]),
                         data: None,
                         head: None,

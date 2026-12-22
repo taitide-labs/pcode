@@ -154,7 +154,7 @@ impl ExtensionBundle for ReviewAndAuditExt {
 }
 
 #[tokio::test]
-async fn streaming_generation_publishes_deferred_deltas_on_pi_live() {
+async fn streaming_generation_publishes_deferred_deltas_on_sys_live() {
     let env = open_memory_env(HarnessSettings::default());
     env.provider.push_streaming_response(
         vec!["Hello".to_owned(), " ".to_owned(), "world".to_owned()],

@@ -203,7 +203,9 @@ async fn document_watch_coalesces_bursts_and_falls_back_to_replace_past_max_pend
         "burst updates on same leaf coalesce into 1 op"
     );
 
-    push_overflow_ops(&session, doc_id).await;
+    push_overflow_ops(&session, doc_id)
+        .await
+        .expect("push overflow ops");
     let overflow_frame = watch
         .try_next_frame()
         .expect("overflow frame available")
@@ -215,8 +217,10 @@ async fn document_watch_coalesces_bursts_and_falls_back_to_replace_past_max_pend
     );
 }
 
-#[expect(clippy::expect_used, reason = "test helper")]
-async fn push_overflow_ops(session: &Session, doc_id: pcode_harness_session::DocumentId) {
+async fn push_overflow_ops(
+    session: &Session,
+    doc_id: pcode_harness_session::DocumentId,
+) -> Result<(), SessionError> {
     let s = latest_spec("app.stream");
     session
         .commit(
@@ -237,7 +241,6 @@ async fn push_overflow_ops(session: &Session, doc_id: pcode_harness_session::Doc
             },
         )
         .await
-        .expect("push overflow ops");
 }
 
 #[tokio::test]
@@ -273,7 +276,7 @@ async fn fork_and_mutate_same_source_doc_in_same_tx_is_rejected() {
                 let eid = w.append_entry(
                     cid,
                     EntryDraft {
-                        kind: "pcode.user".to_owned(),
+                        kind: "sys.user".to_owned(),
                         model: None,
                         data: None,
                         head: None,

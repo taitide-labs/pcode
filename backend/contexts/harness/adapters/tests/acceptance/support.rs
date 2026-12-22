@@ -100,8 +100,8 @@ pub(crate) async fn read_live_state(harness: &Harness, cid: ConversationId) -> L
     let obj = view
         .docs
         .get(DOC_LIVE)
-        .expect("pcode.live document present in view");
-    serde_json::from_value(JsonValue::Object(obj.clone())).expect("decode pcode.live")
+        .expect("sys.live document present in view");
+    serde_json::from_value(JsonValue::Object(obj.clone())).expect("decode sys.live")
 }
 
 pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: ConversationId) {
@@ -124,7 +124,7 @@ pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: Conversati
 
     if let Some(live_obj) = view.docs.get(DOC_LIVE) {
         let live: LiveState = serde_json::from_value(JsonValue::Object(live_obj.clone()))
-            .expect("oracle: decode pcode.live");
+            .expect("oracle: decode sys.live");
         if let Some(run) = &live.run {
             let task = harness
                 .session()
@@ -133,7 +133,7 @@ pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: Conversati
                 .expect("oracle: get generation task");
             assert!(
                 task.is_some_and(|t| t.status != TaskStatus::Terminal),
-                "pcode.live.run references a missing or terminal generation task"
+                "sys.live.run references a missing or terminal generation task"
             );
         }
         for comp in &live.compactions {
@@ -144,7 +144,7 @@ pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: Conversati
                 .expect("oracle: get compaction task");
             assert!(
                 task.is_some_and(|t| t.status != TaskStatus::Terminal),
-                "pcode.live.compactions references a missing or terminal task"
+                "sys.live.compactions references a missing or terminal task"
             );
         }
     }
@@ -216,7 +216,6 @@ impl FaultInjectingStorage {
         self.refuse_commits.store(count, Ordering::SeqCst);
     }
 
-    #[expect(dead_code, reason = "used by fatal storage fault scenarios")]
     pub(crate) fn fail_next_commits_fatally(&self, count: usize) {
         self.fatal_commits.store(count, Ordering::SeqCst);
     }

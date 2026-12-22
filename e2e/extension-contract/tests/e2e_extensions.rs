@@ -105,7 +105,7 @@ async fn coding_tools_and_approval_gate_work_end_to_end() {
     let write_task = tasks
         .iter()
         .find(|t| {
-            t.kind == "pcode.tool"
+            t.kind == "sys.tool"
                 && t.status == TaskStatus::Sleeping
                 && t.input.get("callId").and_then(JsonValue::as_str) == Some("c-write")
         })
@@ -263,7 +263,7 @@ async fn composite_mcp_hidden_nested_tools_wrap_tool_and_deferred_tool_search_wo
     let batch_entry = entries
         .iter()
         .find(|e| {
-            e.kind == "pcode.tool-result"
+            e.kind == "sys.tool-result"
                 && e.model
                     .as_ref()
                     .and_then(|m| m.first())

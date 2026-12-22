@@ -1,13 +1,12 @@
 use pcode_delta::JsonValue;
 use pcode_extension::{HookContext, HookTaskRequest};
+use pcode_harness_domain::RESERVED_SYS_PREFIX;
 use pcode_harness_session::{
     ConversationId, EntryId, SessionError, TaskCreateOptions, TaskId, TaskOutcome, TaskOwnership,
     WriteTx,
 };
 
-use crate::TaskRegistry;
-
-use crate::ResolvedAgent;
+use crate::{ResolvedAgent, TaskRegistry};
 
 pub(super) fn create_hook_child_tasks(
     w: &mut WriteTx<'_>,
@@ -18,7 +17,7 @@ pub(super) fn create_hook_child_tasks(
 ) -> Result<Vec<TaskId>, SessionError> {
     let mut spawned = Vec::new();
     for req in requests {
-        if req.kind.starts_with("pcode.") {
+        if req.kind.starts_with(RESERVED_SYS_PREFIX) {
             continue;
         }
         let Some((_gen, handler)) = task_registry.resolve(&req.kind) else {

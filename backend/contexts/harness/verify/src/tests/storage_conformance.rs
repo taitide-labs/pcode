@@ -99,7 +99,7 @@ fn assert_entries_and_cursor_scans(storage: &dyn Storage) {
     let e1 = EntryRecord {
         id: id_entry(1),
         conversation_id: ROOT_CONVERSATION_ID,
-        kind: "pcode.user".to_owned(),
+        kind: "sys.user".to_owned(),
         model: Some(vec![json!({"role": "user", "content": "hi"})]),
         data: None,
         head: None,
@@ -109,7 +109,7 @@ fn assert_entries_and_cursor_scans(storage: &dyn Storage) {
     let e2 = EntryRecord {
         id: id_entry(2),
         conversation_id: ROOT_CONVERSATION_ID,
-        kind: "pcode.assistant".to_owned(),
+        kind: "sys.assistant".to_owned(),
         model: Some(vec![json!({"role": "assistant", "content": "hello"})]),
         data: None,
         head: None,
@@ -119,7 +119,7 @@ fn assert_entries_and_cursor_scans(storage: &dyn Storage) {
     let e3 = EntryRecord {
         id: id_entry(3),
         conversation_id: ROOT_CONVERSATION_ID,
-        kind: "pcode.user".to_owned(),
+        kind: "sys.user".to_owned(),
         model: Some(vec![json!({"role": "user", "content": "next"})]),
         data: None,
         head: None,
@@ -190,7 +190,7 @@ fn assert_documents_delta_and_as_of_copy(storage: &dyn Storage) -> Option<Seq> {
     };
     let doc_create = DocumentCreate {
         id: id_doc(1),
-        kind: "pcode.agent".to_owned(),
+        kind: "sys.agent".to_owned(),
         key: None,
         scope: rewind_scope,
     };
@@ -259,7 +259,7 @@ fn assert_documents_copy_retire_and_reincarnate(storage: &dyn Storage, seq1: Seq
     };
     let copy_create = DocumentCreate {
         id: id_doc(2),
-        kind: "pcode.agent".to_owned(),
+        kind: "sys.agent".to_owned(),
         key: None,
         scope: DocumentScope::Conversation {
             conversation_id: id_conv(2),
@@ -304,7 +304,7 @@ fn assert_documents_copy_retire_and_reincarnate(storage: &dyn Storage, seq1: Seq
 
     let reincarnate = DocumentCreate {
         id: id_doc(3),
-        kind: "pcode.agent".to_owned(),
+        kind: "sys.agent".to_owned(),
         key: None,
         scope: DocumentScope::Conversation {
             conversation_id: ROOT_CONVERSATION_ID,
@@ -324,7 +324,7 @@ fn assert_documents_copy_retire_and_reincarnate(storage: &dyn Storage, seq1: Seq
         }]],
     );
     let addr = DocumentAddress {
-        kind: "pcode.agent".to_owned(),
+        kind: "sys.agent".to_owned(),
         scope: DocumentScopeKey::Conversation(ROOT_CONVERSATION_ID),
         key: None,
     };
@@ -336,7 +336,7 @@ fn assert_documents_copy_retire_and_reincarnate(storage: &dyn Storage, seq1: Seq
         storage.query_documents(&DocumentQuery {
             scope: DocumentScopeKey::Conversation(ROOT_CONVERSATION_ID),
             at: DocumentPoint::Current,
-            kind: Some("pcode.agent".to_owned()),
+            kind: Some("sys.agent".to_owned()),
         }),
         Ok(ref items) if items.len() == 1
     ));
@@ -346,7 +346,7 @@ fn assert_tasks_submissions_and_counters(storage: &dyn Storage) {
     let task = TaskRecord {
         id: id_task(1),
         conversation_id: ROOT_CONVERSATION_ID,
-        kind: "pcode.generation".to_owned(),
+        kind: "sys.generation".to_owned(),
         version: 3,
         input: json!({}),
         status: TaskStatus::Pending,

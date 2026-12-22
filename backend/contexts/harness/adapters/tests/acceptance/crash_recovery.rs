@@ -271,3 +271,94 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
 
     let _cleanup = std::fs::remove_file(&db_path);
 }
+
+#[tokio::test]
+async fn fatal_storage_error_poisons_harness_and_reopen_recovers_cleanly() {
+    let mem = Arc::new(MemoryStorage::new());
+    let faulty = Arc::new(FaultInjectingStorage::new(
+        Arc::clone(&mem) as Arc<dyn Storage>
+    ));
+    let clock: Arc<dyn Clock> = Arc::new(SimClock::new(40_000));
+    let provider: Arc<dyn ModelProvider> = Arc::new(FakeModelProvider::new());
+    let harness = Harness::open(
+        Arc::clone(&faulty) as Arc<dyn Storage>,
+        Arc::clone(&clock),
+        provider,
+        HarnessSettings::default(),
+    )
+    .expect("open harness");
+
+    let cid = harness
+        .create_conversation(ConversationOwnership::Ownerless, None)
+        .await
+        .expect("create conversation");
+
+    faulty.fail_next_commits_fatally(1);
+    let err = harness
+        .submit(
+            cid,
+            input_draft("boom", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect_err("fatal storage error must reject submit");
+    assert!(
+        matches!(
+            err,
+            pcode_harness_domain::HarnessError::Session(
+                pcode_harness_session::SessionError::Storage(_)
+            )
+        ),
+        "expected storage error, got {err:?}"
+    );
+    assert!(
+        harness.session().is_failed(),
+        "fatal storage error must permanently poison the session"
+    );
+
+    let after_poison = harness
+        .submit(
+            cid,
+            input_draft(
+                "after-poison",
+                None,
+                WhenBusy::FollowUp,
+                OnAbortPolicy::Withdraw,
+            ),
+        )
+        .await
+        .expect_err("poisoned harness must reject subsequent writes");
+    assert!(
+        matches!(
+            after_poison,
+            pcode_harness_domain::HarnessError::Session(
+                pcode_harness_session::SessionError::SessionFailed
+            )
+        ),
+        "expected SessionFailed after poison, got {after_poison:?}"
+    );
+
+    let provider2 = Arc::new(FakeModelProvider::new());
+    provider2.push_response(Ok(text_response("recovered after fatal error")));
+    let reopened = Harness::open(
+        mem as Arc<dyn Storage>,
+        clock,
+        provider2,
+        HarnessSettings::default(),
+    )
+    .expect("reopen healthy harness on underlying storage");
+    reopened.reconcile_on_open().await.expect("reconcile");
+    let _ = reopened
+        .submit(
+            cid,
+            input_draft("retry", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit on reopened harness");
+    reopened.run_until_idle().await.expect("run after reopen");
+    let ctx = reopened.context(cid, None).await.expect("derive context");
+    assert!(ctx.messages.iter().any(|m| {
+        m.get("content").and_then(pcode_delta::JsonValue::as_str)
+            == Some("recovered after fatal error")
+    }));
+    assert_harness_invariants(&reopened, cid).await;
+}

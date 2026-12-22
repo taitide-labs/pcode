@@ -3,6 +3,7 @@ use pcode_extension::{
     ExtensionBundle, ExtensionHooks, ExtensionNamespace, ExtensionTaskHandler, ExtensionTaskStep,
     PromptSectionHandler, ToolCaller, ToolHandler,
 };
+use pcode_harness_domain::RESERVED_SYS_PREFIX;
 use pcode_harness_public::{AgentState, HarnessSettings};
 use pcode_harness_session::{
     BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskRecord, WakeReason,
@@ -191,8 +192,11 @@ impl ExtensionRegistry {
 
     pub fn register(&self, bundle: Arc<dyn ExtensionBundle>) {
         let meta = bundle.metadata();
+        if meta.name.starts_with(RESERVED_SYS_PREFIX) {
+            return;
+        }
         for ext_task in bundle.tasks() {
-            if !ext_task.kind().starts_with("pcode.") {
+            if !ext_task.kind().starts_with(RESERVED_SYS_PREFIX) {
                 self.task_registry.register(Arc::new(ExtensionTaskAdapter {
                     inner: ext_task,
                     session: self.session.clone(),

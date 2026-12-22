@@ -10,22 +10,38 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[expect(clippy::expect_used, reason = "test fixture helper")]
 fn make_task(
     id: u64,
     owner: Option<u64>,
     abort_requested: bool,
     abort_reason: Option<AbortReason>,
-) -> TaskRecord {
+) -> Result<TaskRecord, pcode_harness_session::SessionError> {
+    let task_id =
+        TaskId::new(id).ok_or_else(|| pcode_harness_session::SessionError::InvalidTaskState {
+            detail: format!("invalid task id {id}"),
+        })?;
+    let conversation_id = ConversationId::new(1).ok_or_else(|| {
+        pcode_harness_session::SessionError::InvalidTaskState {
+            detail: "invalid conversation id".to_owned(),
+        }
+    })?;
+    let owner_task_id = match owner {
+        Some(o) => Some(TaskId::new(o).ok_or_else(|| {
+            pcode_harness_session::SessionError::InvalidTaskState {
+                detail: format!("invalid owner id {o}"),
+            }
+        })?),
+        None => None,
+    };
     let mut rec = TaskRecord {
-        id: TaskId::new(id).expect("tid"),
-        conversation_id: ConversationId::new(1).expect("cid"),
+        id: task_id,
+        conversation_id,
         kind: "ext.demo".to_owned(),
         version: 1,
         input: json!({}),
         status: TaskStatus::Pending,
         state_data: json!(null),
-        owner_task_id: owner.map(|o| TaskId::new(o).expect("owner")),
+        owner_task_id,
         background: false,
         abort_requested,
         restarts: 0,
@@ -41,15 +57,15 @@ fn make_task(
         abort_reason,
         abandon_on_restart: false,
     };
-    env.write_into(&mut rec).expect("encode envelope");
-    rec
+    env.write_into(&mut rec)?;
+    Ok(rec)
 }
 
 #[test]
 fn cascade_abort_inherits_reason_from_nearest_cancelling_ancestor() {
-    let top = make_task(1, None, true, None);
-    let mid = make_task(2, Some(1), true, Some(AbortReason::Restart));
-    let leaf = make_task(3, Some(2), false, None);
+    let top = make_task(1, None, true, None).expect("make top");
+    let mid = make_task(2, Some(1), true, Some(AbortReason::Restart)).expect("make mid");
+    let leaf = make_task(3, Some(2), false, None).expect("make leaf");
 
     let marks = derive_cascade_marks(&[top, mid, leaf], &[]);
     assert_eq!(
@@ -92,7 +108,7 @@ fn baseline_system_hoist_is_blocked_even_when_earlier_system_message_was_omitted
     let e3 = EntryRecord {
         id: EntryId::new(3).expect("e3"),
         conversation_id: cid,
-        kind: "pcode.user".to_owned(),
+        kind: "sys.user".to_owned(),
         model: Some(vec![json!({ "role": "user", "content": "hello" })]),
         data: None,
         head: None,
@@ -102,7 +118,7 @@ fn baseline_system_hoist_is_blocked_even_when_earlier_system_message_was_omitted
     let e4 = EntryRecord {
         id: EntryId::new(4).expect("e4"),
         conversation_id: cid,
-        kind: "pcode.assistant".to_owned(),
+        kind: "sys.assistant".to_owned(),
         model: Some(vec![json!({ "role": "assistant", "content": "hi" })]),
         data: None,
         head: None,
@@ -112,7 +128,7 @@ fn baseline_system_hoist_is_blocked_even_when_earlier_system_message_was_omitted
     let e5 = EntryRecord {
         id: EntryId::new(5).expect("e5"),
         conversation_id: cid,
-        kind: "pcode.system".to_owned(),
+        kind: "sys.system".to_owned(),
         model: Some(vec![
             json!({ "role": "system", "content": "later pcode.system" }),
         ]),
@@ -152,7 +168,7 @@ async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_too
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let tool_owner = w.create_task(
-                    "pcode.tool",
+                    "sys.tool",
                     5,
                     json!({}),
                     json!({ "phase": "parked" }),
@@ -228,7 +244,7 @@ async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_too
         .expect("exempt exists");
     assert!(
         !exempt_after_pass.abort_requested,
-        "child owned by pcode.tool in parked phase must be exempt from abandon_on_restart"
+        "child owned by sys.tool in parked phase must be exempt from abandon_on_restart"
     );
 }
 

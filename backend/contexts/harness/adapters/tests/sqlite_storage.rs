@@ -11,9 +11,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-#[expect(clippy::expect_used, reason = "test fixture helper")]
-fn open_sqlite_session(path: &Path, now_ms: u64) -> Session {
-    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_file(path).expect("open sqlite"));
+fn open_sqlite_session(
+    path: &Path,
+    now_ms: u64,
+) -> Result<Session, pcode_harness_session::SessionError> {
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_file(path)?);
     Session::open(
         storage,
         SessionOptions {
@@ -23,7 +25,6 @@ fn open_sqlite_session(path: &Path, now_ms: u64) -> Session {
             default_persist_within_ms: 500,
         },
     )
-    .expect("open session")
 }
 
 #[tokio::test]
@@ -35,7 +36,7 @@ async fn sqlite_session_allocates_globally_unique_monotonic_ids_across_reopens()
     let _removed = std::fs::remove_file(&db_path);
 
     let first_batch_ids = {
-        let session = open_sqlite_session(&db_path, 1_000);
+        let session = open_sqlite_session(&db_path, 1_000).expect("open sqlite session");
         let spec = DocumentSpec {
             kind: "app.meta".to_owned(),
             version: 1,
@@ -52,7 +53,7 @@ async fn sqlite_session_allocates_globally_unique_monotonic_ids_across_reopens()
                     let eid = w.append_entry(
                         cid,
                         EntryDraft {
-                            kind: "pcode.user".to_owned(),
+                            kind: "sys.user".to_owned(),
                             model: None,
                             data: None,
                             head: None,
@@ -105,7 +106,7 @@ async fn sqlite_session_allocates_globally_unique_monotonic_ids_across_reopens()
     assert_eq!(unique.len(), first_batch_ids.len());
     assert!(first_batch_ids.windows(2).all(|w| w.first() < w.get(1)));
 
-    let reopened = open_sqlite_session(&db_path, 2_000);
+    let reopened = open_sqlite_session(&db_path, 2_000).expect("reopen sqlite session");
     let next_cid = reopened
         .commit(CommitOptions::default(), async move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))

@@ -5,7 +5,8 @@ use pcode_extension::{
     ToolHandler,
 };
 use pcode_harness_domain::{
-    DOC_AGENT, LiveState, TASK_TOOL, ToolCheckpoint, ToolSlot, ToolSlotStatus, live_doc_spec,
+    DOC_AGENT, DOC_NESTED_CALL, LiveState, TASK_TOOL, ToolCheckpoint, ToolSlot, ToolSlotStatus,
+    live_doc_spec,
 };
 use pcode_harness_public::{
     AgentState, HarnessSettings, OnAbortPolicy, SubmissionNotify, SubmitDraft, WhenBusy, WhenIdle,
@@ -16,16 +17,13 @@ use pcode_harness_session::{
     SignalSpec, SignalState, SubmissionId, TaskCreateOptions, TaskId, TaskOutcome, TaskOwnership,
     WakeReason,
 };
-
-use crate::TaskRuntime;
 use serde_json::json;
 use std::sync::Arc;
 
+use crate::TaskRuntime;
 use crate::commands;
 use crate::doc_ops::{mutate_doc_in_tx, read_doc_typed};
 use crate::registry::ExtensionRegistry;
-
-const DOC_NESTED_CALL: &str = "pcode.tool.nested-call";
 const MAX_SUBJECT_JSON_LEN: usize = 1_024;
 
 fn nested_call_doc_spec() -> DocumentSpec {

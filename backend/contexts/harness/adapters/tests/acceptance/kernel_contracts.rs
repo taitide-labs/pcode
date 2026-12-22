@@ -26,8 +26,8 @@ use pcode_harness_public::{
     WhenBusy,
 };
 use pcode_harness_session::{
-    ConversationId, ConversationOwnership, DocumentAddress, DocumentScopeKey, EntryQuery,
-    EntryRecord, MemoryStorage, ScanOrder, Storage, SubmissionStatus, TaskEnvelopeData,
+    CommitOptions, ConversationId, ConversationOwnership, DocumentAddress, DocumentScopeKey,
+    EntryQuery, EntryRecord, MemoryStorage, ScanOrder, Storage, SubmissionStatus, TaskEnvelopeData,
     TaskEnvelopeState, TaskOutcome, TaskRecord, TaskStatus,
 };
 use serde_json::json;
@@ -332,8 +332,8 @@ async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
     let tool_entry = entries
         .iter()
         .find(|e| e.kind == ENTRY_TOOL_RESULT)
-        .expect("pcode.tool-result entry persisted");
-    assert_eq!(ENTRY_TOOL_RESULT, "pcode.tool-result");
+        .expect("sys.tool-result entry persisted");
+    assert_eq!(ENTRY_TOOL_RESULT, "sys.tool-result");
     let content = tool_entry
         .model
         .as_ref()
@@ -455,8 +455,7 @@ async fn schema_validation_truncation_and_thrown_error_outcome_work() {
     let boom_task = tasks
         .iter()
         .find(|t| {
-            t.kind == "pcode.tool"
-                && t.input.get("callId").and_then(JsonValue::as_str) == Some("c3")
+            t.kind == "sys.tool" && t.input.get("callId").and_then(JsonValue::as_str) == Some("c3")
         })
         .expect("boom task exists");
     let boom_env = TaskEnvelopeData::from_record(boom_task).expect("decode boom env");
@@ -973,4 +972,250 @@ async fn continue_drains_queued_inbox_and_read_only_mode_blocks_writes() {
         )
         .await;
     assert!(write_err.is_err());
+}
+
+#[tokio::test]
+async fn generation_reaches_max_turns_records_turn_limit_and_withdraws_queued_inputs() {
+    let env = open_memory_env(HarnessSettings {
+        default_max_turns: 1,
+        after_failed_run: pcode_harness_public::AfterFailedRunPolicy::Withdraw,
+        ..HarnessSettings::default()
+    });
+    env.harness.register_extension(safe_echo_bundle());
+    env.provider.push_response(Ok(single_tool_turn(
+        "c-limit",
+        "echo_safe",
+        &json!({"k": 1}),
+    )));
+
+    let cid = env
+        .harness
+        .create_conversation(ConversationOwnership::Ownerless, None)
+        .await
+        .expect("create conversation");
+    let first = env
+        .harness
+        .submit(
+            cid,
+            input_draft("loop", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit first");
+    let queued = env
+        .harness
+        .submit(
+            cid,
+            input_draft(
+                "queued follow-up",
+                None,
+                WhenBusy::FollowUp,
+                OnAbortPolicy::Withdraw,
+            ),
+        )
+        .await
+        .expect("submit queued follow-up");
+
+    env.harness.run_until_idle().await.expect("run until idle");
+
+    let first_rec = env
+        .harness
+        .session()
+        .get_submission(first.submission_id)
+        .await
+        .expect("get first")
+        .expect("first exists");
+    assert_eq!(first_rec.status, SubmissionStatus::Unanswered);
+    assert_eq!(
+        first_rec.data.get("reason").and_then(JsonValue::as_str),
+        Some("turn_limit")
+    );
+
+    let queued_rec = env
+        .harness
+        .session()
+        .get_submission(queued.submission_id)
+        .await
+        .expect("get queued")
+        .expect("queued exists");
+    assert_eq!(queued_rec.status, SubmissionStatus::Unanswered);
+    assert_eq!(
+        queued_rec.data.get("reason").and_then(JsonValue::as_str),
+        Some("run_failed")
+    );
+
+    let live = read_live_state(&env.harness, cid).await;
+    assert_eq!(
+        live.run_failure.as_ref().map(|f| f.reason),
+        Some(pcode_harness_public::RunFailureReason::TurnLimit)
+    );
+    assert_harness_invariants(&env.harness, cid).await;
+}
+
+#[tokio::test]
+async fn generation_final_text_answer_on_max_turns_boundary_settles_done() {
+    let env = open_memory_env(HarnessSettings {
+        default_max_turns: 1,
+        ..HarnessSettings::default()
+    });
+    env.provider
+        .push_response(Ok(text_response("direct answer")));
+
+    let cid = env
+        .harness
+        .create_conversation(ConversationOwnership::Ownerless, None)
+        .await
+        .expect("create conversation");
+    let sub = env
+        .harness
+        .submit(
+            cid,
+            input_draft("ask", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit");
+    env.harness.run_until_idle().await.expect("run until idle");
+
+    let rec = env
+        .harness
+        .session()
+        .get_submission(sub.submission_id)
+        .await
+        .expect("get sub")
+        .expect("sub exists");
+    assert_eq!(rec.status, SubmissionStatus::Done);
+    let live = read_live_state(&env.harness, cid).await;
+    assert_eq!(live.run_failure, None);
+    assert_harness_invariants(&env.harness, cid).await;
+}
+
+#[tokio::test]
+async fn extension_registry_rejects_reserved_sys_namespace_for_bundles() {
+    let env = open_memory_env(HarnessSettings::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    env.harness.register_extension(Arc::new(SingleToolBundle {
+        name: "sys.rogue",
+        tool: Arc::new(ConfigurableTool {
+            desc: ToolDescriptor {
+                name: "rogue_tool".to_owned(),
+                description: "must be ignored".to_owned(),
+                replay_policy: ReplayPolicy::Safe,
+                ..ToolDescriptor::default()
+            },
+            calls: Arc::clone(&calls),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            mode: ToolMode::Echo,
+        }),
+        hooks: None,
+    }));
+
+    env.provider
+        .push_response(Ok(single_tool_turn("c-rogue", "rogue_tool", &json!({}))));
+    env.provider.push_response(Ok(text_response("done")));
+
+    let cid = env
+        .harness
+        .create_conversation(ConversationOwnership::Ownerless, None)
+        .await
+        .expect("create conversation");
+    let _ = env
+        .harness
+        .submit(
+            cid,
+            input_draft(
+                "try rogue",
+                None,
+                WhenBusy::FollowUp,
+                OnAbortPolicy::Withdraw,
+            ),
+        )
+        .await
+        .expect("submit");
+    env.harness.run_until_idle().await.expect("run until idle");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "bundle under reserved sys.* prefix must never be installed"
+    );
+    assert_harness_invariants(&env.harness, cid).await;
+}
+
+#[tokio::test]
+async fn task_owned_conversation_copies_owner_sys_agent_once_without_propagating_later_changes() {
+    let env = open_memory_env(HarnessSettings::default());
+    let parent_cid = env
+        .harness
+        .create_conversation(
+            ConversationOwnership::Ownerless,
+            Some(AgentState {
+                model: Some("model-parent-v1".to_owned()),
+                max_turns: Some(7),
+                ..AgentState::default()
+            }),
+        )
+        .await
+        .expect("create parent conversation");
+
+    let owner_tid = env
+        .harness
+        .session()
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(|w| {
+                w.create_task(
+                    "ext.owner",
+                    1,
+                    json!({}),
+                    json!({ "phase": "run" }),
+                    &pcode_harness_session::TaskCreateOptions {
+                        ownership: pcode_harness_session::TaskOwnership::Conversation,
+                        conversation_id: parent_cid,
+                        background: false,
+                        abandon_on_restart: false,
+                    },
+                )
+            })
+        })
+        .await
+        .expect("create owner task");
+
+    let child_cid = env
+        .harness
+        .create_conversation(
+            ConversationOwnership::Task(pcode_harness_session::ConversationOwner {
+                conversation_id: parent_cid,
+                task_id: owner_tid,
+            }),
+            None,
+        )
+        .await
+        .expect("create task-owned child conversation");
+
+    env.harness
+        .configure_agent(
+            parent_cid,
+            AgentState {
+                model: Some("model-parent-v2".to_owned()),
+                max_turns: Some(3),
+                ..AgentState::default()
+            },
+        )
+        .await
+        .expect("update parent agent");
+
+    let child_agent_doc = env
+        .harness
+        .session()
+        .snapshot_doc(&DocumentAddress {
+            kind: pcode_harness_domain::DOC_AGENT.to_owned(),
+            scope: DocumentScopeKey::Conversation(child_cid),
+            key: None,
+        })
+        .await
+        .expect("read child agent doc")
+        .expect("child agent doc exists");
+    let child_agent: AgentState =
+        serde_json::from_value(JsonValue::Object((*child_agent_doc).clone()))
+            .expect("decode child agent");
+    assert_eq!(child_agent.model.as_deref(), Some("model-parent-v1"));
+    assert_eq!(child_agent.max_turns, Some(7));
 }
