@@ -1,4 +1,4 @@
-use pcode_backend_core::{Clock, SimClock};
+use pcode_backend_core::SimClock;
 use pcode_delta::JsonObject;
 use pcode_harness_adapters::SqliteStorage;
 use pcode_harness_session::{
@@ -19,7 +19,7 @@ fn open_sqlite_session(
     Session::open(
         storage,
         SessionOptions {
-            clock: Arc::new(SimClock::new(now_ms)) as Arc<dyn Clock>,
+            clock: Arc::new(SimClock::new(now_ms)),
             read_only: false,
             document_retention_ms: 600_000,
             default_persist_within_ms: 500,

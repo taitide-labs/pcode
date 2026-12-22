@@ -1,4 +1,4 @@
-use pcode_backend_core::{Clock, SimClock};
+use pcode_backend_core::SimClock;
 use pcode_harness_domain::{derive_cascade_marks, derive_context};
 use pcode_harness_features::{SchedulerOptions, TaskRegistry, TaskScheduler};
 use pcode_harness_session::{
@@ -155,7 +155,7 @@ async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_too
     let session = Session::open(
         Arc::new(MemoryStorage::new()),
         SessionOptions {
-            clock: clock as Arc<dyn Clock>,
+            clock,
             read_only: false,
             document_retention_ms: 600_000,
             default_persist_within_ms: 500,
@@ -254,7 +254,7 @@ async fn abort_task_resets_restart_count_so_abort_handler_can_clean_up() {
     let session = Session::open(
         Arc::new(MemoryStorage::new()),
         SessionOptions {
-            clock: clock as Arc<dyn Clock>,
+            clock,
             read_only: false,
             document_retention_ms: 600_000,
             default_persist_within_ms: 500,

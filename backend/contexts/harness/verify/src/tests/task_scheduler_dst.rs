@@ -35,7 +35,7 @@ fn task_doc_spec() -> DocumentSpec {
 }
 
 fn answer_signal_spec(version: u32) -> SignalSpec {
-    let migrate = if version > 1 {
+    let migrate: Option<pcode_harness_session::SignalMigrateFn> = if version > 1 {
         Some(Arc::new(|val: JsonValue, _from: u32| {
             let text = val
                 .get("msg")
@@ -43,7 +43,7 @@ fn answer_signal_spec(version: u32) -> SignalSpec {
                 .unwrap_or("")
                 .to_owned();
             Ok(json!({ "text": text }))
-        }) as pcode_harness_session::SignalMigrateFn)
+        }))
     } else {
         None
     };

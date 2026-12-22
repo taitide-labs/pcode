@@ -1,4 +1,4 @@
-use pcode_backend_core::{Clock, SimClock};
+use pcode_backend_core::SimClock;
 use pcode_harness_session::{
     CommitOptions, CommitOutcome, ConversationId, ConversationOwnership, ConversationQuery,
     ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, EntryId,
@@ -159,7 +159,7 @@ impl Storage for ScriptedCommitStorage {
 
 fn opts(clock: Arc<SimClock>) -> SessionOptions {
     SessionOptions {
-        clock: clock as Arc<dyn Clock>,
+        clock,
         read_only: false,
         document_retention_ms: 600_000,
         default_persist_within_ms: 500,
