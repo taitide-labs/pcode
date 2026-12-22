@@ -1,58 +1,59 @@
 kind: BoundedContext
 context: Harness
-alias: 代理执行编排
-subdomain: AgentOrchestration
-responsibility: 基于 Session 引擎编排 Agent 对话运行：提交准入、收件箱边界、上下文规约、三内置任务、扩展注册与零重放视图。
+alias: 持久代理编排
+responsibility: 以单写原子提交线为基础，编排持久代理会话、结构化并发任务、收件箱落位、扩展流水线、三内置任务与增量只读视图。
 
 glossary:
-  Harness: "代理执行编排器; 驱动 Agent 持久化运行、协调内置任务与扩展解析的上下文入口。"
-  Agent: "会话代理配置; 持久化在 pcode.agent 文档中的按名配置（模型、思考等级、扩展、工具、指令与目录）。"
-  Submission: "提交请求; 向会话投递的 Input、Write 或 Continue 持久记录，支持外部等待结案。"
-  RequestId: "幂等请求标识; 会话作用域去重键，重复提交必返回既有 Submission。"
-  Inbox: "会话收件箱; 持久化在 pcode.inbox 文档中的有序排队项（Steer、FollowUp、Write）。"
+  Harness: "代理编排运行时; 统一承载内部提交线、并发调度、收件箱、扩展注册与增量视图的上下文入口。"
+  Seq: "单调提交序号; 随每次逻辑提交严格递增的边界编号，决定历史版本与分叉切点。"
+  Conversation: "会话记录; 承载不可变条目序列，并固化互不干扰的历史分叉边与运行所有权边。"
+  Entry: "不可变条目; 写入后永不删改或复用 ID 的转录记录，可携带逻辑截断头或上下文覆写。"
+  Head: "逻辑截断头; 条目上指向新活跃起点的指针，用于非破坏逻辑截断上下文。"
+  ContextEdit: "上下文覆写; 追加式声明对历史目标条目的 Omit 或 Replace。"
+  Document: "状态文档; 挂接于会话、对话或任务作用域的严格 JSON 文档，以 Base 与增量 Op 持久化。"
+  Task: "持久任务; 按检查点驱动推进的六态有限状态机，重启后自最后已提交检查点恢复。"
+  Memo: "任务备忘; 活任务内先写者胜的小型持久键值区，随进入 Completing 或 Terminal 清空。"
+  Signal: "结构化信号; 持久化在活任务 Memo 键 sys.signal.<name>/<key> 上的版本化 JSON 事实，遵循单键单等。"
+  Submission: "提交记录; 携带会话内幂等 RequestId 的外部请求持久账本，终态为 Done 或 Unanswered。"
+  OwnershipTree: "运行所有权树; 由任务与其受控子会话、非后台子任务构成的活跃并发拓扑。"
+  JoinPolicy: "等待汇合策略; 任务等待多个目标任务终结的规则（FailFast、AllSettled、Any）。"
+  Wake: "宿主唤醒状态; 汇总当前活跃工作状态与最早休眠截止时间的只读投影。"
+  Agent: "代理配置; 持久化于 sys.agent 文档的会话配置（模型、思考等级、扩展选集、工具可见性与压缩策略）。"
+  Inbox: "会话收件箱; 持久化于 sys.inbox 文档的有序排队项（Steer、FollowUp、Write）。"
   Boundary: "落位边界; 空闲准入、工具回合间或运行结束时决定排队项落位转录的原子规则。"
-  Run: "代理运行; 从准入输入到最终答复及 afterRun 收尾排空的完整繁忙执行周期。"
+  Run: "代理运行; 从准入输入到最终答复及 after_run 收尾排空的繁忙执行周期。"
   Turn: "推理回合; 单次模型响应及其关联的一轮工具调用。"
-  SystemPrompt: "段落差量系统提示; 以 pcode.system 条目记录具名段落与工具增删补丁。"
-  Generation: "内置推理任务（pcode.generation）; 派生上下文、请求或轮询模型、分类响应并驱动工具回合。"
-  ToolCall: "内置工具任务（pcode.tool）; 执行参数校验、审批门禁、意图落盘、工具调用或挂起及结果写回。"
-  ToolRound: "工具执行轮次; 单次模型响应发出的一组并行或串行工具调用。"
-  ReplayPolicy: "工具重放策略; 显式声明工具为 Safe（崩溃可重跑）或 Unsafe（默认，崩溃报 interrupted）。"
-  ToolPark: "工具零进程挂起; 将工具或门禁挂起在 Sleeping 或 Waiting 状态并释放运行句柄。"
-  ToolGate: "工具审批门禁; 由 beforeTool 钩子构成的策略拦截点，唤醒或重载后必重入校验。"
-  Compaction: "内置压缩任务（pcode.compaction）; 选取旧前缀范围摘要，以带 head 的条目逻辑截断上下文。"
-  Extension: "扩展包; 按名称注册的工具、系统提示段、钩子与自定义任务集合。"
-  ExtensionRegistry: "扩展注册表; 按名称解析扩展的可热重载目录，更新仅作用于新工作。"
-  ConversationView: "会话滑动窗口视图; 零重放 CQRS 只读视图，单次返回可见窗口、pcode.live 与 pcode.inbox。"
-  TaskGraph: "任务图只读视图; 展示所有权树、挂起状态与宿主 Wake 闹钟的只读投影。"
+  SystemPrompt: "段落差量系统提示; 以 sys.system 条目记录具名段落与模型工具声明补丁。"
+  Generation: "内置推理任务（sys.generation）; 派生上下文、请求或轮询模型、分类响应并驱动工具回合。"
+  ToolCall: "内置工具任务（sys.tool）; 经 Call、Execute、Parked 三阶段执行参数校验、门禁、意图落盘、工具调用与结果写回。"
+  ReplayPolicy: "工具重放策略; 声明工具崩溃恢复语义为 Safe 或 Unsafe（默认）。"
+  ToolGate: "工具审批门禁; 由 before_tool 钩子构成的拦截链，每次唤醒或注册表重载后必重跑。"
+  Compaction: "内置压缩任务（sys.compaction）; 选取安全切点生成旧前缀摘要，以带 head 的 sys.compaction 条目逻辑截断上下文。"
+  Extension: "扩展包; 按 (name, version) 注册的工具、系统提示段、装饰器、钩子与自定义任务集合。"
+  ExtensionRegistry: "扩展注册表; 按名称原子校验并原地热重载扩展的目录。"
+  ConversationView: "会话滑动窗口视图; 零重放只读投影，返回可见条目窗口、历史前导计数与内置会话文档。"
+  TaskGraph: "任务图视图; 投影全部活任务、受控子会话、阻塞原因与宿主 Wake 的只读视图。"
 
 invariants:
-  - id: INV-01
-    name: idempotent_admission
-    rule: "同一会话内重复 RequestId 绝不创建第二条 Submission 或重复入队。"
-  - id: INV-02
-    name: display_only_write_ordering
-    rule: "纯展示写入即时落盘结案，除非队列前方存在未落位的 reset。"
-  - id: INV-03
-    name: unsafe_tool_default
-    rule: "未声明 ReplayPolicy::Safe 的工具在意图落盘后崩溃必报 interrupted，严禁静默重跑。"
-  - id: INV-04
-    name: gate_reentry_on_wake
-    rule: "挂起在 ToolGate 的调用在每次唤醒或重启后必须重跑门禁校验。"
-  - id: INV-05
-    name: non_destructive_compaction
-    rule: "重置与压缩只能通过追加带 head 的条目逻辑截断，严禁物理删改既有 Entry。"
-  - id: INV-06
-    name: stable_prompt_cache
-    rule: "系统提示段与工具声明内容未实质变化时不得追加 pcode.system 条目。"
-  - id: INV-07
-    name: stale_summary_rejection
-    rule: "并发压缩摘要落位时若 head 早于当前活跃范围，必须作为陈旧写入安全拒绝。"
-  - id: INV-08
-    name: zero_kernel_intrusion_extensions
-    rule: "具体编码工具、Subagent、审批策略、Plan Mode 与 Code Mode 必须仅通过扩展契约实现。"
+  atomic_commit: "单次提交跨 Conversation、Entry、Document、Task 与 Submission 全有或全无；回调错误零落盘、零发布且不毒化实例。"
+  line_order_and_poisoning: "常规提交仅在存储确认落盘后按提交线序发布；遇批次拒绝、未知存储错误或回执短缺时，必须先发布已落盘前缀再永久毒化实例。"
+  no_unpublished_observation: "事务回调首次触及未发布提交写入的键时，必须经 KeyTouchGate 等待该提交落盘并发布后继续。"
+  out_of_line_effects: "模型、工具、网络与进程副作用绝不在事务回调内执行，且写阶段禁止读取表行或泄漏文档草稿。"
+  deferred_commit_scope: "仅显式标记且仅修改既有 Latest+Initial 会话文档的提交可先于落盘被观察；暂存操作仅在常规提交通过全部校验并逻辑准入后摘除。"
+  immutable_entries_and_global_ids: "五类持久记录共享全局单调递增且永不复用的 ID；已提交 Entry 永久不可变且永不物理删改。"
+  structured_concurrency_closure: "存在普通活跃子工作的任务必须维持 Completing 直至排空；等待边与所有权边严禁成环；级联中止继承最近取消祖先原因。"
+  idempotent_admission: "同一会话内重复 RequestId 返回既有 Submission 而不二次入队；跨提交类型复用同一 RequestId 必须拒绝。"
+  display_only_write_ordering: "纯展示写在前序无未落位 reset 时即时落盘结案；队列前方存在未落位 reset 时排在 reset 之后。"
+  unsafe_tool_default: "缺省 ReplayPolicy 为 Unsafe；进入 Execute 意图后崩溃仅当意图记录与当前定义双 Safe 才重跑，否则写 interrupted 并以 Failed 级联中止子工作。"
+  gate_reentry_on_wake: "挂起在 before_tool 门禁的调用在每次休眠唤醒或注册表重载后必须从头重跑全链。"
+  non_destructive_compaction: "重置与压缩只能通过追加带 head 的条目逻辑截断，且压缩切点绝不切开 assistant 与其相邻 tool_result。"
+  stale_head_rejection: "压缩摘要与写提交若携带早于当前活跃起点的 head，必须在单次事务内安全拒绝为 stale，且仅在摘要真实落位时清除 compaction_failure。"
+  stable_prompt_cache: "系统提示段落与剥离应用元数据后的模型工具声明无实质变化时不得追加 sys.system 条目。"
+  restart_and_abandon_rules: "正常 close 排空在途调用且不增加重启计数；abandon_on_restart 延迟至首次调度 Pass 标记且豁免 Call 与 Parked 状态工具的 owner。"
+  zero_kernel_intrusion_extensions: "具体编码工具、审批策略、子代理、MCP 聚合、Code Mode 与延迟工具检索必须仅通过 contracts/extension 零侵入实现。"
 
 non_goals:
-  - "不在内核内置具体编码工具、沙箱实现、权限策略或模型 HTTP 客户端。"
-  - "不将全局跨会话应用状态塞入单个会话的持久文档。"
-  - "暂不内置 OpenTelemetry 风格遥测指标词表（优先以 onReport 9 类结构化故障报告与 observe 钩子兜底可观测性）。"
+  - "不在内核内置具体编码工具、沙箱、权限策略、媒体解码或模型 HTTP 客户端。"
+  - "不适配浏览器存储、无 Savepoint 云端存储变体或禁止后台定时器的短生命周期无状态运行时。"
+  - "不在提交线发布期执行外部同步回调，统一使用异步 Watch。"
+  - "不支持多写端离线 CRDT 合并或跨文档 SQL 翻译。"
