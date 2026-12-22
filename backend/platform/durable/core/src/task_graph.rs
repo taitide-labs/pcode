@@ -498,6 +498,21 @@ pub fn evaluate_wait_wakeup(
     }
 }
 
+fn is_wait_ready(on: &[TaskId], policy: JoinPolicy, by_id: &BTreeMap<TaskId, &TaskRecord>) -> bool {
+    let ended_count = on
+        .iter()
+        .filter(|id| {
+            by_id
+                .get(id)
+                .is_some_and(|t| t.status == TaskStatus::Terminal)
+        })
+        .count();
+    match policy {
+        JoinPolicy::Any => on.is_empty() || ended_count > 0,
+        JoinPolicy::AllSettled | JoinPolicy::FailFast => ended_count == on.len(),
+    }
+}
+
 #[must_use]
 pub fn compute_wake(
     tasks: &[TaskRecord],
@@ -506,6 +521,7 @@ pub fn compute_wake(
     now_ms: u64,
     reconcile_pending: bool,
 ) -> Wake {
+    let index = OwnershipIndex::build(tasks, conversations);
     let mut active = reconcile_pending;
     let mut earliest_at: Option<u64> = None;
 
@@ -514,7 +530,7 @@ pub fn compute_wake(
             continue;
         }
         if task.status == TaskStatus::Completing {
-            if !has_live_ordinary_owned_work(task.id, tasks, conversations) {
+            if index.traverse_from_task(task.id, false).is_empty() {
                 active = true;
             }
             continue;
@@ -523,7 +539,7 @@ pub fn compute_wake(
             continue;
         }
         if task.abort_requested {
-            if !has_live_ordinary_owned_work(task.id, tasks, conversations) {
+            if index.traverse_from_task(task.id, false).is_empty() {
                 active = true;
             }
             continue;
@@ -537,7 +553,7 @@ pub fn compute_wake(
                 active = true;
             }
             TaskEnvelopeState::Waiting { on, policy, .. } => {
-                if evaluate_wait_wakeup(on, *policy, tasks).is_some() {
+                if is_wait_ready(on, *policy, &index.by_id) {
                     active = true;
                 }
             }

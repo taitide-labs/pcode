@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{CommitOutcome, Seq, SessionError, StorageError, WatchEnd};
 
-use super::state::{EngineState, QueuedCommit, SessionInner};
+use super::state::{CloseListenerFn, EngineState, QueuedCommit, SessionInner};
 
 pub(super) fn ensure_flusher(inner: &Arc<SessionInner>) -> Result<(), SessionError> {
     let should_spawn = {
@@ -86,7 +86,7 @@ fn publish_single(state: &mut EngineState, item: QueuedCommit, seq: Seq) {
     let _sent = item.done_tx.send(Ok(()));
 }
 
-fn fail_remaining_queue(state: &mut EngineState, detail: String) {
+fn fail_remaining_queue(state: &mut EngineState, detail: String) -> Vec<CloseListenerFn> {
     state.mark_poisoned();
     state.flusher_running = false;
     state.in_flight_keys.clear();
@@ -97,7 +97,7 @@ fn fail_remaining_queue(state: &mut EngineState, detail: String) {
         let _sent = queued.done_tx.send(Err(SessionError::SessionFailed));
     }
     state.end_all_watchers(&WatchEnd::Failed { detail });
-    state.fire_close_listeners();
+    state.take_close_listeners()
 }
 
 fn handle_storage_outcome(
@@ -106,61 +106,69 @@ fn handle_storage_outcome(
     receipts: &[(usize, Seq)],
     outcome: CommitOutcome,
 ) -> bool {
-    let Ok(mut guard) = inner.state.lock() else {
-        return true;
-    };
+    let (poisoned, listeners) = {
+        let Ok(mut guard) = inner.state.lock() else {
+            return true;
+        };
 
-    let poisoned = match outcome {
-        CommitOutcome::Stored { stored } => {
-            let mut prefix_ok = true;
-            let mut poison_detail = None;
-            for (idx, item) in items.into_iter().enumerate() {
-                if prefix_ok
-                    && idx < stored
-                    && let Some(seq) = receipt_for(receipts, idx)
-                {
-                    publish_single(&mut guard, item, seq);
-                } else {
-                    prefix_ok = false;
-                    if poison_detail.is_none() {
-                        poison_detail = Some(format!(
-                            "storage reported stored={stored} but batch {idx} lacked a receipt"
-                        ));
+        let (poisoned, listeners) = match outcome {
+            CommitOutcome::Stored { stored } => {
+                let mut prefix_ok = true;
+                let mut poison_detail = None;
+                for (idx, item) in items.into_iter().enumerate() {
+                    if prefix_ok
+                        && idx < stored
+                        && let Some(seq) = receipt_for(receipts, idx)
+                    {
+                        publish_single(&mut guard, item, seq);
+                    } else {
+                        prefix_ok = false;
+                        if poison_detail.is_none() {
+                            poison_detail = Some(format!(
+                                "storage reported stored={stored} but batch {idx} lacked a receipt"
+                            ));
+                        }
+                        let _sent = item.done_tx.send(Err(SessionError::SessionFailed));
                     }
-                    let _sent = item.done_tx.send(Err(SessionError::SessionFailed));
                 }
-            }
-            if let Some(detail) = poison_detail {
-                fail_remaining_queue(&mut guard, detail);
-                true
-            } else {
-                false
-            }
-        }
-        CommitOutcome::Refused { stored, refused } => {
-            let mut prefix_ok = true;
-            for (idx, item) in items.into_iter().enumerate() {
-                if prefix_ok
-                    && idx < stored
-                    && let Some(seq) = receipt_for(receipts, idx)
-                {
-                    publish_single(&mut guard, item, seq);
-                } else if idx == stored {
-                    prefix_ok = false;
-                    let _sent = item
-                        .done_tx
-                        .send(Err(SessionError::Refused(refused.clone())));
+                if let Some(detail) = poison_detail {
+                    (true, fail_remaining_queue(&mut guard, detail))
                 } else {
-                    prefix_ok = false;
-                    let _sent = item.done_tx.send(Err(SessionError::SessionFailed));
+                    (false, Vec::new())
                 }
             }
-            fail_remaining_queue(&mut guard, format!("storage refused commit: {refused}"));
-            true
-        }
+            CommitOutcome::Refused { stored, refused } => {
+                let mut prefix_ok = true;
+                for (idx, item) in items.into_iter().enumerate() {
+                    if prefix_ok
+                        && idx < stored
+                        && let Some(seq) = receipt_for(receipts, idx)
+                    {
+                        publish_single(&mut guard, item, seq);
+                    } else if idx == stored {
+                        prefix_ok = false;
+                        let _sent = item
+                            .done_tx
+                            .send(Err(SessionError::Refused(refused.clone())));
+                    } else {
+                        prefix_ok = false;
+                        let _sent = item.done_tx.send(Err(SessionError::SessionFailed));
+                    }
+                }
+                (
+                    true,
+                    fail_remaining_queue(&mut guard, format!("storage refused commit: {refused}")),
+                )
+            }
+        };
+
+        guard.gate_notify.notify_waiters();
+        (poisoned, listeners)
     };
 
-    guard.gate_notify.notify_waiters();
+    for listener in listeners {
+        listener();
+    }
     poisoned
 }
 
@@ -170,20 +178,27 @@ fn handle_fatal_error(
     receipts: &[(usize, Seq)],
     storage_err: &StorageError,
 ) {
-    let Ok(mut guard) = inner.state.lock() else {
-        return;
-    };
-    let mut prefix_ok = true;
-    for (idx, item) in items.into_iter().enumerate() {
-        if prefix_ok && let Some(seq) = receipt_for(receipts, idx) {
-            publish_single(&mut guard, item, seq);
-        } else {
-            prefix_ok = false;
-            let _sent = item
-                .done_tx
-                .send(Err(SessionError::Storage(storage_err.clone())));
+    let listeners = {
+        let Ok(mut guard) = inner.state.lock() else {
+            return;
+        };
+        let mut prefix_ok = true;
+        for (idx, item) in items.into_iter().enumerate() {
+            if prefix_ok && let Some(seq) = receipt_for(receipts, idx) {
+                publish_single(&mut guard, item, seq);
+            } else {
+                prefix_ok = false;
+                let _sent = item
+                    .done_tx
+                    .send(Err(SessionError::Storage(storage_err.clone())));
+            }
         }
+        let listeners = fail_remaining_queue(&mut guard, storage_err.to_string());
+        guard.gate_notify.notify_waiters();
+        listeners
+    };
+
+    for listener in listeners {
+        listener();
     }
-    fail_remaining_queue(&mut guard, storage_err.to_string());
-    guard.gate_notify.notify_waiters();
 }

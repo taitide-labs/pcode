@@ -412,3 +412,8 @@ impl TaskScheduler {
         self.session.close().await
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TaskScheduler>();
+};

@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use crate::{
     ConversationDocPolicy, ConversationId, ConversationOwnership, ConversationParent,
     ConversationQuery, ConversationRecord, DocumentAddress, DocumentContent, DocumentCreate,
-    DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, DocumentScope, DocumentScopeKey,
-    DocumentScopeKind, DocumentSpec, EntryDraft, EntryHead, EntryId, EntryQuery, EntryRecord,
-    LatestForkPolicy, RewindableForkPolicy, ScanOrder, Seq, SessionError, StorageCounters,
-    StorageRefusal, StorageWrite, StoredDocument, SubmissionId, SubmissionRecord, TaskId,
-    TaskRecord, TouchKey, WatchFrame, visible_entries,
+    DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey, DocumentScopeKind,
+    DocumentSpec, EntryDraft, EntryHead, EntryId, EntryQuery, EntryRecord, LatestForkPolicy,
+    RewindableForkPolicy, ScanOrder, SessionError, StorageCounters, StorageRefusal, StorageWrite,
+    StoredDocument, SubmissionId, SubmissionRecord, TaskId, TaskRecord, TouchKey, WatchFrame,
+    visible_entries,
 };
 
 use super::state::{CachedDoc, DocWatchUpdate, SessionInner, StagedAction, StagedDocChange};
@@ -76,17 +76,19 @@ impl<'tx> ReadTx<'tx> {
         id: ConversationId,
     ) -> Result<Option<ConversationRecord>, SessionError> {
         self.inner.wait_for_key(&TouchKey::Conversation(id)).await?;
-        Ok(self.inner.storage.get_conversation(id)?)
+        self.inner
+            .run_storage(move |s| s.get_conversation(id))
+            .await
     }
 
     pub async fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>, SessionError> {
         self.inner.wait_for_key(&TouchKey::Entry(id)).await?;
-        Ok(self.inner.storage.get_entry(id)?)
+        self.inner.run_storage(move |s| s.get_entry(id)).await
     }
 
     pub async fn task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
         self.inner.wait_for_key(&TouchKey::Task(id)).await?;
-        Ok(self.inner.storage.get_task(id)?)
+        self.inner.run_storage(move |s| s.get_task(id)).await
     }
 
     pub async fn submission(
@@ -94,7 +96,7 @@ impl<'tx> ReadTx<'tx> {
         id: SubmissionId,
     ) -> Result<Option<SubmissionRecord>, SessionError> {
         self.inner.wait_for_key(&TouchKey::Submission(id)).await?;
-        Ok(self.inner.storage.get_submission(id)?)
+        self.inner.run_storage(move |s| s.get_submission(id)).await
     }
 
     pub async fn submission_by_request_id(
@@ -102,13 +104,13 @@ impl<'tx> ReadTx<'tx> {
         conversation_id: ConversationId,
         request_id: &str,
     ) -> Result<Option<SubmissionRecord>, SessionError> {
+        let req_owned = request_id.to_owned();
         self.inner
-            .wait_for_key(&TouchKey::RequestId(conversation_id, request_id.to_owned()))
+            .wait_for_key(&TouchKey::RequestId(conversation_id, req_owned.clone()))
             .await?;
-        Ok(self
-            .inner
-            .storage
-            .get_submission_by_request_id(conversation_id, request_id)?)
+        self.inner
+            .run_storage(move |s| s.get_submission_by_request_id(conversation_id, &req_owned))
+            .await
     }
 
     pub async fn find_doc(
@@ -127,10 +129,11 @@ impl<'tx> ReadTx<'tx> {
                 .and_then(|id| guard.deferred_docs.get(id))
                 .map(|d| (d.id, d.version, Arc::clone(&d.current_value)))
         };
+        let addr_owned = address.clone();
         let mut stored = self
             .inner
-            .storage
-            .find_document_by_address(address, DocumentPoint::Current)?;
+            .run_storage(move |s| s.find_document_by_address(&addr_owned, DocumentPoint::Current))
+            .await?;
         if let (Some(doc), Some((def_id, def_ver, def_val))) = (&mut stored, deferred_val)
             && doc.record.id == def_id
         {
@@ -259,7 +262,7 @@ fn doc_should_copy_on_fork(scope: &DocumentScope) -> Option<bool> {
 }
 
 impl WriteTx<'_> {
-    fn alloc_global_id(&mut self) -> u64 {
+    fn alloc_global_id(&mut self) -> Option<u64> {
         let max_existing = self
             .counters
             .last_conversation_id
@@ -267,40 +270,43 @@ impl WriteTx<'_> {
             .max(self.counters.last_task_id)
             .max(self.counters.last_submission_id)
             .max(self.counters.last_document_id);
-        let next = max_existing.saturating_add(1);
+        let next = max_existing.checked_add(1)?;
         self.counters.last_conversation_id = next;
         self.counters.last_entry_id = next;
         self.counters.last_task_id = next;
         self.counters.last_submission_id = next;
         self.counters.last_document_id = next;
-        next
+        Some(next)
     }
 
     fn alloc_conv_id(&mut self) -> Result<ConversationId, SessionError> {
-        let next = self.alloc_global_id();
-        ConversationId::new(next).ok_or_else(|| {
-            SessionError::Refused(StorageRefusal::InvalidReference {
-                detail: "conversation id overflow".to_owned(),
+        self.alloc_global_id()
+            .and_then(ConversationId::new)
+            .ok_or_else(|| {
+                SessionError::Refused(StorageRefusal::InvalidReference {
+                    detail: "conversation id overflow".to_owned(),
+                })
             })
-        })
     }
 
     fn alloc_entry_id(&mut self) -> Result<EntryId, SessionError> {
-        let next = self.alloc_global_id();
-        EntryId::new(next).ok_or_else(|| {
-            SessionError::Refused(StorageRefusal::InvalidReference {
-                detail: "entry id overflow".to_owned(),
+        self.alloc_global_id()
+            .and_then(EntryId::new)
+            .ok_or_else(|| {
+                SessionError::Refused(StorageRefusal::InvalidReference {
+                    detail: "entry id overflow".to_owned(),
+                })
             })
-        })
     }
 
     fn alloc_doc_id(&mut self) -> Result<DocumentId, SessionError> {
-        let next = self.alloc_global_id();
-        DocumentId::new(next).ok_or_else(|| {
-            SessionError::Refused(StorageRefusal::InvalidReference {
-                detail: "document id overflow".to_owned(),
+        self.alloc_global_id()
+            .and_then(DocumentId::new)
+            .ok_or_else(|| {
+                SessionError::Refused(StorageRefusal::InvalidReference {
+                    detail: "document id overflow".to_owned(),
+                })
             })
-        })
     }
 
     fn conversation_exists(&self, id: ConversationId) -> Result<bool, SessionError> {
@@ -654,8 +660,7 @@ impl WriteTx<'_> {
     }
 
     fn alloc_task_id(&mut self) -> Result<TaskId, SessionError> {
-        let next = self.alloc_global_id();
-        TaskId::new(next).ok_or_else(|| {
+        self.alloc_global_id().and_then(TaskId::new).ok_or_else(|| {
             SessionError::Refused(StorageRefusal::InvalidReference {
                 detail: "task id overflow".to_owned(),
             })
@@ -878,19 +883,20 @@ impl WriteTx<'_> {
     }
 
     pub fn alloc_submission_id(&mut self) -> Result<SubmissionId, SessionError> {
-        let next = self.alloc_global_id();
-        SubmissionId::new(next).ok_or_else(|| {
-            SessionError::Refused(StorageRefusal::InvalidReference {
-                detail: "submission id overflow".to_owned(),
+        self.alloc_global_id()
+            .and_then(SubmissionId::new)
+            .ok_or_else(|| {
+                SessionError::Refused(StorageRefusal::InvalidReference {
+                    detail: "submission id overflow".to_owned(),
+                })
             })
-        })
     }
 
     pub fn find_doc_id(
         &self,
         address: &DocumentAddress,
     ) -> Result<Option<DocumentId>, SessionError> {
-        for (doc_id, cached) in &self.staged_docs {
+        for (doc_id, cached) in self.staged_docs.iter().rev() {
             if cached.address == *address {
                 return Ok(if cached.retired { None } else { Some(*doc_id) });
             }
@@ -949,7 +955,7 @@ impl WriteTx<'_> {
     ) -> Result<Option<pcode_delta::JsonObject>, SessionError> {
         self.touched_keys
             .insert(TouchKey::DocumentAddress(address.clone()));
-        for cached in self.staged_docs.values() {
+        for cached in self.staged_docs.values().rev() {
             if cached.address == *address {
                 return Ok(if cached.retired {
                     None
@@ -1103,22 +1109,19 @@ impl WriteTx<'_> {
             return Ok(());
         }
 
-        let JsonValue::Object(next_obj) = prepared.value().clone() else {
+        let (next_val, ops) = prepared.into_value_and_ops();
+        let JsonValue::Object(next_obj) = next_val else {
             return Err(SessionError::DocumentMismatch {
                 kind: spec.kind.clone(),
             });
         };
         let next_arc = Arc::new(next_obj);
-        let ops = prepared.ops().to_vec();
 
         let mut updated_cache = doc.clone();
         updated_cache.version = spec.version;
         updated_cache.value = Arc::clone(&next_arc);
         self.staged_docs.insert(id, updated_cache);
 
-        self.touched_keys.insert(TouchKey::DocumentId(id));
-        self.touched_keys
-            .insert(TouchKey::DocumentAddress(doc.address.clone()));
         self.actions.push(StagedAction::DocChange(StagedDocChange {
             id,
             address: doc.address,
@@ -1171,5 +1174,3 @@ impl WriteTx<'_> {
         Ok(())
     }
 }
-
-const _: Option<(DocumentRecord, Seq)> = None;

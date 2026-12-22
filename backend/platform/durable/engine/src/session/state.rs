@@ -170,17 +170,14 @@ impl EngineState {
         }
     }
 
-    pub(super) fn fire_close_listeners(&mut self) {
+    pub(super) fn take_close_listeners(&mut self) -> Vec<CloseListenerFn> {
         if self.close_listeners_fired {
-            return;
+            return Vec::new();
         }
         self.close_listeners_fired = true;
-        let listeners: Vec<CloseListenerFn> = std::mem::take(&mut self.close_listeners)
+        std::mem::take(&mut self.close_listeners)
             .into_values()
-            .collect();
-        for listener in listeners {
-            listener();
-        }
+            .collect()
     }
 
     pub(super) fn evict_idle_docs(&mut self, now_ms: u64, retention_ms: u64) -> usize {
@@ -315,5 +312,21 @@ impl SessionInner {
             }
             notified.await;
         }
+    }
+
+    pub(super) async fn run_storage<T, F>(&self, f: F) -> Result<T, SessionError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn Storage) -> Result<T, StorageError> + Send + 'static,
+    {
+        let storage = Arc::clone(&self.storage);
+        tokio::task::spawn_blocking(move || f(storage.as_ref()))
+            .await
+            .map_err(|err| {
+                SessionError::Storage(StorageError::Backend {
+                    detail: format!("storage read task panicked: {err}"),
+                })
+            })?
+            .map_err(SessionError::from)
     }
 }

@@ -941,3 +941,104 @@ proptest! {
         }
     }
 }
+
+#[tokio::test]
+async fn close_listener_can_reenter_session_without_deadlocking() {
+    let clock = Arc::new(SimClock::new(1_000));
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory().expect("open sqlite"));
+    let session = Session::open(storage, make_options(clock, false)).expect("open session");
+
+    let observed_failed = Arc::new(AtomicBool::new(true));
+    let observed_cached = Arc::new(AtomicUsize::new(999));
+    let session_in_cb = session.clone();
+    let failed_ref = Arc::clone(&observed_failed);
+    let cached_ref = Arc::clone(&observed_cached);
+
+    let sub_id = session
+        .subscribe_close(Arc::new(move || {
+            failed_ref.store(session_in_cb.is_failed(), Ordering::SeqCst);
+            cached_ref.store(session_in_cb.cached_doc_count(), Ordering::SeqCst);
+            session_in_cb.unsubscribe_close(0);
+        }))
+        .expect("subscribe close");
+    assert!(sub_id > 0);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), session.close())
+        .await
+        .expect("close listener re-entering session must not deadlock")
+        .expect("close succeeds");
+
+    assert!(!observed_failed.load(Ordering::SeqCst));
+    assert_eq!(observed_cached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn retire_and_recreate_same_address_in_one_tx_reads_new_live_document() {
+    let clock = Arc::new(SimClock::new(2_000));
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory().expect("open sqlite"));
+    let session = Session::open(storage, make_options(clock, false)).expect("open session");
+    let spec = live_spec();
+
+    let (cid, old_doc_id) = session
+        .commit(CommitOptions::default(), async move |tx| {
+            let spec_clone = spec.clone();
+            tx.write(move |w| {
+                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let doc_id = w.create_doc(
+                    &spec_clone,
+                    DocumentScope::Conversation {
+                        conversation_id: cid,
+                        policy: ConversationDocPolicy::Latest {
+                            fork: LatestForkPolicy::Initial,
+                        },
+                    },
+                    None,
+                )?;
+                Ok((cid, doc_id))
+            })
+        })
+        .await
+        .expect("create initial doc");
+
+    let spec2 = live_spec();
+    let (found_id, candidate_val, new_doc_id) = session
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(move |w| {
+                w.retire_doc(old_doc_id)?;
+                let new_id = w.create_doc(
+                    &spec2,
+                    DocumentScope::Conversation {
+                        conversation_id: cid,
+                        policy: ConversationDocPolicy::Latest {
+                            fork: LatestForkPolicy::Initial,
+                        },
+                    },
+                    None,
+                )?;
+                w.change_doc(new_id, &spec2, |draft| {
+                    let path = NonEmptyPath::single(Segment::key("text")?);
+                    draft.append_text(path, "fresh")?;
+                    Ok(())
+                })?;
+                let addr = DocumentAddress {
+                    kind: spec2.kind.clone(),
+                    scope: DocumentScopeKey::Conversation(cid),
+                    key: None,
+                };
+                let found = w.find_doc_id(&addr)?;
+                let read = w.read_candidate_doc(&addr)?;
+                Ok((found, read, new_id))
+            })
+        })
+        .await
+        .expect("retire and recreate in one tx");
+
+    assert_eq!(found_id, Some(new_doc_id));
+    assert_eq!(
+        candidate_val
+            .as_ref()
+            .and_then(|o| o.get("text"))
+            .and_then(serde_json::Value::as_str),
+        Some("fresh")
+    );
+}

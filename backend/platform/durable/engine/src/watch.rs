@@ -94,7 +94,7 @@ impl DocumentWatch {
     }
 
     #[must_use]
-    pub fn value(&self) -> &Arc<JsonObject> {
+    pub fn value(&self) -> &JsonObject {
         &self.current
     }
 
@@ -211,3 +211,9 @@ impl CommitObservation {
         self.ended = Some(WatchEnd::Stopped);
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<DocumentWatch>();
+    assert_send_sync::<CommitObservation>();
+};

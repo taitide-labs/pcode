@@ -6,48 +6,57 @@ use pcode_durable_core::{
     StorageError, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId,
     TaskQuery, TaskRecord,
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use crate::schema::{
     corrupt_err, db_err, decode_conv_id, decode_doc_id, decode_entry_id, decode_json, decode_seq,
     decode_sub_id, decode_task_id, encode_json, from_sql_u64, to_sql_i64,
 };
 
-fn paginate<T, F>(
-    mut matched: Vec<T>,
-    order: ScanOrder,
-    limit: usize,
-    cursor: Option<Cursor>,
-    id_of: F,
-) -> Page<T>
+fn build_page<T, F>(mut items: Vec<T>, limit: usize, id_of: F) -> Page<T>
 where
     F: Fn(&T) -> u64,
 {
-    if limit == 0 {
-        return Page {
-            items: Vec::new(),
-            next: None,
-        };
+    let has_more = items.len() > limit;
+    if has_more {
+        items.truncate(limit);
     }
-    if matches!(order, ScanOrder::Descending) {
-        matched.reverse();
-    }
-    let filtered: Vec<T> = matched
-        .into_iter()
-        .filter(|item| match (order, cursor) {
-            (_, None) => true,
-            (ScanOrder::Ascending, Some(c)) => id_of(item) > c.0,
-            (ScanOrder::Descending, Some(c)) => id_of(item) < c.0,
-        })
-        .collect();
-    let has_more = filtered.len() > limit;
-    let items: Vec<T> = filtered.into_iter().take(limit).collect();
     let next = if has_more {
         items.last().map(|item| Cursor(id_of(item)))
     } else {
         None
     };
     Page { items, next }
+}
+
+fn push_cursor_clause(
+    clauses: &mut Vec<String>,
+    bind: &mut Vec<SqlValue>,
+    order: ScanOrder,
+    cursor: Option<Cursor>,
+) -> Result<(), StorageError> {
+    if let Some(c) = cursor {
+        let op = match order {
+            ScanOrder::Ascending => ">",
+            ScanOrder::Descending => "<",
+        };
+        bind.push(SqlValue::Integer(to_sql_i64(c.0)?));
+        clauses.push(format!("id {op} ?{}", bind.len()));
+    }
+    Ok(())
+}
+
+fn order_sql(order: ScanOrder) -> &'static str {
+    match order {
+        ScanOrder::Ascending => "ASC",
+        ScanOrder::Descending => "DESC",
+    }
+}
+
+fn limit_plus_one_sql(limit: usize) -> i64 {
+    let capped = limit.saturating_add(1);
+    i64::try_from(capped).unwrap_or(i64::MAX)
 }
 
 fn row_to_conversation(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
@@ -103,29 +112,42 @@ pub(super) fn scan_conversations(
     limit: usize,
     cursor: Option<Cursor>,
 ) -> Result<Page<ConversationRecord>, StorageError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, parent_conv_id, parent_at, owner_conv_id, owner_task_id
-             FROM conversations ORDER BY id ASC",
-        )
-        .map_err(db_err)?;
-    let mut rows = stmt.query([]).map_err(db_err)?;
-    let mut matched = Vec::new();
-    while let Some(row) = rows.next().map_err(db_err)? {
-        let conv = row_to_conversation(row)?;
-        let conv_ok = query
-            .owner_conversation_id
-            .is_none_or(|oc| conv.owner.as_ref().is_some_and(|o| o.conversation_id == oc));
-        let task_ok = query
-            .owner_task_id
-            .is_none_or(|owner_task| conv.owner.as_ref().is_some_and(|o| o.task_id == owner_task));
-        if conv_ok && task_ok {
-            matched.push(conv);
-        }
+    if limit == 0 {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+        });
     }
-    Ok(paginate(matched, query.order, limit, cursor, |c| {
-        c.id.get()
-    }))
+    let mut clauses = Vec::new();
+    let mut bind = Vec::new();
+    if let Some(oc) = query.owner_conversation_id {
+        bind.push(SqlValue::Integer(to_sql_i64(oc.get())?));
+        clauses.push(format!("owner_conv_id = ?{}", bind.len()));
+    }
+    if let Some(owner_task) = query.owner_task_id {
+        bind.push(SqlValue::Integer(to_sql_i64(owner_task.get())?));
+        clauses.push(format!("owner_task_id = ?{}", bind.len()));
+    }
+    push_cursor_clause(&mut clauses, &mut bind, query.order, cursor)?;
+    bind.push(SqlValue::Integer(limit_plus_one_sql(limit)));
+    let limit_idx = bind.len();
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, parent_conv_id, parent_at, owner_conv_id, owner_task_id
+         FROM conversations {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
+        order_sql(query.order)
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
+    let mut items = Vec::with_capacity(limit.min(256));
+    while let Some(row) = rows.next().map_err(db_err)? {
+        items.push(row_to_conversation(row)?);
+    }
+    Ok(build_page(items, limit, |c| c.id.get()))
 }
 
 fn row_to_entry(row: &Row<'_>) -> Result<EntryRecord, StorageError> {
@@ -185,27 +207,40 @@ pub(super) fn scan_entries(
     limit: usize,
     cursor: Option<Cursor>,
 ) -> Result<Page<EntryRecord>, StorageError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, conversation_id, kind, model_json, data_json, head, edits_json, by_task_id
-             FROM entries WHERE conversation_id = ?1 ORDER BY id ASC",
-        )
-        .map_err(db_err)?;
-    let mut rows = stmt
-        .query(params![to_sql_i64(query.conversation_id.get())?])
-        .map_err(db_err)?;
-    let mut matched = Vec::new();
-    while let Some(row) = rows.next().map_err(db_err)? {
-        let entry = row_to_entry(row)?;
-        if query.min_entry_id.is_none_or(|min| entry.id >= min)
-            && query.max_entry_id.is_none_or(|max| entry.id <= max)
-        {
-            matched.push(entry);
-        }
+    if limit == 0 {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+        });
     }
-    Ok(paginate(matched, query.order, limit, cursor, |e| {
-        e.id.get()
-    }))
+    let mut clauses = Vec::with_capacity(4);
+    let mut bind = Vec::with_capacity(5);
+    bind.push(SqlValue::Integer(to_sql_i64(query.conversation_id.get())?));
+    clauses.push("conversation_id = ?1".to_owned());
+    if let Some(min_id) = query.min_entry_id {
+        bind.push(SqlValue::Integer(to_sql_i64(min_id.get())?));
+        clauses.push(format!("id >= ?{}", bind.len()));
+    }
+    if let Some(max_id) = query.max_entry_id {
+        bind.push(SqlValue::Integer(to_sql_i64(max_id.get())?));
+        clauses.push(format!("id <= ?{}", bind.len()));
+    }
+    push_cursor_clause(&mut clauses, &mut bind, query.order, cursor)?;
+    bind.push(SqlValue::Integer(limit_plus_one_sql(limit)));
+    let limit_idx = bind.len();
+    let sql = format!(
+        "SELECT id, conversation_id, kind, model_json, data_json, head, edits_json, by_task_id
+         FROM entries WHERE {} ORDER BY id {} LIMIT ?{limit_idx}",
+        clauses.join(" AND "),
+        order_sql(query.order)
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
+    let mut items = Vec::with_capacity(limit.min(256));
+    while let Some(row) = rows.next().map_err(db_err)? {
+        items.push(row_to_entry(row)?);
+    }
+    Ok(build_page(items, limit, |e| e.id.get()))
 }
 
 fn row_to_task(row: &Row<'_>) -> Result<TaskRecord, StorageError> {
@@ -263,33 +298,55 @@ pub(super) fn scan_tasks(
     limit: usize,
     cursor: Option<Cursor>,
 ) -> Result<Page<TaskRecord>, StorageError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, conversation_id, kind, version, input_json, status, state_data_json,
-                    owner_task_id, background, abort_requested, restarts, started_at, ended_at
-             FROM tasks ORDER BY id ASC",
-        )
-        .map_err(db_err)?;
-    let mut rows = stmt.query([]).map_err(db_err)?;
-    let mut matched = Vec::new();
-    while let Some(row) = rows.next().map_err(db_err)? {
-        let task = row_to_task(row)?;
-        if query
-            .conversation_id
-            .is_none_or(|cid| task.conversation_id == cid)
-            && query.kind.as_ref().is_none_or(|k| task.kind == *k)
-            && query.status.is_none_or(|s| task.status == s)
-            && query
-                .abort_requested
-                .is_none_or(|a| task.abort_requested == a)
-            && query.background.is_none_or(|b| task.background == b)
-        {
-            matched.push(task);
-        }
+    if limit == 0 {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+        });
     }
-    Ok(paginate(matched, query.order, limit, cursor, |t| {
-        t.id.get()
-    }))
+    let mut clauses = Vec::new();
+    let mut bind = Vec::new();
+    if let Some(cid) = query.conversation_id {
+        bind.push(SqlValue::Integer(to_sql_i64(cid.get())?));
+        clauses.push(format!("conversation_id = ?{}", bind.len()));
+    }
+    if let Some(ref kind) = query.kind {
+        bind.push(SqlValue::Text(kind.clone()));
+        clauses.push(format!("kind = ?{}", bind.len()));
+    }
+    if let Some(status) = query.status {
+        bind.push(SqlValue::Text(encode_json(&status)?));
+        clauses.push(format!("status = ?{}", bind.len()));
+    }
+    if let Some(abort) = query.abort_requested {
+        bind.push(SqlValue::Integer(i64::from(abort)));
+        clauses.push(format!("abort_requested = ?{}", bind.len()));
+    }
+    if let Some(bg) = query.background {
+        bind.push(SqlValue::Integer(i64::from(bg)));
+        clauses.push(format!("background = ?{}", bind.len()));
+    }
+    push_cursor_clause(&mut clauses, &mut bind, query.order, cursor)?;
+    bind.push(SqlValue::Integer(limit_plus_one_sql(limit)));
+    let limit_idx = bind.len();
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, conversation_id, kind, version, input_json, status, state_data_json,
+                owner_task_id, background, abort_requested, restarts, started_at, ended_at
+         FROM tasks {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
+        order_sql(query.order)
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
+    let mut items = Vec::with_capacity(limit.min(256));
+    while let Some(row) = rows.next().map_err(db_err)? {
+        items.push(row_to_task(row)?);
+    }
+    Ok(build_page(items, limit, |t| t.id.get()))
 }
 
 fn row_to_submission(row: &Row<'_>) -> Result<SubmissionRecord, StorageError> {
@@ -353,27 +410,42 @@ pub(super) fn scan_submissions(
     limit: usize,
     cursor: Option<Cursor>,
 ) -> Result<Page<SubmissionRecord>, StorageError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, conversation_id, request_id, kind, status, data_json
-             FROM submissions ORDER BY id ASC",
-        )
-        .map_err(db_err)?;
-    let mut rows = stmt.query([]).map_err(db_err)?;
-    let mut matched = Vec::new();
-    while let Some(row) = rows.next().map_err(db_err)? {
-        let sub = row_to_submission(row)?;
-        if query
-            .conversation_id
-            .is_none_or(|cid| sub.conversation_id == cid)
-            && query.status.is_none_or(|s| sub.status == s)
-        {
-            matched.push(sub);
-        }
+    if limit == 0 {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+        });
     }
-    Ok(paginate(matched, query.order, limit, cursor, |s| {
-        s.id.get()
-    }))
+    let mut clauses = Vec::new();
+    let mut bind = Vec::new();
+    if let Some(cid) = query.conversation_id {
+        bind.push(SqlValue::Integer(to_sql_i64(cid.get())?));
+        clauses.push(format!("conversation_id = ?{}", bind.len()));
+    }
+    if let Some(status) = query.status {
+        bind.push(SqlValue::Text(encode_json(&status)?));
+        clauses.push(format!("status = ?{}", bind.len()));
+    }
+    push_cursor_clause(&mut clauses, &mut bind, query.order, cursor)?;
+    bind.push(SqlValue::Integer(limit_plus_one_sql(limit)));
+    let limit_idx = bind.len();
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, conversation_id, request_id, kind, status, data_json
+         FROM submissions {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
+        order_sql(query.order)
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
+    let mut items = Vec::with_capacity(limit.min(256));
+    while let Some(row) = rows.next().map_err(db_err)? {
+        items.push(row_to_submission(row)?);
+    }
+    Ok(build_page(items, limit, |s| s.id.get()))
 }
 
 fn row_to_doc_record(row: &Row<'_>) -> Result<DocumentRecord, StorageError> {
@@ -410,7 +482,13 @@ fn materialize_doc_record(
             let mut stmt = conn
                 .prepare(
                     "SELECT content_json FROM document_revisions
-                     WHERE doc_id = ?1 ORDER BY rev_idx ASC",
+                     WHERE doc_id = ?1
+                       AND rev_idx >= COALESCE(
+                           (SELECT MAX(rev_idx) FROM document_revisions
+                            WHERE doc_id = ?1 AND is_base = 1),
+                           0
+                       )
+                     ORDER BY rev_idx ASC",
                 )
                 .map_err(db_err)?;
             let mut rows = stmt.query(params![id_sql]).map_err(db_err)?;
@@ -422,15 +500,21 @@ fn materialize_doc_record(
             list
         }
         DocumentPoint::At(target) => {
+            let target_sql = to_sql_i64(target.get())?;
             let mut stmt = conn
                 .prepare(
                     "SELECT content_json FROM document_revisions
-                     WHERE doc_id = ?1 AND seq <= ?2 ORDER BY rev_idx ASC",
+                     WHERE doc_id = ?1
+                       AND seq <= ?2
+                       AND rev_idx >= COALESCE(
+                           (SELECT MAX(rev_idx) FROM document_revisions
+                            WHERE doc_id = ?1 AND is_base = 1 AND seq <= ?2),
+                           0
+                       )
+                     ORDER BY rev_idx ASC",
                 )
                 .map_err(db_err)?;
-            let mut rows = stmt
-                .query(params![id_sql, to_sql_i64(target.get())?])
-                .map_err(db_err)?;
+            let mut rows = stmt.query(params![id_sql, target_sql]).map_err(db_err)?;
             let mut list = Vec::new();
             while let Some(row) = rows.next().map_err(db_err)? {
                 let raw: String = row.get(0).map_err(db_err)?;
@@ -557,26 +641,38 @@ pub(super) fn query_documents(
     query: &DocumentQuery,
 ) -> Result<Vec<StoredDocument>, StorageError> {
     let scope_key_json = encode_json(&query.scope)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, kind, doc_key, scope_json, created_at, retired_at
-             FROM documents WHERE scope_key_json = ?1 ORDER BY id ASC",
-        )
-        .map_err(db_err)?;
-    let mut rows = stmt.query(params![scope_key_json]).map_err(db_err)?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(db_err)? {
-        let record = row_to_doc_record(row)?;
-        if let Some(ref kind) = query.kind
-            && record.kind != *kind
-        {
-            continue;
+    if let Some(ref kind) = query.kind {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, doc_key, scope_json, created_at, retired_at
+                 FROM documents WHERE scope_key_json = ?1 AND kind = ?2 ORDER BY id ASC",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt.query(params![scope_key_json, kind]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let record = row_to_doc_record(row)?;
+            if is_active_at(&record, query.at)
+                && let Some(doc) = materialize_doc_record(conn, record, query.at)?
+            {
+                out.push(doc);
+            }
         }
-        if !is_active_at(&record, query.at) {
-            continue;
-        }
-        if let Some(doc) = materialize_doc_record(conn, record, query.at)? {
-            out.push(doc);
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, doc_key, scope_json, created_at, retired_at
+                 FROM documents WHERE scope_key_json = ?1 ORDER BY id ASC",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt.query(params![scope_key_json]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let record = row_to_doc_record(row)?;
+            if is_active_at(&record, query.at)
+                && let Some(doc) = materialize_doc_record(conn, record, query.at)?
+            {
+                out.push(doc);
+            }
         }
     }
     Ok(out)

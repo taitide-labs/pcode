@@ -52,7 +52,12 @@ pub(super) fn commit_batches(
             refusal = Some(StorageRefusal::EmptyBatch);
             break;
         }
-        let next_raw = last_seq.saturating_add(1);
+        let Some(next_raw) = last_seq.checked_add(1) else {
+            refusal = Some(StorageRefusal::InvalidReference {
+                detail: "sequence number overflow".to_owned(),
+            });
+            break;
+        };
         let Some(seq) = Seq::new(next_raw) else {
             refusal = Some(StorageRefusal::InvalidReference {
                 detail: "sequence number overflow".to_owned(),
@@ -346,8 +351,8 @@ fn apply_doc_create(
     )
     .map_err(db_err)?;
     sp.execute(
-        "INSERT INTO document_revisions (doc_id, rev_idx, seq, content_json)
-         VALUES (?1, 0, ?2, ?3)",
+        "INSERT INTO document_revisions (doc_id, rev_idx, seq, is_base, content_json)
+         VALUES (?1, 0, ?2, 1, ?3)",
         params![id_sql, seq_sql, content_json],
     )
     .map_err(db_err)?;
@@ -422,13 +427,15 @@ fn apply_doc_change(
             |r| r.get(0),
         )
         .map_err(db_err)?;
+    let is_base: i64 = i64::from(matches!(content, DocumentContent::Base { .. }));
     sp.execute(
-        "INSERT INTO document_revisions (doc_id, rev_idx, seq, content_json)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO document_revisions (doc_id, rev_idx, seq, is_base, content_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             id_sql,
             next_rev,
             to_sql_i64(seq.get())?,
+            is_base,
             encode_json(content)?
         ],
     )

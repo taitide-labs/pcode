@@ -23,12 +23,38 @@ impl SqliteStorage {
         })
     }
 
-    pub fn open_file(path: &Path) -> Result<Self, StorageError> {
-        let conn = Connection::open(path).map_err(schema::db_err)?;
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let conn = Connection::open(path.as_ref()).map_err(schema::db_err)?;
         schema::init_schema(&conn, true)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn verify_integrity(&self) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("PRAGMA integrity_check")
+            .map_err(schema::db_err)?;
+        let mut rows = stmt.query([]).map_err(schema::db_err)?;
+        while let Some(row) = rows.next().map_err(schema::db_err)? {
+            let status: String = row.get(0).map_err(schema::db_err)?;
+            if status != "ok" {
+                return Err(StorageError::Corrupted {
+                    detail: format!("sqlite integrity_check failed: {status}"),
+                });
+            }
+        }
+        let mut fk_stmt = conn
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(schema::db_err)?;
+        let mut fk_rows = fk_stmt.query([]).map_err(schema::db_err)?;
+        if fk_rows.next().map_err(schema::db_err)?.is_some() {
+            return Err(StorageError::Corrupted {
+                detail: "sqlite foreign_key_check reported constraint violations".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {

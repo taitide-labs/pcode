@@ -77,10 +77,12 @@ CREATE TABLE IF NOT EXISTS document_revisions (
     doc_id INTEGER NOT NULL,
     rev_idx INTEGER NOT NULL,
     seq INTEGER NOT NULL,
+    is_base INTEGER NOT NULL DEFAULT 0,
     content_json TEXT NOT NULL,
     PRIMARY KEY (doc_id, rev_idx)
 );
 CREATE INDEX IF NOT EXISTS idx_doc_revs_seq ON document_revisions (doc_id, seq, rev_idx);
+CREATE INDEX IF NOT EXISTS idx_doc_revs_base ON document_revisions (doc_id, is_base, seq, rev_idx);
 ";
 
 pub(super) fn init_schema(conn: &Connection, wal: bool) -> Result<(), StorageError> {

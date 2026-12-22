@@ -64,23 +64,19 @@ impl Storage for FaultInjectingStorage {
         batches: &[Vec<StorageWrite>],
         receive: &mut dyn FnMut(usize, Seq),
     ) -> Result<CommitOutcome, StorageError> {
-        let fatal = self.fatal_commits.load(Ordering::SeqCst);
-        if fatal > 0
-            && self
-                .fatal_commits
-                .compare_exchange(fatal, fatal - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
+        if self
+            .fatal_commits
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .is_ok()
         {
             return Err(StorageError::Backend {
                 detail: "injected fatal storage I/O failure".to_owned(),
             });
         }
-        let refuse = self.refuse_commits.load(Ordering::SeqCst);
-        if refuse > 0
-            && self
-                .refuse_commits
-                .compare_exchange(refuse, refuse - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
+        if self
+            .refuse_commits
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .is_ok()
         {
             return Ok(CommitOutcome::Refused {
                 stored: 0,

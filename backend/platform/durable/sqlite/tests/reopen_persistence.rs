@@ -112,6 +112,12 @@ async fn sqlite_session_allocates_globally_unique_monotonic_ids_across_reopens()
         .await
         .expect("create conversation after reopen");
     assert!(next_cid.get() > *first_batch_ids.last().expect("non-empty"));
+    reopened.close().await.expect("close reopened session");
+
+    let verifier = SqliteStorage::open_file(&db_path).expect("reopen sqlite for integrity check");
+    verifier
+        .verify_integrity()
+        .expect("sqlite integrity and foreign key checks must pass");
 
     let _cleanup = std::fs::remove_file(&db_path);
 }

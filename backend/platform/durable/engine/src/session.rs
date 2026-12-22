@@ -2,17 +2,15 @@ mod flusher;
 mod state;
 mod tx;
 
-use pcode_backend_core::Clock;
-use pcode_delta::{JsonObject, Op, PendingOps, PendingTake};
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
-
-use crate::watch::CommitEvent;
 use crate::{
     CheckpointInfo, CommitObservation, DocumentAddress, DocumentContent, DocumentPoint,
     DocumentWatch, SessionError, Storage, StorageWrite, WatchEnd, WatchFrame,
 };
+use pcode_backend_core::Clock;
+use pcode_delta::{JsonObject, PendingOps, PendingTake};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
 
 pub use self::state::CloseListenerFn;
 use self::state::{
@@ -459,10 +457,11 @@ impl Session {
             }
         }
 
+        let addr_owned = address.clone();
         let stored = self
             .inner
-            .storage
-            .find_document_by_address(address, DocumentPoint::Current)?;
+            .run_storage(move |s| s.find_document_by_address(&addr_owned, DocumentPoint::Current))
+            .await?;
         Ok(stored.map(|doc| Arc::new(doc.value)))
     }
 
@@ -489,10 +488,13 @@ impl Session {
         let initial_arc = if let Some(val) = from_deferred {
             val
         } else {
+            let addr_owned = address.clone();
             let Some(stored) = self
                 .inner
-                .storage
-                .find_document_by_address(address, DocumentPoint::Current)?
+                .run_storage(move |s| {
+                    s.find_document_by_address(&addr_owned, DocumentPoint::Current)
+                })
+                .await?
             else {
                 drop(line_guard);
                 return Ok(None);
@@ -555,56 +557,61 @@ impl Session {
         Ok(CommitObservation::new(rx))
     }
 
+    fn stage_deferred_flush_locked(
+        &self,
+    ) -> Result<Option<oneshot::Receiver<Result<(), SessionError>>>, SessionError> {
+        let mut guard = self.inner.lock_state()?;
+        guard.check_open()?;
+        if guard.deferred_docs.is_empty() {
+            return Ok(None);
+        }
+        if self.inner.options.read_only {
+            return Err(SessionError::ReadOnlySession);
+        }
+
+        let deferred_list: Vec<DeferredDoc> = std::mem::take(&mut guard.deferred_docs)
+            .into_values()
+            .collect();
+        guard.deferred_by_addr.clear();
+
+        let mut writes = Vec::with_capacity(deferred_list.len());
+        let mut touched = BTreeSet::new();
+        for mut item in deferred_list {
+            let (content, next_deltas) = content_from_pending(
+                item.version,
+                &item.current_value,
+                &mut item.pending_ops,
+                item.disk_deltas_since_base,
+                &item.checkpoint_when,
+            );
+            if let Some(cached) = guard.doc_cache.get_mut(&item.id) {
+                cached.deltas_since_base = next_deltas;
+            }
+            touched.insert(TouchKey::DocumentId(item.id));
+            touched.insert(TouchKey::DocumentAddress(item.address));
+            writes.push(StorageWrite::DocumentChange {
+                id: item.id,
+                content,
+            });
+        }
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let batch_id = guard.alloc_batch_id();
+        guard.in_flight_keys.insert(batch_id, touched);
+        guard.pending_batches.push_back(QueuedCommit {
+            batch_id,
+            writes,
+            watch_updates: Vec::new(),
+            done_tx,
+        });
+        Ok(Some(done_rx))
+    }
+
     pub async fn flush_deferred(&self) -> Result<(), SessionError> {
         let line_guard = self.inner.line_lock.lock().await;
-        let done_rx = {
-            let mut guard = self.inner.lock_state()?;
-            guard.check_open()?;
-            if guard.deferred_docs.is_empty() {
-                drop(guard);
-                drop(line_guard);
-                return Ok(());
-            }
-            if self.inner.options.read_only {
-                return Err(SessionError::ReadOnlySession);
-            }
-
-            let deferred_list: Vec<DeferredDoc> = std::mem::take(&mut guard.deferred_docs)
-                .into_values()
-                .collect();
-            guard.deferred_by_addr.clear();
-
-            let mut writes = Vec::with_capacity(deferred_list.len());
-            let mut touched = BTreeSet::new();
-            for mut item in deferred_list {
-                let (content, next_deltas) = content_from_pending(
-                    item.version,
-                    &item.current_value,
-                    &mut item.pending_ops,
-                    item.disk_deltas_since_base,
-                    &item.checkpoint_when,
-                );
-                if let Some(cached) = guard.doc_cache.get_mut(&item.id) {
-                    cached.deltas_since_base = next_deltas;
-                }
-                touched.insert(TouchKey::DocumentId(item.id));
-                touched.insert(TouchKey::DocumentAddress(item.address));
-                writes.push(StorageWrite::DocumentChange {
-                    id: item.id,
-                    content,
-                });
-            }
-
-            let (done_tx, done_rx) = oneshot::channel();
-            let batch_id = guard.alloc_batch_id();
-            guard.in_flight_keys.insert(batch_id, touched);
-            guard.pending_batches.push_back(QueuedCommit {
-                batch_id,
-                writes,
-                watch_updates: Vec::new(),
-                done_tx,
-            });
-            done_rx
+        let Some(done_rx) = self.stage_deferred_flush_locked()? else {
+            drop(line_guard);
+            return Ok(());
         };
 
         flusher::ensure_flusher(&self.inner)?;
@@ -618,23 +625,44 @@ impl Session {
     }
 
     pub async fn close(&self) -> Result<(), SessionError> {
+        let line_guard = self.inner.line_lock.lock().await;
         let should_flush = {
             let guard = self.inner.lock_state()?;
             guard.is_open() && !self.inner.options.read_only
         };
-        if should_flush {
-            self.flush_deferred().await?;
+        if should_flush && let Some(done_rx) = self.stage_deferred_flush_locked()? {
+            flusher::ensure_flusher(&self.inner)?;
+            match done_rx.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    drop(line_guard);
+                    return Err(err);
+                }
+                Err(_) => {
+                    drop(line_guard);
+                    return Err(SessionError::SessionFailed);
+                }
+            }
         }
         self.inner.wait_for_all_published().await?;
 
-        let mut guard = self.inner.lock_state()?;
-        if guard.is_closed() {
-            return Ok(());
+        let listeners = {
+            let mut guard = self.inner.lock_state()?;
+            if guard.is_closed() {
+                drop(guard);
+                drop(line_guard);
+                return Ok(());
+            }
+            guard.mark_closed();
+            let listeners = guard.take_close_listeners();
+            guard.end_all_watchers(&WatchEnd::Ended);
+            guard.gate_notify.notify_waiters();
+            listeners
+        };
+        drop(line_guard);
+        for listener in listeners {
+            listener();
         }
-        guard.mark_closed();
-        guard.fire_close_listeners();
-        guard.end_all_watchers(&WatchEnd::Ended);
-        guard.gate_notify.notify_waiters();
         Ok(())
     }
 
@@ -644,8 +672,8 @@ impl Session {
     }
 
     #[must_use]
-    pub fn clock(&self) -> &Arc<dyn Clock> {
-        &self.inner.options.clock
+    pub fn clock(&self) -> &dyn Clock {
+        self.inner.options.clock.as_ref()
     }
 
     pub async fn get_conversation(
@@ -654,7 +682,9 @@ impl Session {
     ) -> Result<Option<crate::ConversationRecord>, SessionError> {
         self.inner.check_open()?;
         self.inner.wait_for_key(&TouchKey::Conversation(id)).await?;
-        Ok(self.inner.storage.get_conversation(id)?)
+        self.inner
+            .run_storage(move |s| s.get_conversation(id))
+            .await
     }
 
     pub async fn get_entry(
@@ -663,7 +693,7 @@ impl Session {
     ) -> Result<Option<crate::EntryRecord>, SessionError> {
         self.inner.check_open()?;
         self.inner.wait_for_key(&TouchKey::Entry(id)).await?;
-        Ok(self.inner.storage.get_entry(id)?)
+        self.inner.run_storage(move |s| s.get_entry(id)).await
     }
 
     pub async fn get_submission(
@@ -672,7 +702,7 @@ impl Session {
     ) -> Result<Option<crate::SubmissionRecord>, SessionError> {
         self.inner.check_open()?;
         self.inner.wait_for_key(&TouchKey::Submission(id)).await?;
-        Ok(self.inner.storage.get_submission(id)?)
+        self.inner.run_storage(move |s| s.get_submission(id)).await
     }
 
     pub async fn scan_entries(
@@ -685,26 +715,30 @@ impl Session {
         self.inner
             .wait_for_key(&TouchKey::ConversationTail(query.conversation_id))
             .await?;
-        Ok(self.inner.storage.scan_entries(query, limit, cursor)?)
+        let q = query.clone();
+        self.inner
+            .run_storage(move |s| s.scan_entries(&q, limit, cursor))
+            .await
     }
 
     pub async fn scan_all_tasks(&self) -> Result<Vec<crate::TaskRecord>, SessionError> {
         self.inner.check_open()?;
         self.inner.wait_for_all_published().await?;
-        let mut out = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = self
-                .inner
-                .storage
-                .scan_tasks(&crate::TaskQuery::default(), 256, cursor)?;
-            out.extend(page.items);
-            match page.next {
-                Some(next_cur) => cursor = Some(next_cur),
-                None => break,
-            }
-        }
-        Ok(out)
+        self.inner
+            .run_storage(|s| {
+                let mut out = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = s.scan_tasks(&crate::TaskQuery::default(), 256, cursor)?;
+                    out.extend(page.items);
+                    match page.next {
+                        Some(next_cur) => cursor = Some(next_cur),
+                        None => break,
+                    }
+                }
+                Ok(out)
+            })
+            .await
     }
 
     pub async fn scan_all_conversations(
@@ -712,21 +746,22 @@ impl Session {
     ) -> Result<Vec<crate::ConversationRecord>, SessionError> {
         self.inner.check_open()?;
         self.inner.wait_for_all_published().await?;
-        let mut out = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = self.inner.storage.scan_conversations(
-                &crate::ConversationQuery::default(),
-                256,
-                cursor,
-            )?;
-            out.extend(page.items);
-            match page.next {
-                Some(next_cur) => cursor = Some(next_cur),
-                None => break,
-            }
-        }
-        Ok(out)
+        self.inner
+            .run_storage(|s| {
+                let mut out = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page =
+                        s.scan_conversations(&crate::ConversationQuery::default(), 256, cursor)?;
+                    out.extend(page.items);
+                    match page.next {
+                        Some(next_cur) => cursor = Some(next_cur),
+                        None => break,
+                    }
+                }
+                Ok(out)
+            })
+            .await
     }
 
     pub async fn get_task_published(
@@ -735,8 +770,11 @@ impl Session {
     ) -> Result<Option<crate::TaskRecord>, SessionError> {
         self.inner.check_open()?;
         self.inner.wait_for_key(&TouchKey::Task(id)).await?;
-        Ok(self.inner.storage.get_task(id)?)
+        self.inner.run_storage(move |s| s.get_task(id)).await
     }
 }
 
-const _: Option<(Op, CommitEvent)> = None;
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Session>();
+};
