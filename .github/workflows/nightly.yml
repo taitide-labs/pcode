@@ -31,16 +31,16 @@ concurrency:
 
 jobs:
   mutants:
-    name: Mutants (${{ matrix.shard }}/4)
+    name: Mutants (${{ matrix.shard }}/10)
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'mutants' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     env:
-      CARGO_INCREMENTAL: 0
+      CARGO_INCREMENTAL: 1
       CARGO_TERM_COLOR: always
       NEXTEST_PROFILE: ci
     permissions:
@@ -108,9 +108,8 @@ jobs:
             "${test_pkg_args[@]}" \
             --in-place \
             --sharding round-robin \
-            --timeout 30 \
             --build-timeout 180 \
-            --shard "${SHARD}/4" \
+            --shard "${SHARD}/10" \
             --no-times
       - name: Upload mutation results
         if: always()
