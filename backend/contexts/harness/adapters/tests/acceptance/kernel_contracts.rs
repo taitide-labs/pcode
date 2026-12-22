@@ -294,7 +294,8 @@ async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
         HarnessSettings::default(),
     )
     .expect("open h1");
-    h1.register_extension(Arc::clone(&bundle) as Arc<dyn ExtensionBundle>);
+    h1.register_extension(Arc::clone(&bundle) as Arc<dyn ExtensionBundle>)
+        .expect("register extension");
 
     let cid = h1
         .create_conversation(ConversationOwnership::Ownerless, None)
@@ -319,7 +320,7 @@ async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
     let provider2 = Arc::new(FakeModelProvider::new());
     provider2.push_response(Ok(text_response("handled interruption")));
     let h2 = Harness::open(mem, clock, provider2, HarnessSettings::default()).expect("reopen h2");
-    h2.register_extension(bundle);
+    h2.register_extension(bundle).expect("register extension");
     h2.reconcile_on_open().await.expect("reconcile");
     h2.run_until_idle().await.expect("finish after restart");
 
@@ -347,53 +348,59 @@ async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
 
 fn register_validation_truncation_error_tools(harness: &Harness) -> Arc<AtomicUsize> {
     let schema_calls = Arc::new(AtomicUsize::new(0));
-    harness.register_extension(Arc::new(SingleToolBundle {
-        name: "schema-ext",
-        tool: Arc::new(ConfigurableTool {
-            desc: ToolDescriptor {
-                name: "strict_tool".to_owned(),
-                description: "requires path string".to_owned(),
-                parameters_schema: json!({
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": { "path": { "type": "string" } }
-                }),
-                ..ToolDescriptor::default()
-            },
-            calls: Arc::clone(&schema_calls),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            mode: ToolMode::Echo,
-        }),
-        hooks: None,
-    }));
-    harness.register_extension(Arc::new(SingleToolBundle {
-        name: "huge-ext",
-        tool: Arc::new(ConfigurableTool {
-            desc: ToolDescriptor {
-                name: "huge_tool".to_owned(),
-                description: "returns >2000 lines".to_owned(),
-                ..ToolDescriptor::default()
-            },
-            calls: Arc::new(AtomicUsize::new(0)),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            mode: ToolMode::HugeOutput { lines: 2_500 },
-        }),
-        hooks: None,
-    }));
-    harness.register_extension(Arc::new(SingleToolBundle {
-        name: "err-ext",
-        tool: Arc::new(ConfigurableTool {
-            desc: ToolDescriptor {
-                name: "boom_tool".to_owned(),
-                description: "throws error".to_owned(),
-                ..ToolDescriptor::default()
-            },
-            calls: Arc::new(AtomicUsize::new(0)),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            mode: ToolMode::ThrowError("fatal disk failure"),
-        }),
-        hooks: None,
-    }));
+    harness
+        .register_extension(Arc::new(SingleToolBundle {
+            name: "schema-ext",
+            tool: Arc::new(ConfigurableTool {
+                desc: ToolDescriptor {
+                    name: "strict_tool".to_owned(),
+                    description: "requires path string".to_owned(),
+                    parameters_schema: json!({
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": { "path": { "type": "string" } }
+                    }),
+                    ..ToolDescriptor::default()
+                },
+                calls: Arc::clone(&schema_calls),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                mode: ToolMode::Echo,
+            }),
+            hooks: None,
+        }))
+        .expect("register extension");
+    harness
+        .register_extension(Arc::new(SingleToolBundle {
+            name: "huge-ext",
+            tool: Arc::new(ConfigurableTool {
+                desc: ToolDescriptor {
+                    name: "huge_tool".to_owned(),
+                    description: "returns >2000 lines".to_owned(),
+                    ..ToolDescriptor::default()
+                },
+                calls: Arc::new(AtomicUsize::new(0)),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                mode: ToolMode::HugeOutput { lines: 2_500 },
+            }),
+            hooks: None,
+        }))
+        .expect("register extension");
+    harness
+        .register_extension(Arc::new(SingleToolBundle {
+            name: "err-ext",
+            tool: Arc::new(ConfigurableTool {
+                desc: ToolDescriptor {
+                    name: "boom_tool".to_owned(),
+                    description: "throws error".to_owned(),
+                    ..ToolDescriptor::default()
+                },
+                calls: Arc::new(AtomicUsize::new(0)),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                mode: ToolMode::ThrowError("fatal disk failure"),
+            }),
+            hooks: None,
+        }))
+        .expect("register extension");
     schema_calls
 }
 
@@ -478,20 +485,22 @@ async fn parked_tool_abort_fires_cancel_hook() {
         .expect("create conv");
     let park_calls = Arc::new(AtomicUsize::new(0));
     let park_cancelled = Arc::new(AtomicBool::new(false));
-    env.harness.register_extension(Arc::new(SingleToolBundle {
-        name: "park-ext",
-        tool: Arc::new(ConfigurableTool {
-            desc: ToolDescriptor {
-                name: "park_tool".to_owned(),
-                description: "parks for signal".to_owned(),
-                ..ToolDescriptor::default()
-            },
-            calls: Arc::clone(&park_calls),
-            cancelled: Arc::clone(&park_cancelled),
-            mode: ToolMode::ParkUntilSignal,
-        }),
-        hooks: None,
-    }));
+    env.harness
+        .register_extension(Arc::new(SingleToolBundle {
+            name: "park-ext",
+            tool: Arc::new(ConfigurableTool {
+                desc: ToolDescriptor {
+                    name: "park_tool".to_owned(),
+                    description: "parks for signal".to_owned(),
+                    ..ToolDescriptor::default()
+                },
+                calls: Arc::clone(&park_calls),
+                cancelled: Arc::clone(&park_cancelled),
+                mode: ToolMode::ParkUntilSignal,
+            }),
+            hooks: None,
+        }))
+        .expect("register extension");
 
     env.provider
         .push_response(Ok(single_tool_turn("c4", "park_tool", &json!({}))));
@@ -543,22 +552,24 @@ async fn generation_hooks_provider_session_id_and_deferred_poll_work() {
     .expect("open with options");
 
     let hook_events = Arc::new(Mutex::new(Vec::new()));
-    harness.register_extension(Arc::new(SingleToolBundle {
-        name: "hooks-ext",
-        tool: Arc::new(ConfigurableTool {
-            desc: ToolDescriptor {
-                name: "noop".to_owned(),
-                description: "noop".to_owned(),
-                ..ToolDescriptor::default()
-            },
-            calls: Arc::new(AtomicUsize::new(0)),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            mode: ToolMode::Echo,
-        }),
-        hooks: Some(Arc::new(FullHooksRecorder {
-            events: Arc::clone(&hook_events),
-        })),
-    }));
+    harness
+        .register_extension(Arc::new(SingleToolBundle {
+            name: "hooks-ext",
+            tool: Arc::new(ConfigurableTool {
+                desc: ToolDescriptor {
+                    name: "noop".to_owned(),
+                    description: "noop".to_owned(),
+                    ..ToolDescriptor::default()
+                },
+                calls: Arc::new(AtomicUsize::new(0)),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                mode: ToolMode::Echo,
+            }),
+            hooks: Some(Arc::new(FullHooksRecorder {
+                events: Arc::clone(&hook_events),
+            })),
+        }))
+        .expect("register hooks extension");
 
     let root_id = harness.root().await.expect("create root");
     assert_eq!(harness.root().await.expect("idempotent root"), root_id);
@@ -825,7 +836,8 @@ async fn run_one_crash_point(crash_at: usize) {
         HarnessSettings::default(),
     )
     .expect("open h1");
-    h1.register_extension(Arc::clone(&bundle) as Arc<dyn ExtensionBundle>);
+    h1.register_extension(Arc::clone(&bundle) as Arc<dyn ExtensionBundle>)
+        .expect("register extension");
 
     let cid = h1
         .create_conversation(ConversationOwnership::Ownerless, None)
@@ -845,7 +857,7 @@ async fn run_one_crash_point(crash_at: usize) {
     provider2.push_response(Ok(single_tool_turn("ct-1", "echo_safe", &json!({"x": 1}))));
     provider2.push_response(Ok(text_response("recovered final answer")));
     let h2 = Harness::open(mem, clock, provider2, HarnessSettings::default()).expect("reopen");
-    h2.register_extension(bundle);
+    h2.register_extension(bundle).expect("register extension");
     h2.reconcile_on_open().await.expect("reconcile");
     h2.run_until_idle()
         .await
@@ -888,7 +900,8 @@ async fn crash_after_every_commit_preserves_invariants_across_tool_workflow() {
             HarnessSettings::default(),
         )
         .expect("open baseline");
-        h.register_extension(safe_echo_bundle());
+        h.register_extension(safe_echo_bundle())
+            .expect("register extension");
         let cid = h
             .create_conversation(ConversationOwnership::Ownerless, None)
             .await
@@ -977,11 +990,13 @@ async fn continue_drains_queued_inbox_and_read_only_mode_blocks_writes() {
 #[tokio::test]
 async fn generation_reaches_max_turns_records_turn_limit_and_withdraws_queued_inputs() {
     let env = open_memory_env(HarnessSettings {
-        default_max_turns: 1,
+        default_max_turns: std::num::NonZeroU32::MIN,
         after_failed_run: pcode_harness_public::AfterFailedRunPolicy::Withdraw,
         ..HarnessSettings::default()
     });
-    env.harness.register_extension(safe_echo_bundle());
+    env.harness
+        .register_extension(safe_echo_bundle())
+        .expect("register extension");
     env.provider.push_response(Ok(single_tool_turn(
         "c-limit",
         "echo_safe",
@@ -1054,7 +1069,7 @@ async fn generation_reaches_max_turns_records_turn_limit_and_withdraws_queued_in
 #[tokio::test]
 async fn generation_final_text_answer_on_max_turns_boundary_settles_done() {
     let env = open_memory_env(HarnessSettings {
-        default_max_turns: 1,
+        default_max_turns: std::num::NonZeroU32::MIN,
         ..HarnessSettings::default()
     });
     env.provider
@@ -1092,21 +1107,31 @@ async fn generation_final_text_answer_on_max_turns_boundary_settles_done() {
 async fn extension_registry_rejects_reserved_sys_namespace_for_bundles() {
     let env = open_memory_env(HarnessSettings::default());
     let calls = Arc::new(AtomicUsize::new(0));
-    env.harness.register_extension(Arc::new(SingleToolBundle {
-        name: "sys.rogue",
-        tool: Arc::new(ConfigurableTool {
-            desc: ToolDescriptor {
-                name: "rogue_tool".to_owned(),
-                description: "must be ignored".to_owned(),
-                replay_policy: ReplayPolicy::Safe,
-                ..ToolDescriptor::default()
-            },
-            calls: Arc::clone(&calls),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            mode: ToolMode::Echo,
-        }),
-        hooks: None,
-    }));
+    let reg_err = env
+        .harness
+        .register_extension(Arc::new(SingleToolBundle {
+            name: "sys.rogue",
+            tool: Arc::new(ConfigurableTool {
+                desc: ToolDescriptor {
+                    name: "rogue_tool".to_owned(),
+                    description: "must be rejected".to_owned(),
+                    replay_policy: ReplayPolicy::Safe,
+                    ..ToolDescriptor::default()
+                },
+                calls: Arc::clone(&calls),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                mode: ToolMode::Echo,
+            }),
+            hooks: None,
+        }))
+        .expect_err("bundle under reserved sys.* prefix must be explicitly rejected");
+    assert!(
+        matches!(
+            reg_err,
+            pcode_harness_domain::HarnessError::Extension(ExtensionError::InvalidInput { .. })
+        ),
+        "expected InvalidInput extension error, got {reg_err:?}"
+    );
 
     env.provider
         .push_response(Ok(single_tool_turn("c-rogue", "rogue_tool", &json!({}))));
@@ -1149,7 +1174,7 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_without_propagating
             ConversationOwnership::Ownerless,
             Some(AgentState {
                 model: Some("model-parent-v1".to_owned()),
-                max_turns: Some(7),
+                max_turns: std::num::NonZeroU32::new(7),
                 ..AgentState::default()
             }),
         )
@@ -1195,7 +1220,7 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_without_propagating
             parent_cid,
             AgentState {
                 model: Some("model-parent-v2".to_owned()),
-                max_turns: Some(3),
+                max_turns: std::num::NonZeroU32::new(3),
                 ..AgentState::default()
             },
         )
@@ -1217,5 +1242,9 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_without_propagating
         serde_json::from_value(JsonValue::Object((*child_agent_doc).clone()))
             .expect("decode child agent");
     assert_eq!(child_agent.model.as_deref(), Some("model-parent-v1"));
-    assert_eq!(child_agent.max_turns, Some(7));
+    assert_eq!(child_agent.max_turns, std::num::NonZeroU32::new(7));
+    assert!(
+        serde_json::from_value::<AgentState>(json!({ "maxTurns": 0 })).is_err(),
+        "zero maxTurns must be rejected at deserialization time by NonZeroU32"
+    );
 }

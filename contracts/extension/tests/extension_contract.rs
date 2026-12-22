@@ -1,6 +1,38 @@
 use pcode_contracts_core::{ContractError, SignalKey};
-use pcode_extension::{ExtensionError, ReplayPolicy, ToolCaller, ToolDescriptor};
+use pcode_extension::{
+    CompositeParkGuard, ExtensionError, ReplayPolicy, ToolCaller, ToolControl, ToolDescriptor,
+    ToolExecutionOutput, ToolPark,
+};
+use serde_json::json;
 use std::error::Error;
+
+#[test]
+fn composite_park_guard_blocks_forged_park_from_outer_wrapper() {
+    let guard = CompositeParkGuard::new();
+    let forged = ToolExecutionOutput::Park(ToolPark::Sleep {
+        checkpoint: json!({}),
+        until: Some(1_000),
+        signals: Vec::new(),
+    });
+    assert!(
+        matches!(
+            guard.validate_outer(forged.clone()),
+            Err(ExtensionError::Unsupported { .. })
+        ),
+        "outer wrapper must not forge ToolPark when inner tool did not park"
+    );
+
+    let recorded = guard.record_inner(forged);
+    assert!(guard.validate_outer(recorded).is_ok());
+
+    let normal = ToolExecutionOutput::Result {
+        content: "ok".to_owned(),
+        details: None,
+        is_error: false,
+        control: ToolControl::default(),
+    };
+    assert!(guard.validate_outer(normal).is_ok());
+}
 
 #[test]
 fn extension_error_preserves_structured_variants_and_contract_error_source() {

@@ -1,7 +1,7 @@
 use pcode_delta::JsonValue;
 use pcode_extension::{
-    ExtensionBundle, ExtensionHooks, ExtensionNamespace, ExtensionTaskHandler, ExtensionTaskStep,
-    PromptSectionHandler, ToolCaller, ToolHandler,
+    ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionNamespace, ExtensionTaskHandler,
+    ExtensionTaskStep, PromptSectionHandler, ToolCaller, ToolHandler,
 };
 use pcode_harness_domain::RESERVED_SYS_PREFIX;
 use pcode_harness_public::{AgentState, HarnessSettings};
@@ -190,24 +190,74 @@ impl ExtensionRegistry {
         &self.task_registry
     }
 
-    pub fn register(&self, bundle: Arc<dyn ExtensionBundle>) {
+    pub fn register(&self, bundle: Arc<dyn ExtensionBundle>) -> Result<(), ExtensionError> {
         let meta = bundle.metadata();
-        if meta.name.starts_with(RESERVED_SYS_PREFIX) {
-            return;
+        if meta.name.is_empty() || meta.name.starts_with(RESERVED_SYS_PREFIX) {
+            return Err(ExtensionError::invalid_input(format!(
+                "extension bundle name `{}` must be non-empty and must not use reserved `{RESERVED_SYS_PREFIX}` prefix",
+                meta.name
+            )));
         }
-        for ext_task in bundle.tasks() {
-            if !ext_task.kind().starts_with(RESERVED_SYS_PREFIX) {
-                self.task_registry.register(Arc::new(ExtensionTaskAdapter {
-                    inner: ext_task,
-                    session: self.session.clone(),
-                    settings: self.settings.clone(),
-                }));
+
+        let mut seen_tools = BTreeSet::new();
+        for tool in bundle.tools() {
+            let name = tool.descriptor().name;
+            if name.is_empty() || name.starts_with(RESERVED_SYS_PREFIX) {
+                return Err(ExtensionError::invalid_input(format!(
+                    "tool name `{name}` in extension `{}` must not be empty or use reserved `{RESERVED_SYS_PREFIX}` prefix",
+                    meta.name
+                )));
+            }
+            if !seen_tools.insert(name.clone()) {
+                return Err(ExtensionError::invalid_input(format!(
+                    "duplicate tool name `{name}` in extension `{}`",
+                    meta.name
+                )));
             }
         }
-        if let Ok(mut guard) = self.inner.write() {
-            guard.generation = guard.generation.saturating_add(1);
-            guard.bundles.insert(meta.name, bundle);
+
+        let mut seen_sections = BTreeSet::new();
+        for section in bundle.sections() {
+            let key = section.key().to_owned();
+            if key.is_empty() || !seen_sections.insert(key.clone()) {
+                return Err(ExtensionError::invalid_input(format!(
+                    "invalid or duplicate prompt section key `{key}` in extension `{}`",
+                    meta.name
+                )));
+            }
         }
+
+        let tasks = bundle.tasks();
+        let mut seen_tasks = BTreeSet::new();
+        for ext_task in &tasks {
+            let kind = ext_task.kind();
+            if kind.is_empty() || kind.starts_with(RESERVED_SYS_PREFIX) {
+                return Err(ExtensionError::invalid_input(format!(
+                    "task kind `{kind}` in extension `{}` must not be empty or use reserved `{RESERVED_SYS_PREFIX}` prefix",
+                    meta.name
+                )));
+            }
+            if !seen_tasks.insert(kind.to_owned()) {
+                return Err(ExtensionError::invalid_input(format!(
+                    "duplicate task kind `{kind}` in extension `{}`",
+                    meta.name
+                )));
+            }
+        }
+
+        let mut guard = self.inner.write().map_err(|err| {
+            ExtensionError::execution(format!("extension registry lock poisoned: {err}"))
+        })?;
+        for ext_task in tasks {
+            self.task_registry.register(Arc::new(ExtensionTaskAdapter {
+                inner: ext_task,
+                session: self.session.clone(),
+                settings: self.settings.clone(),
+            }));
+        }
+        guard.generation = guard.generation.saturating_add(1);
+        guard.bundles.insert(meta.name, bundle);
+        Ok(())
     }
 
     pub fn unregister(&self, name: &str) {

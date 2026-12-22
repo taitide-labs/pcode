@@ -56,11 +56,13 @@ async fn manual_compaction_tracks_live_compactions_honors_before_compact_and_cle
         },
         ..HarnessSettings::default()
     });
-    env.harness.register_extension(Arc::new(CustomCompactExt {
-        decision: BeforeCompactDecision::Summary {
-            summary: "custom deterministic summary".to_owned(),
-        },
-    }));
+    env.harness
+        .register_extension(Arc::new(CustomCompactExt {
+            decision: BeforeCompactDecision::Summary {
+                summary: "custom deterministic summary".to_owned(),
+            },
+        }))
+        .expect("register compact extension");
     env.provider
         .push_response(Ok(text_response(&"R1 ".repeat(40))));
     env.provider.push_response(Ok(text_response("R2 short")));

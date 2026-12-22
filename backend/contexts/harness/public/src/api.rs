@@ -5,6 +5,7 @@ use pcode_harness_session::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,7 +236,7 @@ pub struct AgentState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_turns: Option<u32>,
+    pub max_turns: Option<NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,7 +257,7 @@ pub struct HarnessSettings {
     pub tool_execution_mode: ToolExecutionMode,
     pub after_failed_run: AfterFailedRunPolicy,
     pub default_model: String,
-    pub default_max_turns: u32,
+    pub default_max_turns: NonZeroU32,
     pub retry: RetrySettings,
     pub compaction: CompactionSettings,
     pub stream_persist_within_ms: u64,
@@ -294,7 +295,7 @@ impl Default for HarnessSettings {
             tool_execution_mode: ToolExecutionMode::Parallel,
             after_failed_run: AfterFailedRunPolicy::Keep,
             default_model: "default/model".to_owned(),
-            default_max_turns: 16,
+            default_max_turns: NonZeroU32::MIN.saturating_add(15),
             retry: RetrySettings::default(),
             compaction: CompactionSettings::default(),
             stream_persist_within_ms: 500,

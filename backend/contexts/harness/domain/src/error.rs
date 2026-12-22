@@ -1,3 +1,4 @@
+use pcode_extension::ExtensionError;
 use pcode_harness_session::{ConversationId, SessionError};
 use thiserror::Error;
 
@@ -20,6 +21,9 @@ pub enum HarnessError {
 
     #[error("model provider error: {detail}")]
     ModelProvider { detail: String },
+
+    #[error("extension error: {0}")]
+    Extension(#[from] ExtensionError),
 
     #[error("session error: {0}")]
     Session(#[from] SessionError),

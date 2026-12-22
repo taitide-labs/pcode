@@ -1,8 +1,10 @@
 mod error;
+mod park_guard;
 mod traits;
 mod types;
 
 pub use error::ExtensionError;
+pub use park_guard::CompositeParkGuard;
 pub use pcode_contracts_core::{
     BoxFuture, ConversationId, DocumentAddress, DocumentScopeKey, EntryId, JoinPolicy, SignalKey,
     SignalSpec, SignalState, SubmissionId, TaskId, TaskOutcome, TaskOutcomeError, WakeReason,

@@ -180,15 +180,16 @@ impl Harness {
         commands::abort_submission(&self.session, submission_id).await
     }
 
-    pub fn register_extension(&self, bundle: Arc<dyn ExtensionBundle>) {
-        self.extensions.register(bundle);
+    pub fn register_extension(&self, bundle: Arc<dyn ExtensionBundle>) -> Result<(), HarnessError> {
+        self.extensions.register(bundle)?;
+        Ok(())
     }
 
     pub async fn reload_extension(
         &self,
         bundle: Arc<dyn ExtensionBundle>,
     ) -> Result<usize, HarnessError> {
-        self.extensions.register(bundle);
+        self.extensions.register(bundle)?;
         Ok(self
             .scheduler()
             .wake_sleeping_tasks(is_tool_parked_at_gate)

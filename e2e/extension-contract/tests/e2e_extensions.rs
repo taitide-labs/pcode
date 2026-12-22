@@ -72,8 +72,12 @@ async fn coding_tools_and_approval_gate_work_end_to_end() {
     let mut initial = BTreeMap::new();
     initial.insert("README.md".to_owned(), "hello pcode".to_owned());
     let coding = Arc::new(CodingToolsExtension::new(initial));
-    harness.register_extension(Arc::clone(&coding) as Arc<dyn pcode_extension::ExtensionBundle>);
-    harness.register_extension(Arc::new(ApprovalGateExtension::new("write_file")));
+    harness
+        .register_extension(Arc::clone(&coding) as Arc<dyn pcode_extension::ExtensionBundle>)
+        .expect("register coding extension");
+    harness
+        .register_extension(Arc::new(ApprovalGateExtension::new("write_file")))
+        .expect("register approval gate extension");
 
     let cid = harness.root().await.expect("root");
     provider.push_response(Ok(tool_turn(
@@ -145,7 +149,9 @@ async fn zero_process_subagent_inherits_agent_and_completes_durably() {
         HarnessSettings::default(),
     )
     .expect("open");
-    harness.register_extension(Arc::new(SubagentExtension));
+    harness
+        .register_extension(Arc::new(SubagentExtension))
+        .expect("register subagent extension");
 
     let cid = harness
         .create_conversation(
@@ -198,7 +204,9 @@ async fn composite_mcp_hidden_nested_tools_wrap_tool_and_deferred_tool_search_wo
     )
     .expect("open");
     let mcp = Arc::new(CompositeMcpExtension::new());
-    harness.register_extension(Arc::clone(&mcp) as Arc<dyn pcode_extension::ExtensionBundle>);
+    harness
+        .register_extension(Arc::clone(&mcp) as Arc<dyn pcode_extension::ExtensionBundle>)
+        .expect("register mcp extension");
 
     let cid = harness.root().await.expect("root");
 

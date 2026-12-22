@@ -510,7 +510,7 @@ impl GenerationTaskHandler {
                     handoff_text,
                     &mut active_start,
                 )?;
-                let max_turns = agent.max_turns.unwrap_or(settings.default_max_turns);
+                let max_turns = agent.max_turns.unwrap_or(settings.default_max_turns).get();
                 let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
                 apply_round_decision_in_tx(
                     w,

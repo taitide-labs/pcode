@@ -1,14 +1,15 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_domain::{
-    AssistantStopReason, BoundaryKind, CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_TOOL_RESULT,
-    ENTRY_USER, GenerationCheckpoint, InboxState, ModelMessage, ModelToolCall, ToolCheckpoint,
-    compute_system_prompt_diff, derive_context, is_display_only_write, is_stale_head_write,
+    AssistantStopReason, BoundaryKind, CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_COMPACTION,
+    ENTRY_RESET, ENTRY_TOOL_RESULT, ENTRY_USER, GenerationCheckpoint, InboxState, ModelMessage,
+    ModelToolCall, ToolCheckpoint, compute_system_prompt_diff, decode_entry_draft, derive_context,
+    encode_entry_draft, has_queued_reset, is_display_only_write, is_stale_head_write,
     messages_before_cut, select_boundary, select_compaction_range,
     should_trigger_threshold_compaction, withdraw_on_abort,
 };
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, RetrySettings};
 use pcode_harness_session::{
-    ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId, TaskId,
+    ContextEdit, ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId, TaskId,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -480,5 +481,59 @@ fn messages_before_cut_includes_prior_head_summary_and_excludes_system_messages(
         select_compaction_range(&head_and_one, 1),
         None,
         "head marker alone plus a single non-marker entry must not produce a compaction cutpoint"
+    );
+}
+
+#[test]
+fn entry_draft_encode_decode_roundtrips_heads_edits_and_detects_queued_reset() {
+    let self_reset = EntryDraft {
+        kind: ENTRY_RESET.to_owned(),
+        model: Some(vec![json!({ "role": "user", "content": "handoff" })]),
+        data: Some(json!({ "reason": "manual" })),
+        head: Some(EntryHead::SelfEntry),
+        edits: vec![ContextEdit::Omit { target: eid(2) }],
+        by_task_id: TaskId::new(9),
+    };
+    let encoded_reset = encode_entry_draft(&self_reset);
+    assert_eq!(
+        decode_entry_draft(&encoded_reset),
+        Some(self_reset),
+        "SelfEntry reset draft with edits must roundtrip faithfully"
+    );
+
+    let anchored = EntryDraft {
+        kind: ENTRY_COMPACTION.to_owned(),
+        model: None,
+        data: None,
+        head: Some(EntryHead::Entry(eid(5))),
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    let encoded_anchored = encode_entry_draft(&anchored);
+    assert_eq!(
+        decode_entry_draft(&encoded_anchored),
+        Some(anchored),
+        "numeric EntryHead draft must roundtrip without collapsing to SelfEntry"
+    );
+
+    let inbox_with_reset = InboxState {
+        items: vec![InboxItem::Write {
+            id: sid(1),
+            entry: encoded_reset,
+        }],
+    };
+    assert!(
+        has_queued_reset(&inbox_with_reset),
+        "queued SelfEntry write must be detected as a pending reset"
+    );
+    let inbox_without_reset = InboxState {
+        items: vec![InboxItem::Write {
+            id: sid(2),
+            entry: encoded_anchored,
+        }],
+    };
+    assert!(
+        !has_queued_reset(&inbox_without_reset),
+        "anchored non-self head write must not be treated as a reset"
     );
 }

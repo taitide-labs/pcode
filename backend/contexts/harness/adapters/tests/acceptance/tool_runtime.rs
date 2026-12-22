@@ -132,12 +132,14 @@ async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
     let order = Arc::new(Mutex::new(Vec::new()));
     let allow = Arc::new(AtomicBool::new(true));
     let gate_calls = Arc::new(AtomicUsize::new(0));
-    env.harness.register_extension(Arc::new(RecordingExt {
-        order: Arc::clone(&order),
-        allow_gate: Arc::clone(&allow),
-        gate_calls: Arc::clone(&gate_calls),
-        stream_chunk: Some("progress-chunk".to_owned()),
-    }));
+    env.harness
+        .register_extension(Arc::new(RecordingExt {
+            order: Arc::clone(&order),
+            allow_gate: Arc::clone(&allow),
+            gate_calls: Arc::clone(&gate_calls),
+            stream_chunk: Some("progress-chunk".to_owned()),
+        }))
+        .expect("register recording extension");
 
     let mut a1 = JsonObject::new();
     a1.insert("label".to_owned(), json!("first"));
@@ -235,12 +237,14 @@ async fn reload_extension_wakes_gate_parked_tool_immediately() {
     let order = Arc::new(Mutex::new(Vec::new()));
     let allow = Arc::new(AtomicBool::new(false));
     let gate_calls = Arc::new(AtomicUsize::new(0));
-    env.harness.register_extension(Arc::new(RecordingExt {
-        order: Arc::clone(&order),
-        allow_gate: Arc::clone(&allow),
-        gate_calls: Arc::clone(&gate_calls),
-        stream_chunk: None,
-    }));
+    env.harness
+        .register_extension(Arc::new(RecordingExt {
+            order: Arc::clone(&order),
+            allow_gate: Arc::clone(&allow),
+            gate_calls: Arc::clone(&gate_calls),
+            stream_chunk: None,
+        }))
+        .expect("register recording extension");
 
     env.provider
         .push_response(Ok(tool_response(vec![ModelToolCall {

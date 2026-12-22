@@ -325,9 +325,11 @@ async fn context_overflow_spawns_blocking_compaction_and_retries_request() {
 async fn on_yield_continues_run_and_two_phase_after_run_receives_real_answer_entry_id() {
     let env = open_memory_env(HarnessSettings::default());
     let audited = Arc::new(Mutex::new(Vec::new()));
-    env.harness.register_extension(Arc::new(ReviewAndAuditExt {
-        recorded_entries: Arc::clone(&audited),
-    }));
+    env.harness
+        .register_extension(Arc::new(ReviewAndAuditExt {
+            recorded_entries: Arc::clone(&audited),
+        }))
+        .expect("register review extension");
     env.provider.push_response(Ok(text_response("DRAFT text")));
     env.provider.push_response(Ok(text_response("FINAL text")));
 
