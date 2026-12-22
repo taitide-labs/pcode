@@ -190,8 +190,8 @@ pub struct UsageCounters {
     pub calls: u64,
 }
 
-impl UsageCounters {
-    pub const fn add_assign(&mut self, other: Self) {
+impl std::ops::AddAssign for UsageCounters {
+    fn add_assign(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.calls = self.calls.saturating_add(other.calls);

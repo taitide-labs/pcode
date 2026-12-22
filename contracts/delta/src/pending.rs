@@ -43,6 +43,10 @@ impl PendingOps {
         if ops.is_empty() {
             return;
         }
+        if ops.len() > MAX_PENDING_OPS {
+            self.state = State::Replace;
+            return;
+        }
         if ops.first().is_some_and(is_replace) {
             self.state = State::Batch(ops.to_vec());
             return;

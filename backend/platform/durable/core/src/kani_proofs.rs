@@ -48,7 +48,9 @@ fn verify_seq_next_strictly_monotonic_below_max() {
     let raw: u64 = kani::any();
     kani::assume(raw >= 1 && raw < u64::MAX);
     if let Some(seq) = Seq::new(raw) {
-        let next = seq.next();
+        let Some(next) = seq.checked_next() else {
+            return;
+        };
         assert!(next > seq);
         assert_eq!(next.get(), raw + 1);
     }

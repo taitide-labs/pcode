@@ -801,7 +801,7 @@ impl WriteTx<'_> {
             Some(crate::SignalMemoEntry::Value { .. }) => {
                 return Ok(crate::SignalDeliveryResult::Duplicate);
             }
-            Some(crate::SignalMemoEntry::Expired { .. }) => {
+            Some(crate::SignalMemoEntry::Expired) => {
                 return Ok(crate::SignalDeliveryResult::Closed);
             }
             None => {}
@@ -815,13 +815,9 @@ impl WriteTx<'_> {
             && now_ms >= deadline
             && signals
                 .iter()
-                .any(|sig| sig.signal == spec.name() && sig.key == key)
+                .any(|sig| sig.signal() == spec.name() && sig.key() == key)
         {
-            env.set_signal_memo(
-                spec.name(),
-                key,
-                &crate::SignalMemoEntry::Expired { expired: true },
-            )?;
+            env.set_signal_memo(spec.name(), key, &crate::SignalMemoEntry::Expired)?;
             env.write_into(&mut record)?;
             self.upsert_task(record)?;
             return Ok(crate::SignalDeliveryResult::Closed);

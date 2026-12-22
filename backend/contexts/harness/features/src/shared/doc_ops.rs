@@ -363,11 +363,11 @@ pub(crate) fn record_model_usage_in_tx(
     let key = model_key.to_owned();
     mutate_doc_in_tx::<UsageState, _, _>(w, conversation_id, &usage_doc_spec(), move |usage| {
         let entry = usage.models.entry(key).or_default();
-        entry.add_assign(UsageCounters {
+        *entry += UsageCounters {
             input_tokens,
             output_tokens,
             calls: 1,
-        });
+        };
         Ok(())
     })
 }

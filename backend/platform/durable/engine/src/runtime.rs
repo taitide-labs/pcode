@@ -175,18 +175,23 @@ fn validate_sleeping_state(
         });
     }
     for sig in signals {
-        match env.get_signal_memo(&sig.signal, &sig.key)? {
+        match env.get_signal_memo(sig.signal(), sig.key())? {
             Some(SignalMemoEntry::Value { consumed: true, .. }) => {
                 return Err(SessionError::InvalidTaskState {
                     detail: format!(
                         "signal key `{}/{}` was already consumed",
-                        sig.signal, sig.key
+                        sig.signal(),
+                        sig.key()
                     ),
                 });
             }
-            Some(SignalMemoEntry::Expired { .. }) => {
+            Some(SignalMemoEntry::Expired) => {
                 return Err(SessionError::InvalidTaskState {
-                    detail: format!("signal key `{}/{}` already expired", sig.signal, sig.key),
+                    detail: format!(
+                        "signal key `{}/{}` already expired",
+                        sig.signal(),
+                        sig.key()
+                    ),
                 });
             }
             Some(SignalMemoEntry::Value {
@@ -428,7 +433,7 @@ impl TaskRuntime {
         let env = TaskEnvelopeData::from_record(&record)?;
         match env.get_signal_memo(spec.name(), key)? {
             None => Ok(None),
-            Some(SignalMemoEntry::Expired { .. }) => Ok(Some(SignalState::Expired)),
+            Some(SignalMemoEntry::Expired) => Ok(Some(SignalState::Expired)),
             Some(SignalMemoEntry::Value { version, value, .. }) => {
                 let migrated = spec.migrate_value(value, version)?;
                 Ok(Some(SignalState::Value { value: migrated }))

@@ -212,9 +212,10 @@ impl Model for RealOwnershipModel {
                     return None;
                 }
                 for (id, reason) in marks {
-                    let next_mark = match reason {
-                        Some(AbortReason::Restart) => AbortMark::Restart,
-                        None => AbortMark::User,
+                    let next_mark = if reason == Some(AbortReason::Restart) {
+                        AbortMark::Restart
+                    } else {
+                        AbortMark::User
                     };
                     match id.get() {
                         2 => s.mid.abort = next_mark,
@@ -483,8 +484,8 @@ proptest! {
         };
         if signal_present {
             env.set_signal_memo(
-                &sig_key.signal,
-                &sig_key.key,
+                sig_key.signal(),
+                sig_key.key(),
                 &SignalMemoEntry::Value {
                     version: 1,
                     value: json!({ "ok": true }),
@@ -499,8 +500,8 @@ proptest! {
             prop_assert_eq!(
                 sw.reason,
                 WakeReason::Signal {
-                    signal: sig_key.signal,
-                    key: sig_key.key,
+                    signal: sig_key.signal().to_owned(),
+                    key: sig_key.key().to_owned(),
                 }
             );
         } else if now_ms >= deadline {

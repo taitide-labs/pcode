@@ -163,11 +163,11 @@ fn apply_sleep_wakeup_memos(
     };
     if let Some(ref sig) = sw.consume_key
         && let Some(SignalMemoEntry::Value { version, value, .. }) =
-            env.get_signal_memo(&sig.signal, &sig.key)?
+            env.get_signal_memo(sig.signal(), sig.key())?
     {
         env.set_signal_memo(
-            &sig.signal,
-            &sig.key,
+            sig.signal(),
+            sig.key(),
             &SignalMemoEntry::Value {
                 version,
                 value,
@@ -176,11 +176,7 @@ fn apply_sleep_wakeup_memos(
         )?;
     }
     for exp in &sw.expire_keys {
-        env.set_signal_memo(
-            &exp.signal,
-            &exp.key,
-            &SignalMemoEntry::Expired { expired: true },
-        )?;
+        env.set_signal_memo(exp.signal(), exp.key(), &SignalMemoEntry::Expired)?;
     }
     Ok(())
 }

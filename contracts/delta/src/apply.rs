@@ -10,6 +10,26 @@ pub fn apply(target: Option<JsonValue>, ops: &[Op]) -> Result<JsonValue, DeltaEr
     })
 }
 
+pub(crate) fn apply_in_place(root: &mut JsonValue, op: &Op) -> Result<(), DeltaError> {
+    match op {
+        Op::ReplaceRoot(value) => {
+            *root = value.clone();
+            Ok(())
+        }
+        Op::Set { path, value } => apply_set(root, path, value.clone()),
+        Op::Delete { path } => apply_delete(root, path),
+        Op::AppendString { path, text } => apply_append(root, path, text),
+        Op::TruncateString { path, count } => apply_truncate(root, path, *count),
+        Op::SpliceArray {
+            path,
+            index,
+            remove,
+            items,
+        } => apply_splice(root, path, *index, *remove, items),
+        Op::PermuteArray { path, permutation } => apply_permute(root, path, permutation),
+    }
+}
+
 pub fn apply_immutable(target: Option<&JsonValue>, ops: &[Op]) -> Result<JsonValue, DeltaError> {
     apply(target.cloned(), ops)
 }
@@ -35,19 +55,12 @@ fn apply_one(root: &mut Option<JsonValue>, op: &Op) -> Result<(), DeltaError> {
             *root = Some(value.clone());
             Ok(())
         }
-        Op::Set { path, value } => apply_set(require_root_mut(root)?, path, value.clone()),
-        Op::Delete { path } => apply_delete(require_root_mut(root)?, path),
-        Op::AppendString { path, text } => apply_append(require_root_mut(root)?, path, text),
-        Op::TruncateString { path, count } => apply_truncate(require_root_mut(root)?, path, *count),
-        Op::SpliceArray {
-            path,
-            index,
-            remove,
-            items,
-        } => apply_splice(require_root_mut(root)?, path, *index, *remove, items),
-        Op::PermuteArray { path, permutation } => {
-            apply_permute(require_root_mut(root)?, path, permutation)
-        }
+        Op::Set { .. }
+        | Op::Delete { .. }
+        | Op::AppendString { .. }
+        | Op::TruncateString { .. }
+        | Op::SpliceArray { .. }
+        | Op::PermuteArray { .. } => apply_in_place(require_root_mut(root)?, op),
     }
 }
 
@@ -62,7 +75,7 @@ fn resolve_mut<'a>(root: &'a mut JsonValue, path: &Path) -> Result<&'a mut JsonV
     for segment in path.as_slice() {
         current = match (current, segment) {
             (JsonValue::Object(map), Segment::Key(key)) => {
-                map.get_mut(key)
+                map.get_mut(key.as_str())
                     .ok_or_else(|| DeltaError::UnresolvablePath {
                         detail: format!("missing object key `{key}`"),
                     })?
@@ -97,7 +110,7 @@ fn apply_set(
     let parent = resolve_mut(root, &parent_path)?;
     match (parent, last) {
         (JsonValue::Object(map), Segment::Key(key)) => {
-            map.insert(key.clone(), value);
+            map.insert(key.as_str().to_owned(), value);
             Ok(())
         }
         (JsonValue::Array(arr), Segment::Index(idx)) => {
@@ -129,7 +142,7 @@ fn apply_delete(root: &mut JsonValue, path: &NonEmptyPath) -> Result<(), DeltaEr
     let parent = resolve_mut(root, &parent_path)?;
     match (parent, last) {
         (JsonValue::Object(map), Segment::Key(key)) => {
-            map.remove(key);
+            map.remove(key.as_str());
             Ok(())
         }
         (JsonValue::Array(arr), Segment::Index(idx)) => {
@@ -212,16 +225,15 @@ fn apply_permute(
             ),
         });
     }
-    let previous = arr.clone();
-    let mut reordered = Vec::with_capacity(previous.len());
+    let mut slots: Vec<Option<JsonValue>> = arr.drain(..).map(Some).collect();
+    let mut reordered = Vec::with_capacity(slots.len());
     for &src_idx in permutation.as_slice() {
-        let item =
-            previous
-                .get(src_idx)
-                .cloned()
-                .ok_or_else(|| DeltaError::InvalidPermutation {
-                    detail: format!("permutation index {src_idx} out of bounds"),
-                })?;
+        let item = slots
+            .get_mut(src_idx)
+            .and_then(Option::take)
+            .ok_or_else(|| DeltaError::InvalidPermutation {
+                detail: format!("permutation index {src_idx} out of bounds"),
+            })?;
         reordered.push(item);
     }
     *arr = reordered;

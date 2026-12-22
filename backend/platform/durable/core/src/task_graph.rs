@@ -427,12 +427,12 @@ pub fn evaluate_sleep_wakeup(envelope: &TaskEnvelopeData, now_ms: u64) -> Option
     for sig in signals {
         if let Ok(Some(SignalMemoEntry::Value {
             consumed: false, ..
-        })) = envelope.get_signal_memo(&sig.signal, &sig.key)
+        })) = envelope.get_signal_memo(sig.signal(), sig.key())
         {
             return Some(SleepWakeup {
                 reason: WakeReason::Signal {
-                    signal: sig.signal.clone(),
-                    key: sig.key.clone(),
+                    signal: sig.signal().to_owned(),
+                    key: sig.key().to_owned(),
                 },
                 consume_key: Some(sig.clone()),
                 expire_keys: Vec::new(),
@@ -454,7 +454,7 @@ pub fn evaluate_sleep_wakeup(envelope: &TaskEnvelopeData, now_ms: u64) -> Option
             .iter()
             .filter(|sig| {
                 !matches!(
-                    envelope.get_signal_memo(&sig.signal, &sig.key),
+                    envelope.get_signal_memo(sig.signal(), sig.key()),
                     Ok(Some(SignalMemoEntry::Value { .. }))
                 )
             })

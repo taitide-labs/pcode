@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum DeltaError {
     #[error("unsafe path segment: {segment}")]
     UnsafePathSegment { segment: String },
