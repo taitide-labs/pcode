@@ -116,7 +116,7 @@ jobs:
           TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
-          cargo clippy -q --workspace --all-targets --locked --target "$TARGET" -- -D warnings
+          cargo clippy -q --workspace --all-targets --all-features --locked --target "$TARGET" -- -D warnings
           mise run test -- --workspace --target "$TARGET"
       - name: Package desktop app with NSH
         shell: bash

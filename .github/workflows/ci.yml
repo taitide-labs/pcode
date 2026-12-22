@@ -61,8 +61,7 @@ jobs:
               - '!.github/ISSUE_TEMPLATE/**'
               - '!.github/codeql/**'
               - '!.github/workflows/pr-title.yml'
-              - '!.github/workflows/mutants.yml'
-              - '!.github/workflows/security.yml'
+              - '!.github/workflows/nightly.yml'
               - '!.github/workflows/release.yml'
             deps:
               - '**/Cargo.toml'
@@ -100,6 +99,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: ci
     permissions:
       contents: read
     steps:
