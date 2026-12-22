@@ -81,15 +81,29 @@ pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec
     let Some(cut_idx) = non_markers.iter().position(|c| c.entry_id == first_kept) else {
         return Vec::new();
     };
+    let is_non_system =
+        |msg: &JsonValue| msg.get("role").and_then(JsonValue::as_str) != Some("system");
     let mut messages = Vec::new();
     if let Some(hid) = head_id
         && let Some(head_contrib) = context.contributions.iter().find(|c| c.entry_id == hid)
     {
-        messages.extend(head_contrib.messages.clone());
+        messages.extend(
+            head_contrib
+                .messages
+                .iter()
+                .filter(|m| is_non_system(m))
+                .cloned(),
+        );
     }
     if let Some(prefix) = non_markers.get(..cut_idx) {
         for contrib in prefix {
-            messages.extend(contrib.messages.clone());
+            messages.extend(
+                contrib
+                    .messages
+                    .iter()
+                    .filter(|m| is_non_system(m))
+                    .cloned(),
+            );
         }
     }
     messages

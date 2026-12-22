@@ -360,3 +360,125 @@ fn compaction_never_cuts_between_assistant_and_tool_result_and_supports_o1_reext
         Some(100_000)
     ));
 }
+
+#[test]
+fn compaction_cutpoint_allows_user_before_new_assistant_tool_round_and_rejects_user_before_orphan_tool_result()
+ {
+    let safe_ctx = pcode_harness_domain::DerivedContext {
+        head: None,
+        messages: Vec::new(),
+        contributions: vec![
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(1),
+                messages: vec![json!({ "role": "user", "content": "A".repeat(400) })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(2),
+                messages: vec![json!({ "role": "user", "content": "U".repeat(200) })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(3),
+                messages: vec![json!({ "role": "assistant", "content": "a" })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(4),
+                messages: vec![json!({ "role": "toolResult", "content": "ok" })],
+            },
+        ],
+    };
+    let safe_sel = select_compaction_range(&safe_ctx, 40).expect("valid user cutpoint");
+    assert_eq!(
+        safe_sel.first_kept,
+        eid(2),
+        "user entry followed by a fresh assistant and its toolResult is a safe cutpoint"
+    );
+
+    let unsafe_user_ctx = pcode_harness_domain::DerivedContext {
+        head: None,
+        messages: Vec::new(),
+        contributions: vec![
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(1),
+                messages: vec![json!({ "role": "user", "content": "A".repeat(400) })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(2),
+                messages: vec![json!({ "role": "assistant", "content": "B".repeat(200) })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(3),
+                messages: vec![json!({ "role": "user", "content": "interleaved steer" })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(4),
+                messages: vec![json!({ "role": "toolResult", "content": "result for e2" })],
+            },
+        ],
+    };
+    let unsafe_sel =
+        select_compaction_range(&unsafe_user_ctx, 20).expect("fallback to assistant cutpoint");
+    assert_eq!(
+        unsafe_sel.first_kept,
+        eid(2),
+        "user entry immediately preceding an earlier assistant's toolResult must not be chosen as cutpoint"
+    );
+}
+
+#[test]
+fn messages_before_cut_includes_prior_head_summary_and_excludes_system_messages() {
+    let ctx = pcode_harness_domain::DerivedContext {
+        head: Some(eid(1)),
+        messages: Vec::new(),
+        contributions: vec![
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(1),
+                messages: vec![json!({ "role": "user", "content": "[old summary marker]" })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(2),
+                messages: vec![json!({ "role": "system", "content": "sys prompt" })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(3),
+                messages: vec![json!({ "role": "user", "content": "early question" })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(4),
+                messages: vec![json!({ "role": "user", "content": "recent question" })],
+            },
+        ],
+    };
+
+    let extracted = messages_before_cut(&ctx, eid(4));
+    assert_eq!(
+        extracted,
+        vec![
+            json!({ "role": "user", "content": "[old summary marker]" }),
+            json!({ "role": "user", "content": "early question" }),
+        ],
+        "messages_before_cut must include prior head summary, omit system messages, and preserve order"
+    );
+    let sel = select_compaction_range(&ctx, 1).expect("select range after head marker");
+    assert_eq!(sel.first_kept, eid(4));
+    assert_eq!(sel.messages_to_summarize, extracted);
+
+    let head_and_one = pcode_harness_domain::DerivedContext {
+        head: Some(eid(1)),
+        messages: Vec::new(),
+        contributions: vec![
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(1),
+                messages: vec![json!({ "role": "user", "content": "[old summary marker]" })],
+            },
+            pcode_harness_domain::EntryContribution {
+                entry_id: eid(2),
+                messages: vec![json!({ "role": "user", "content": "only one message" })],
+            },
+        ],
+    };
+    assert_eq!(
+        select_compaction_range(&head_and_one, 1),
+        None,
+        "head marker alone plus a single non-marker entry must not produce a compaction cutpoint"
+    );
+}
