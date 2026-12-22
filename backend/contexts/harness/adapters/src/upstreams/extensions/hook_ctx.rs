@@ -20,10 +20,10 @@ use pcode_harness_public::{
 use serde_json::json;
 use std::sync::Arc;
 
-use crate::commands;
-use crate::doc_ops::{mutate_doc_in_tx, read_doc_typed};
-use crate::registry::ExtensionRegistry;
+use super::ExtensionRegistry;
 use pcode_durable_engine::TaskRuntime;
+use pcode_harness_features::commands;
+use pcode_harness_features::doc_ops::{mutate_doc_in_tx, read_doc_typed};
 const MAX_SUBJECT_JSON_LEN: usize = 1_024;
 
 fn nested_call_doc_spec() -> DocumentSpec {

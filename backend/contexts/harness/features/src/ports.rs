@@ -1,7 +1,12 @@
 use pcode_delta::JsonValue;
-use pcode_durable_engine::BoxFuture;
-use pcode_extension::ToolDescriptor;
+use pcode_durable_engine::{BoxFuture, TaskRegistry, TaskRuntime, WakeReason};
+use pcode_extension::{
+    ExtensionHooks, ExtensionNamespace, PromptSectionHandler, ToolDescriptor, ToolExecutionContext,
+    ToolHandler,
+};
 use pcode_harness_domain::{AssistantStopReason, ModelToolCall};
+use pcode_harness_public::AgentState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -84,4 +89,50 @@ pub trait ModelProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<(), ModelProviderError>> {
         Box::pin(async { Ok(()) })
     }
+}
+
+#[derive(Clone, Default)]
+pub struct ResolvedAgent {
+    pub generation: u64,
+    pub tools: BTreeMap<String, Arc<dyn ToolHandler>>,
+    pub callable: BTreeMap<String, Arc<dyn ToolHandler>>,
+    pub deferred: BTreeSet<String>,
+    pub namespaces: BTreeMap<String, ExtensionNamespace>,
+    pub sections: Vec<Arc<dyn PromptSectionHandler>>,
+    pub hooks: Vec<Arc<dyn ExtensionHooks>>,
+}
+
+impl std::fmt::Debug for ResolvedAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAgent")
+            .field("generation", &self.generation)
+            .field("tool_count", &self.tools.len())
+            .field("callable_count", &self.callable.len())
+            .field("deferred_count", &self.deferred.len())
+            .field("namespace_count", &self.namespaces.len())
+            .field("section_count", &self.sections.len())
+            .field("hook_count", &self.hooks.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolContextOptions {
+    pub call_id: String,
+    pub wake: Option<WakeReason>,
+    pub checkpoint: Option<JsonValue>,
+    pub caller_is_unsafe: bool,
+    pub allow_nested_tools: bool,
+}
+
+pub trait ExtensionHost: Send + Sync {
+    fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent;
+
+    fn task_registry(&self) -> TaskRegistry;
+
+    fn tool_context<'a>(
+        &self,
+        runtime: &'a TaskRuntime,
+        options: ToolContextOptions,
+    ) -> Box<dyn ToolExecutionContext + 'a>;
 }

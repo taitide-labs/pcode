@@ -3,6 +3,17 @@ use pcode_harness_public::{CompactionReason, RunFailureReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "camelCase")]
+pub enum RunStage {
+    #[default]
+    Active,
+    Yielding {
+        answer: EntryId,
+    },
+    AfterRun,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunState {
@@ -13,10 +24,25 @@ pub struct RunState {
     pub turns: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_entry: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub yield_answer: Option<EntryId>,
     #[serde(default)]
-    pub after_run: bool,
+    pub stage: RunStage,
+}
+
+impl RunState {
+    #[must_use]
+    pub const fn new_active(
+        task_id: TaskId,
+        inputs: Vec<SubmissionId>,
+        first_entry: Option<EntryId>,
+    ) -> Self {
+        Self {
+            task_id,
+            inputs,
+            turns: 0,
+            first_entry,
+            stage: RunStage::Active,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

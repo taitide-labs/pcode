@@ -2,8 +2,7 @@ use pcode_delta::JsonObject;
 use pcode_durable_engine::SignalKey;
 use pcode_extension::BeforeToolDecision;
 
-use crate::ResolvedAgent;
-use crate::automations::hook_ctx::ScopedTaskContext;
+use crate::{ResolvedAgent, ToolContextOptions};
 use pcode_durable_engine::TaskRuntime;
 
 use super::ToolTaskHandler;
@@ -24,17 +23,12 @@ pub(super) async fn evaluate_before_tool_gates(
     mut args: JsonObject,
     runtime: &TaskRuntime,
 ) -> GateEvaluation {
-    let hook_ctx = ScopedTaskContext::new(
-        handler.session.clone(),
-        handler.settings.clone(),
-        runtime,
-        String::new(),
-        None,
-        None,
-    );
+    let hook_ctx = handler
+        .extensions
+        .tool_context(runtime, ToolContextOptions::default());
 
     for hook in &resolved.hooks {
-        match hook.before_tool(tool_name, &args, &hook_ctx).await {
+        match hook.before_tool(tool_name, &args, &*hook_ctx).await {
             Ok(BeforeToolDecision::Allow { arguments }) => {
                 if let Some(new_args) = arguments {
                     args = new_args;

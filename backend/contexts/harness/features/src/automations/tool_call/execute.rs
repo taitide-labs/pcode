@@ -5,8 +5,8 @@ use pcode_durable_engine::{
     WriteTx,
 };
 use pcode_extension::{
-    AfterToolInput, NestedToolExecutionResult, ReplayPolicy, ToolControl, ToolExecutionOutput,
-    ToolPark,
+    AfterToolInput, NestedToolExecutionResult, ReplayPolicy, ToolControl, ToolExecutionContext,
+    ToolExecutionOutput, ToolPark,
 };
 use pcode_harness_domain::{
     DOC_AGENT, DOC_NESTED_CALL, ENTRY_TOOL_RESULT, LiveState, ModelMessage, ToolCheckpoint,
@@ -18,9 +18,8 @@ use pcode_durable_engine::TaskRuntime;
 use serde_json::json;
 use std::sync::Arc;
 
-use crate::ResolvedAgent;
-use crate::automations::hook_ctx::ScopedTaskContext;
 use crate::doc_ops::{mutate_doc_in_tx, read_doc_typed};
+use crate::{ResolvedAgent, ToolContextOptions};
 
 use super::ToolTaskHandler;
 
@@ -114,15 +113,48 @@ fn truncate_output(content: String) -> (String, usize, usize, Vec<JsonValue>) {
     (kept, dropped_bytes, dropped_lines, diagnostics)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolTaskSettlement {
+    Completed { is_error: bool },
+    Failed { is_error: bool },
+    Aborted,
+}
+
+impl ToolTaskSettlement {
+    const fn from_execution(threw_err: bool, is_error: bool) -> Self {
+        if threw_err {
+            Self::Failed { is_error }
+        } else {
+            Self::Completed { is_error }
+        }
+    }
+
+    const fn is_error(self) -> bool {
+        match self {
+            Self::Completed { is_error } | Self::Failed { is_error } => is_error,
+            Self::Aborted => true,
+        }
+    }
+
+    const fn set_is_error(&mut self, next: bool) {
+        match self {
+            Self::Completed { is_error } | Self::Failed { is_error } => *is_error = next,
+            Self::Aborted => {}
+        }
+    }
+
+    const fn runs_after_tool_hooks(self) -> bool {
+        !matches!(self, Self::Aborted)
+    }
+}
+
 pub(super) struct ToolResultPayload {
     pub(super) call_id: String,
     pub(super) tool_name: String,
     pub(super) content: String,
     pub(super) details: Option<JsonValue>,
-    pub(super) is_error: bool,
     pub(super) control: ToolControl,
-    pub(super) aborted: bool,
-    pub(super) task_failed: bool,
+    pub(super) settlement: ToolTaskSettlement,
     pub(super) diagnostics: Vec<JsonValue>,
     pub(super) dropped_bytes: usize,
     pub(super) dropped_lines: usize,
@@ -135,10 +167,8 @@ impl ToolResultPayload {
             tool_name,
             content,
             details: None,
-            is_error: true,
             control: ToolControl::default(),
-            aborted: false,
-            task_failed: false,
+            settlement: ToolTaskSettlement::Completed { is_error: true },
             diagnostics: Vec::new(),
             dropped_bytes: 0,
             dropped_lines: 0,
@@ -241,7 +271,7 @@ fn parse_tool_call_meta(task: &TaskRecord) -> Result<(bool, String), SessionErro
 async fn invoke_tool_handler(
     tool: &Arc<dyn pcode_extension::ToolHandler>,
     args: &JsonObject,
-    ctx: &ScopedTaskContext<'_>,
+    ctx: &dyn ToolExecutionContext,
 ) -> (ToolExecutionOutput, bool) {
     match tool.execute(args, ctx).await {
         Ok(out) => (out, false),
@@ -263,10 +293,8 @@ fn interrupted_tool_payload(call_id: String, tool_name: String) -> ToolResultPay
         tool_name,
         content: "Tool interrupted by host restart (tool_interrupted); not replayed because replay_policy is Unsafe".to_owned(),
         details: Some(json!({ "interrupted": true })),
-        is_error: true,
         control: ToolControl::default(),
-        aborted: false,
-        task_failed: true,
+        settlement: ToolTaskSettlement::Failed { is_error: true },
         diagnostics: vec![json!({ "severity": "error", "code": "tool_interrupted" })],
         dropped_bytes: 0,
         dropped_lines: 0,
@@ -339,17 +367,18 @@ pub(super) async fn execute_committed_intent(
         .await;
     }
 
-    let ctx = ScopedTaskContext::new(
-        handler.session.clone(),
-        handler.settings.clone(),
+    let ctx = handler.extensions.tool_context(
         runtime,
-        call_id.clone(),
-        wake,
-        tool_cp,
-    )
-    .with_extensions(handler.extensions.clone(), !current_safe);
+        ToolContextOptions {
+            call_id: call_id.clone(),
+            wake,
+            checkpoint: tool_cp,
+            caller_is_unsafe: !current_safe,
+            allow_nested_tools: true,
+        },
+    );
 
-    let (output, threw_err) = invoke_tool_handler(&tool, &args, &ctx).await;
+    let (output, threw_err) = invoke_tool_handler(&tool, &args, &*ctx).await;
 
     match output {
         ToolExecutionOutput::Result {
@@ -380,10 +409,8 @@ pub(super) async fn execute_committed_intent(
                 tool_name,
                 content: truncated,
                 details,
-                is_error,
                 control,
-                aborted: false,
-                task_failed: threw_err,
+                settlement: ToolTaskSettlement::from_execution(threw_err, is_error),
                 diagnostics,
                 dropped_bytes,
                 dropped_lines,
@@ -491,14 +518,13 @@ pub(super) async fn commit_tool_result(
     mut payload: ToolResultPayload,
     runtime: &TaskRuntime,
 ) -> Result<(), SessionError> {
-    if !payload.aborted {
-        let hook_ctx = ScopedTaskContext::new(
-            handler.session.clone(),
-            handler.settings.clone(),
+    if payload.settlement.runs_after_tool_hooks() {
+        let hook_ctx = handler.extensions.tool_context(
             runtime,
-            payload.call_id.clone(),
-            None,
-            None,
+            ToolContextOptions {
+                call_id: payload.call_id.clone(),
+                ..ToolContextOptions::default()
+            },
         );
         for hook in &resolved.hooks {
             let hook_in = AfterToolInput {
@@ -506,9 +532,9 @@ pub(super) async fn commit_tool_result(
                 tool_name: payload.tool_name.clone(),
                 content: payload.content.clone(),
                 details: payload.details.clone(),
-                is_error: payload.is_error,
+                is_error: payload.settlement.is_error(),
             };
-            if let Ok(Some(dec)) = hook.after_tool(&hook_in, &hook_ctx).await {
+            if let Ok(Some(dec)) = hook.after_tool(&hook_in, &*hook_ctx).await {
                 if let Some(c) = dec.content {
                     payload.content = c;
                 }
@@ -516,7 +542,7 @@ pub(super) async fn commit_tool_result(
                     payload.details = Some(d);
                 }
                 if let Some(e) = dec.is_error {
-                    payload.is_error = e;
+                    payload.settlement.set_is_error(e);
                 }
             }
         }
@@ -532,7 +558,7 @@ pub(super) async fn commit_tool_result(
                 call_id: payload.call_id,
                 tool_name: payload.tool_name,
                 content: payload.content.clone(),
-                is_error: payload.is_error,
+                is_error: payload.settlement.is_error(),
             };
             let entry_data =
                 build_tool_result_entry_data(payload.details, &payload.diagnostics, duration_ms);
@@ -567,21 +593,21 @@ pub(super) async fn commit_tool_result(
             })
             .unwrap_or_else(|_| json!({ "entryId": eid.get() }));
 
-            let outcome = if payload.aborted {
-                TaskOutcome::Aborted {
+            let outcome = match payload.settlement {
+                ToolTaskSettlement::Aborted => TaskOutcome::Aborted {
                     reason: Some("aborted".to_owned()),
                     result: Some(result_val),
-                }
-            } else if payload.task_failed {
-                TaskOutcome::Failed {
+                },
+                ToolTaskSettlement::Failed { .. } => TaskOutcome::Failed {
                     error: TaskOutcomeError {
                         message: payload.content,
                         detail: None,
                     },
                     result: Some(result_val),
+                },
+                ToolTaskSettlement::Completed { .. } => {
+                    TaskOutcome::Completed { result: result_val }
                 }
-            } else {
-                TaskOutcome::Completed { result: result_val }
             };
             Ok(Some(NextTaskState::Terminal { outcome }))
         })

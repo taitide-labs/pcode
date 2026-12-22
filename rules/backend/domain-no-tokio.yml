@@ -1,0 +1,16 @@
+id: backend-domain-no-tokio-or-engine
+language: rust
+severity: error
+message: "领域内核必须保持零异步运行时与零引擎依赖，禁止导入 tokio 或 pcode_durable_engine"
+files:
+  - "backend/contexts/*/domain/src/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\b(tokio|pcode_durable_engine)\\b"
+    - kind: scoped_identifier
+      regex: "^(tokio|pcode_durable_engine)::"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end

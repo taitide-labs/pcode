@@ -16,7 +16,7 @@ use serde_json::json;
 use pcode_durable_engine::TaskRuntime;
 
 use crate::ModelResponse;
-use crate::automations::hook_ctx::ScopedTaskContext;
+use crate::ToolContextOptions;
 use crate::commands::{BoundaryParams, apply_boundary_in_tx};
 use crate::doc_ops::{
     active_range_start_from_visible, load_visible_entries, mutate_doc_in_tx,
@@ -414,18 +414,16 @@ impl GenerationTaskHandler {
             .iter()
             .filter_map(|s| s.result_entry_id)
             .collect();
-        let hook_ctx = ScopedTaskContext::new(
-            self.session.clone(),
-            self.settings.clone(),
-            runtime,
-            String::new(),
-            None,
-            None,
-        );
+        let hook_ctx = self
+            .extensions
+            .tool_context(runtime, ToolContextOptions::default());
         let mut hook_terminate = false;
         let mut hook_tasks = Vec::new();
         for hook in &resolved.hooks {
-            if let Ok(dec) = hook.after_tools(asst_eid, &result_entries, &hook_ctx).await {
+            if let Ok(dec) = hook
+                .after_tools(asst_eid, &result_entries, &*hook_ctx)
+                .await
+            {
                 if dec.terminate {
                     hook_terminate = true;
                 }
@@ -434,7 +432,7 @@ impl GenerationTaskHandler {
         }
 
         if !hook_tasks.is_empty() {
-            let task_reg = self.extensions.task_registry().clone();
+            let task_reg = self.extensions.task_registry();
             let tools_for_cp = tool_ids.clone();
             runtime
                 .commit(CommitOptions::default(), move |w, _cur| {

@@ -244,14 +244,11 @@ fn admit_idle_behind_inbox_in_tx(
         None
     } else {
         let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
-        ctx.live.run = Some(RunState {
-            task_id: gen_id,
-            inputs: applied.placed_user_ids.clone(),
-            turns: 0,
-            first_entry: applied.first_entry_id,
-            yield_answer: None,
-            after_run: false,
-        });
+        ctx.live.run = Some(RunState::new_active(
+            gen_id,
+            applied.placed_user_ids.clone(),
+            applied.first_entry_id,
+        ));
         ctx.live.run_failure = None;
         write_doc_diff(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
         Some(gen_id)
@@ -335,14 +332,7 @@ fn admit_input_in_tx(
                 None,
             )?;
             let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
-            ctx.live.run = Some(RunState {
-                task_id: gen_id,
-                inputs: vec![sid],
-                turns: 0,
-                first_entry: Some(eid),
-                yield_answer: None,
-                after_run: false,
-            });
+            ctx.live.run = Some(RunState::new_active(gen_id, vec![sid], Some(eid)));
             ctx.live.run_failure = None;
             write_doc_diff(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
 
@@ -393,14 +383,11 @@ fn flush_idle_queue_with_write(
         None
     } else {
         let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
-        ctx.live.run = Some(RunState {
-            task_id: gen_id,
-            inputs: applied.placed_user_ids,
-            turns: 0,
-            first_entry: applied.first_entry_id,
-            yield_answer: None,
-            after_run: false,
-        });
+        ctx.live.run = Some(RunState::new_active(
+            gen_id,
+            applied.placed_user_ids,
+            applied.first_entry_id,
+        ));
         ctx.live.run_failure = None;
         write_doc_diff(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
         Some(gen_id)
@@ -545,14 +532,7 @@ fn admit_continue_in_tx(
         .and_then(|f| f.first_entry)
         .or(placed_first);
     let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
-    ctx.live.run = Some(RunState {
-        task_id: gen_id,
-        inputs: run_inputs,
-        turns: 0,
-        first_entry: carried_first,
-        yield_answer: None,
-        after_run: false,
-    });
+    ctx.live.run = Some(RunState::new_active(gen_id, run_inputs, carried_first));
     ctx.live.run_failure = None;
     write_doc_diff(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
 

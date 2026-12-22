@@ -10,7 +10,8 @@ use pcode_durable_engine::{
     TaskRecord, WakeReason,
 };
 use pcode_harness_domain::{
-    DOC_LIVE, GenerationCheckpoint, LiveState, PrepareTrigger, TASK_GENERATION, live_doc_spec,
+    DOC_LIVE, GenerationCheckpoint, LiveState, PrepareTrigger, RunStage, TASK_GENERATION,
+    live_doc_spec,
 };
 use pcode_harness_public::{HarnessSettings, RunFailureReason};
 
@@ -18,14 +19,14 @@ use pcode_durable_engine::{TaskHandler, TaskRuntime};
 use std::sync::Arc;
 
 use crate::doc_ops::{convert_partial_stream_in_tx, read_candidate_doc_typed, write_doc_diff};
-use crate::{ExtensionRegistry, ModelProvider};
+use crate::{ExtensionHost, ModelProvider};
 
 use self::settle::settle_run_inputs_in_tx;
 
 pub struct GenerationTaskHandler {
     pub(super) session: Session,
     pub(super) provider: Arc<dyn ModelProvider>,
-    pub(super) extensions: ExtensionRegistry,
+    pub(super) extensions: Arc<dyn ExtensionHost>,
     pub(super) settings: HarnessSettings,
 }
 
@@ -42,7 +43,7 @@ impl GenerationTaskHandler {
     pub fn new(
         session: Session,
         provider: Arc<dyn ModelProvider>,
-        extensions: ExtensionRegistry,
+        extensions: Arc<dyn ExtensionHost>,
         settings: HarnessSettings,
     ) -> Self {
         Self {
@@ -172,35 +173,39 @@ impl TaskHandler for GenerationTaskHandler {
                 .commit(CommitOptions::default(), move |w, _cur| {
                     let mut live: LiveState = read_candidate_doc_typed(w, cid, DOC_LIVE)?;
                     let _partial_eid = convert_partial_stream_in_tx(w, cid, tid, &mut live)?;
-                    if let Some(answer_eid) = live.run.as_ref().and_then(|r| r.yield_answer) {
-                        settle_run_inputs_in_tx(
-                            w,
-                            &mut live,
-                            SubmissionStatus::Done,
-                            Some(answer_eid),
-                            None,
-                            now_ms,
-                        )?;
-                    } else {
-                        let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
-                        let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
-                        let was_after_run = live.run.as_ref().is_some_and(|r| r.after_run);
-                        settle_run_inputs_in_tx(
-                            w,
-                            &mut live,
-                            SubmissionStatus::Unanswered,
-                            None,
-                            Some(RunFailureReason::Aborted.as_str()),
-                            now_ms,
-                        )?;
-                        if !was_after_run {
-                            live.run_failure = Some(pcode_harness_domain::RunFailure {
-                                task_id: tid,
-                                inputs: failed_inputs,
-                                reason: RunFailureReason::Aborted,
-                                detail: None,
-                                first_entry,
-                            });
+                    let stage = live.run.as_ref().map(|r| r.stage);
+                    match stage {
+                        Some(RunStage::Yielding { answer }) => {
+                            settle_run_inputs_in_tx(
+                                w,
+                                &mut live,
+                                SubmissionStatus::Done,
+                                Some(answer),
+                                None,
+                                now_ms,
+                            )?;
+                        }
+                        Some(RunStage::Active | RunStage::AfterRun) | None => {
+                            let failed_inputs =
+                                live.run.as_ref().map_or_default(|r| r.inputs.clone());
+                            let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
+                            settle_run_inputs_in_tx(
+                                w,
+                                &mut live,
+                                SubmissionStatus::Unanswered,
+                                None,
+                                Some(RunFailureReason::Aborted.as_str()),
+                                now_ms,
+                            )?;
+                            if stage != Some(RunStage::AfterRun) {
+                                live.run_failure = Some(pcode_harness_domain::RunFailure {
+                                    task_id: tid,
+                                    inputs: failed_inputs,
+                                    reason: RunFailureReason::Aborted,
+                                    detail: None,
+                                    first_entry,
+                                });
+                            }
                         }
                     }
                     live.generation_message = None;

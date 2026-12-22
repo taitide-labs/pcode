@@ -22,8 +22,8 @@ pcode-extension.workspace = true
 pcode-harness-domain.workspace = true
 pcode-harness-features.workspace = true
 pcode-harness-public.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
 tokio.workspace = true
-serde_json.workspace = true

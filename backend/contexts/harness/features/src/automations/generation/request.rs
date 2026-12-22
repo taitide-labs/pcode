@@ -3,7 +3,7 @@ use pcode_durable_engine::{
     CommitOptions, ConversationId, EntryId, JoinPolicy, NextTaskState, Persistence, Session,
     SessionError, TaskId, TaskOwnership, TaskRecord,
 };
-use pcode_extension::ToolDescriptor;
+use pcode_extension::{HookContext, ToolDescriptor};
 use pcode_harness_domain::derive_context;
 use pcode_harness_domain::{
     AssistantStopReason, DOC_AGENT, DOC_PROVIDER, GenerationCheckpoint, LiveGenerationMessage,
@@ -14,12 +14,11 @@ use pcode_harness_public::{AgentState, CompactionReason, RunFailureReason};
 use pcode_durable_engine::TaskRuntime;
 use std::sync::{Arc, Mutex};
 
-use crate::automations::hook_ctx::ScopedTaskContext;
 use crate::commands::spawn_compaction_in_tx;
 use crate::doc_ops::{load_visible_entries, mutate_doc_in_tx, read_doc_typed};
 use crate::{
     DeferredPollOutcome, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink,
-    ResolvedAgent,
+    ResolvedAgent, ToolContextOptions,
 };
 
 use super::GenerationTaskHandler;
@@ -84,7 +83,7 @@ async fn build_hooked_request(
     session_id: Option<String>,
     model: String,
     mut messages: Vec<JsonValue>,
-    hook_ctx: &ScopedTaskContext<'_>,
+    hook_ctx: &dyn HookContext,
 ) -> ModelRequest {
     for hook in &resolved.hooks {
         if let Ok(rewritten) = hook.before_request(messages.clone(), hook_ctx).await {
@@ -292,18 +291,18 @@ impl GenerationTaskHandler {
         offered_tools: Vec<String>,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
-        let hook_ctx = ScopedTaskContext::new(
-            self.session.clone(),
-            self.settings.clone(),
-            runtime,
-            String::new(),
-            None,
-            None,
-        );
+        let hook_ctx = self
+            .extensions
+            .tool_context(runtime, ToolContextOptions::default());
         let tag = stop_reason_tag(response.stop_reason);
         for hook in &resolved.hooks {
             let _ignored = hook
-                .after_response(tag, &response.content, response.tool_calls.len(), &hook_ctx)
+                .after_response(
+                    tag,
+                    &response.content,
+                    response.tool_calls.len(),
+                    &*hook_ctx,
+                )
                 .await;
         }
 
@@ -347,14 +346,9 @@ impl GenerationTaskHandler {
                 .await;
         }
 
-        let hook_ctx = ScopedTaskContext::new(
-            self.session.clone(),
-            self.settings.clone(),
-            runtime,
-            String::new(),
-            None,
-            None,
-        );
+        let hook_ctx = self
+            .extensions
+            .tool_context(runtime, ToolContextOptions::default());
         let offered_tools: Vec<String> = resolved.tools.keys().cloned().collect();
         let request = build_hooked_request(
             &resolved,
@@ -362,7 +356,7 @@ impl GenerationTaskHandler {
             provider_state.session_id,
             model,
             derived.messages,
-            &hook_ctx,
+            &*hook_ctx,
         )
         .await;
         let final_model = request.model.clone();

@@ -2,7 +2,6 @@ use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, WhenBusy, WhenIdle};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::primitives::WriteKind;
 
@@ -109,62 +108,70 @@ pub struct BoundarySelection {
     pub selected_reset: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireEntryHead {
+    SelfMarker(String),
+    Entry(EntryId),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireEntryDraft {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<Vec<JsonValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<WireEntryHead>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<ContextEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by_task_id: Option<TaskId>,
+}
+
 #[must_use]
 pub fn encode_entry_draft(draft: &EntryDraft) -> JsonObject {
-    let mut obj = JsonObject::new();
-    obj.insert("kind".to_owned(), json!(draft.kind));
-    if let Some(ref model) = draft.model {
-        obj.insert("model".to_owned(), json!(model));
+    let wire = WireEntryDraft {
+        kind: draft.kind.clone(),
+        model: draft.model.clone(),
+        data: draft.data.clone(),
+        head: draft.head.map(|h| match h {
+            EntryHead::SelfEntry => WireEntryHead::SelfMarker("self".to_owned()),
+            EntryHead::Entry(id) => WireEntryHead::Entry(id),
+        }),
+        edits: draft.edits.clone(),
+        by_task_id: draft.by_task_id,
+    };
+    match serde_json::to_value(&wire) {
+        Ok(JsonValue::Object(map)) => map,
+        Ok(
+            JsonValue::Null
+            | JsonValue::Bool(_)
+            | JsonValue::Number(_)
+            | JsonValue::String(_)
+            | JsonValue::Array(_),
+        )
+        | Err(_) => JsonObject::new(),
     }
-    if let Some(ref data) = draft.data {
-        obj.insert("data".to_owned(), data.clone());
-    }
-    if let Some(head) = draft.head {
-        match head {
-            EntryHead::SelfEntry => {
-                obj.insert("head".to_owned(), json!("self"));
-            }
-            EntryHead::Entry(id) => {
-                obj.insert("head".to_owned(), json!(id.get()));
-            }
-        }
-    }
-    if !draft.edits.is_empty()
-        && let Ok(val) = serde_json::to_value(&draft.edits)
-    {
-        obj.insert("edits".to_owned(), val);
-    }
-    if let Some(by_task) = draft.by_task_id {
-        obj.insert("byTaskId".to_owned(), json!(by_task.get()));
-    }
-    obj
 }
 
 #[must_use]
 pub fn decode_entry_draft(obj: &JsonObject) -> Option<EntryDraft> {
-    let kind = obj.get("kind").and_then(JsonValue::as_str)?.to_owned();
-    let model = obj.get("model").and_then(JsonValue::as_array).cloned();
-    let data = obj.get("data").cloned();
-    let head = match obj.get("head") {
-        Some(JsonValue::String(s)) if s == "self" => Some(EntryHead::SelfEntry),
-        Some(JsonValue::Number(n)) => n.as_u64().and_then(EntryId::new).map(EntryHead::Entry),
-        Some(_) | None => None,
+    let wire: WireEntryDraft = serde_json::from_value(JsonValue::Object(obj.clone())).ok()?;
+    let head = match wire.head {
+        Some(WireEntryHead::SelfMarker(ref s)) if s == "self" => Some(EntryHead::SelfEntry),
+        Some(WireEntryHead::Entry(id)) => Some(EntryHead::Entry(id)),
+        Some(WireEntryHead::SelfMarker(_)) | None => None,
     };
-    let edits: Vec<ContextEdit> = obj
-        .get("edits")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let by_task_id = obj
-        .get("byTaskId")
-        .and_then(JsonValue::as_u64)
-        .and_then(TaskId::new);
     Some(EntryDraft {
-        kind,
-        model,
-        data,
+        kind: wire.kind,
+        model: wire.model,
+        data: wire.data,
         head,
-        edits,
-        by_task_id,
+        edits: wire.edits,
+        by_task_id: wire.by_task_id,
     })
 }
 

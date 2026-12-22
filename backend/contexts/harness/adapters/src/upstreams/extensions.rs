@@ -1,10 +1,12 @@
+mod hook_ctx;
+
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
     BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskRecord, WakeReason,
 };
 use pcode_extension::{
-    ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionNamespace, ExtensionTaskHandler,
-    ExtensionTaskStep, PromptSectionHandler, ToolCaller, ToolHandler,
+    ExtensionBundle, ExtensionError, ExtensionTaskHandler, ExtensionTaskStep, PromptSectionHandler,
+    ToolCaller, ToolExecutionContext, ToolHandler,
 };
 use pcode_harness_domain::RESERVED_SYS_PREFIX;
 use pcode_harness_public::{AgentState, HarnessSettings};
@@ -13,32 +15,8 @@ use pcode_durable_engine::{TaskHandler, TaskRegistry, TaskRuntime};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
-use crate::automations::hook_ctx::ScopedTaskContext;
-
-#[derive(Clone, Default)]
-pub struct ResolvedAgent {
-    pub generation: u64,
-    pub tools: BTreeMap<String, Arc<dyn ToolHandler>>,
-    pub callable: BTreeMap<String, Arc<dyn ToolHandler>>,
-    pub deferred: BTreeSet<String>,
-    pub namespaces: BTreeMap<String, ExtensionNamespace>,
-    pub sections: Vec<Arc<dyn PromptSectionHandler>>,
-    pub hooks: Vec<Arc<dyn ExtensionHooks>>,
-}
-
-impl std::fmt::Debug for ResolvedAgent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResolvedAgent")
-            .field("generation", &self.generation)
-            .field("tool_count", &self.tools.len())
-            .field("callable_count", &self.callable.len())
-            .field("deferred_count", &self.deferred.len())
-            .field("namespace_count", &self.namespaces.len())
-            .field("section_count", &self.sections.len())
-            .field("hook_count", &self.hooks.len())
-            .finish()
-    }
-}
+use self::hook_ctx::ScopedTaskContext;
+use pcode_harness_features::{ExtensionHost, ResolvedAgent, ToolContextOptions};
 
 struct ExtensionTaskAdapter {
     inner: Arc<dyn ExtensionTaskHandler>,
@@ -407,4 +385,33 @@ fn apply_section_wrappers(
         }
     }
     out
+}
+
+impl ExtensionHost for ExtensionRegistry {
+    fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
+        Self::resolve_agent(self, agent)
+    }
+
+    fn task_registry(&self) -> TaskRegistry {
+        Self::task_registry(self).clone()
+    }
+
+    fn tool_context<'a>(
+        &self,
+        runtime: &'a TaskRuntime,
+        options: ToolContextOptions,
+    ) -> Box<dyn ToolExecutionContext + 'a> {
+        let mut ctx = ScopedTaskContext::new(
+            self.session.clone(),
+            self.settings.clone(),
+            runtime,
+            options.call_id,
+            options.wake,
+            options.checkpoint,
+        );
+        if options.allow_nested_tools {
+            ctx = ctx.with_extensions(self.clone(), options.caller_is_unsafe);
+        }
+        Box::new(ctx)
+    }
 }

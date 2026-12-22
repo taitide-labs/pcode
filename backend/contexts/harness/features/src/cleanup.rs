@@ -3,7 +3,7 @@ use pcode_durable_engine::{
 };
 use pcode_harness_domain::{
     BuiltinTaskKind, CompactionFailure, CompactionTaskInput, DOC_LIVE, LiveState, RunFailure,
-    ToolCheckpoint, ToolSlotStatus, live_doc_spec,
+    RunStage, ToolCheckpoint, ToolSlotStatus, live_doc_spec,
 };
 use pcode_harness_public::{CompactionReason, RunFailureReason};
 use std::collections::BTreeMap;
@@ -56,40 +56,43 @@ pub fn cleanup_scheduler_terminal(
                 && let Some(run) = live.run.take()
             {
                 let inputs = run.inputs.clone();
-                if let Some(answer_eid) = run.yield_answer {
-                    for sid in run.inputs {
-                        if let Some(sub) = tx.read_candidate_submission(sid)? {
-                            settle_submission(
-                                tx,
-                                sub,
-                                SubmissionStatus::Done,
-                                Some(answer_eid),
-                                None,
-                                now_ms,
-                            )?;
+                match run.stage {
+                    RunStage::Yielding { answer } => {
+                        for sid in run.inputs {
+                            if let Some(sub) = tx.read_candidate_submission(sid)? {
+                                settle_submission(
+                                    tx,
+                                    sub,
+                                    SubmissionStatus::Done,
+                                    Some(answer),
+                                    None,
+                                    now_ms,
+                                )?;
+                            }
                         }
                     }
-                } else {
-                    for sid in run.inputs {
-                        if let Some(sub) = tx.read_candidate_submission(sid)? {
-                            settle_submission(
-                                tx,
-                                sub,
-                                SubmissionStatus::Unanswered,
-                                None,
-                                Some(reason.as_str()),
-                                now_ms,
-                            )?;
+                    RunStage::Active | RunStage::AfterRun => {
+                        for sid in run.inputs {
+                            if let Some(sub) = tx.read_candidate_submission(sid)? {
+                                settle_submission(
+                                    tx,
+                                    sub,
+                                    SubmissionStatus::Unanswered,
+                                    None,
+                                    Some(reason.as_str()),
+                                    now_ms,
+                                )?;
+                            }
                         }
-                    }
-                    if !run.after_run {
-                        live.run_failure = Some(RunFailure {
-                            task_id: task.id,
-                            inputs,
-                            reason,
-                            detail,
-                            first_entry: run.first_entry,
-                        });
+                        if run.stage == RunStage::Active {
+                            live.run_failure = Some(RunFailure {
+                                task_id: task.id,
+                                inputs,
+                                reason,
+                                detail,
+                                first_entry: run.first_entry,
+                            });
+                        }
                     }
                 }
                 live.generation_message = None;

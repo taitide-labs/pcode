@@ -121,7 +121,7 @@ pub(crate) fn create_builtin_docs_for_new_conversation(
     Ok(())
 }
 
-pub(crate) async fn read_doc_typed<T: DeserializeOwned + Default>(
+pub async fn read_doc_typed<T: DeserializeOwned + Default>(
     session: &Session,
     conversation_id: ConversationId,
     kind: &str,
@@ -177,7 +177,7 @@ pub(crate) fn write_doc_diff<T: Serialize>(
     })
 }
 
-pub(crate) fn mutate_doc_in_tx<T, R, F>(
+pub fn mutate_doc_in_tx<T, R, F>(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
     spec: &DocumentSpec,

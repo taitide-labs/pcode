@@ -5,7 +5,8 @@ use pcode_durable_engine::{
 use pcode_extension::{HookTaskRequest, RunEndKind, RunEndSummary, YieldHookDecision};
 use pcode_harness_domain::{
     BoundaryKind, DOC_AGENT, ENTRY_ASSISTANT, GenerationCheckpoint, GenerationTaskResult,
-    InboxState, LiveState, ModelMessage, RunFailure, RunState, inbox_doc_spec, live_doc_spec,
+    InboxState, LiveState, ModelMessage, RunFailure, RunStage, RunState, inbox_doc_spec,
+    live_doc_spec,
 };
 use pcode_harness_public::{
     AfterFailedRunPolicy, AgentState, HarnessSettings, InboxItem, RunFailureReason,
@@ -14,7 +15,6 @@ use serde_json::json;
 
 use pcode_durable_engine::TaskRuntime;
 
-use crate::automations::hook_ctx::ScopedTaskContext;
 use crate::commands::{BoundaryApplied, BoundaryParams, apply_boundary_in_tx};
 use crate::doc_ops::{
     active_range_start_from_visible, append_user_input_entry, convert_partial_stream_in_tx,
@@ -22,7 +22,7 @@ use crate::doc_ops::{
     read_doc_typed, record_model_usage_in_tx, settle_submission, spawn_generation_task,
     write_doc_diff,
 };
-use crate::{ModelResponse, ResolvedAgent};
+use crate::{ModelResponse, ResolvedAgent, ToolContextOptions};
 
 use super::GenerationTaskHandler;
 use super::hooks::{collect_after_run_tasks, create_hook_child_tasks, find_yield_continuation};
@@ -65,14 +65,11 @@ pub(super) fn start_successor_if_needed(
 ) -> Result<(), SessionError> {
     if !placed_user_ids.is_empty() {
         let next_gen = spawn_generation_task(w, cid)?;
-        live.run = Some(RunState {
-            task_id: next_gen,
-            inputs: placed_user_ids,
-            turns: 0,
-            first_entry: first_entry_id,
-            yield_answer: None,
-            after_run: false,
-        });
+        live.run = Some(RunState::new_active(
+            next_gen,
+            placed_user_ids,
+            first_entry_id,
+        ));
     }
     Ok(())
 }
@@ -150,7 +147,7 @@ fn enter_finish_or_continue_in_tx(
     let (mut live, mut inbox) = read_candidate_live_and_inbox(w, tr.cid)?;
     live.generation_message = None;
     if let Some(ref mut run) = live.run {
-        run.yield_answer = None;
+        run.stage = RunStage::Active;
     }
 
     if let Some(cont_text) = tr.yield_continue {
@@ -206,8 +203,7 @@ fn enter_finish_or_continue_in_tx(
         inputs: Vec::new(),
         turns: 0,
         first_entry: first_entry.or(Some(tr.answer_eid)),
-        yield_answer: None,
-        after_run: true,
+        stage: RunStage::AfterRun,
     });
     write_doc_diff(w, tr.cid, &live_doc_spec(), &live)?;
 
@@ -236,7 +232,7 @@ impl GenerationTaskHandler {
         let settings = self.settings.clone();
         let model_key = model.to_owned();
         let now_ms = runtime.now_ms();
-        let task_reg = self.extensions.task_registry().clone();
+        let task_reg = self.extensions.task_registry();
 
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
@@ -259,7 +255,7 @@ impl GenerationTaskHandler {
                 let (mut live, _inbox) = read_candidate_live_and_inbox(w, cid)?;
                 live.generation_message = None;
                 if let Some(ref mut run) = live.run {
-                    run.yield_answer = Some(answer_eid);
+                    run.stage = RunStage::Yielding { answer: answer_eid };
                 }
                 write_doc_diff(w, cid, &live_doc_spec(), &live)?;
                 let cp = GenerationCheckpoint::Yield {
@@ -286,17 +282,12 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
-        let hook_ctx = ScopedTaskContext::new(
-            self.session.clone(),
-            self.settings.clone(),
-            runtime,
-            String::new(),
-            None,
-            None,
-        );
+        let hook_ctx = self
+            .extensions
+            .tool_context(runtime, ToolContextOptions::default());
         let mut yield_decision: Option<YieldHookDecision> = None;
         for hook in &resolved.hooks {
-            if let Ok(Some(dec)) = hook.on_yield(&response.content, &hook_ctx).await {
+            if let Ok(Some(dec)) = hook.on_yield(&response.content, &*hook_ctx).await {
                 yield_decision = Some(dec);
                 break;
             }
@@ -380,21 +371,16 @@ impl GenerationTaskHandler {
         let tid = task.id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
-        let hook_ctx = ScopedTaskContext::new(
-            self.session.clone(),
-            self.settings.clone(),
-            runtime,
-            String::new(),
-            None,
-            None,
-        );
-        let after_run_reqs = collect_after_run_tasks(&resolved, answer_eid, &hook_ctx).await;
+        let hook_ctx = self
+            .extensions
+            .tool_context(runtime, ToolContextOptions::default());
+        let after_run_reqs = collect_after_run_tasks(&resolved, answer_eid, &*hook_ctx).await;
 
         let visible = load_visible_entries(&self.session, cid, None).await?;
         let mut active_start = active_range_start_from_visible(&visible);
         let settings = self.settings.clone();
         let now_ms = runtime.now_ms();
-        let task_reg = self.extensions.task_registry().clone();
+        let task_reg = self.extensions.task_registry();
 
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {

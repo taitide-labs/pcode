@@ -1,3 +1,4 @@
+use crate::upstreams::ExtensionRegistry;
 use pcode_backend_core::Clock;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
@@ -11,9 +12,8 @@ use pcode_harness_domain::{
     BuiltinTaskKind, DerivedContext, HarnessError, ToolCheckpoint, UsageState,
 };
 use pcode_harness_features::{
-    CompactionTaskHandler, ExtensionRegistry, GenerationTaskHandler, ModelProvider,
-    ToolTaskHandler, cleanup_scheduler_terminal, commands, is_tool_abandon_exempt, queries,
-    streams,
+    CompactionTaskHandler, ExtensionHost, GenerationTaskHandler, ModelProvider, ToolTaskHandler,
+    cleanup_scheduler_terminal, commands, is_tool_abandon_exempt, queries, streams,
 };
 use pcode_harness_public::{
     AgentState, CompactionReason, ConversationAbortResult, ConversationView, ConversationWindow,
@@ -97,22 +97,23 @@ impl Harness {
         let task_registry = TaskRegistry::new();
         let extensions =
             ExtensionRegistry::new(session.clone(), task_registry.clone(), settings.clone());
+        let extension_host: Arc<dyn ExtensionHost> = Arc::new(extensions.clone());
 
         task_registry.register(Arc::new(GenerationTaskHandler::new(
             session.clone(),
             Arc::clone(&provider),
-            extensions.clone(),
+            Arc::clone(&extension_host),
             settings.clone(),
         )));
         task_registry.register(Arc::new(ToolTaskHandler::new(
             session.clone(),
-            extensions.clone(),
+            Arc::clone(&extension_host),
             settings.clone(),
         )));
         task_registry.register(Arc::new(CompactionTaskHandler::new(
             session.clone(),
             provider,
-            extensions.clone(),
+            extension_host,
             settings.clone(),
         )));
 

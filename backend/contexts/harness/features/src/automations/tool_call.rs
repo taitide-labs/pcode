@@ -14,19 +14,18 @@ use pcode_harness_public::{AgentState, HarnessSettings};
 use pcode_durable_engine::{TaskHandler, TaskRuntime};
 use std::sync::Arc;
 
-use crate::ExtensionRegistry;
-use crate::automations::hook_ctx::ScopedTaskContext;
 use crate::doc_ops::read_doc_typed;
+use crate::{ExtensionHost, ToolContextOptions};
 
 use self::execute::{
-    CommittedToolIntent, ToolResultPayload, commit_tool_result, execute_committed_intent,
-    update_slot_status_in_tx, validate_arguments_against_schema,
+    CommittedToolIntent, ToolResultPayload, ToolTaskSettlement, commit_tool_result,
+    execute_committed_intent, update_slot_status_in_tx, validate_arguments_against_schema,
 };
 use self::gate::{GateEvaluation, evaluate_before_tool_gates};
 
 pub struct ToolTaskHandler {
     pub(super) session: Session,
-    pub(super) extensions: ExtensionRegistry,
+    pub(super) extensions: Arc<dyn ExtensionHost>,
     pub(super) settings: HarnessSettings,
 }
 
@@ -40,7 +39,11 @@ impl std::fmt::Debug for ToolTaskHandler {
 
 impl ToolTaskHandler {
     #[must_use]
-    pub fn new(session: Session, extensions: ExtensionRegistry, settings: HarnessSettings) -> Self {
+    pub fn new(
+        session: Session,
+        extensions: Arc<dyn ExtensionHost>,
+        settings: HarnessSettings,
+    ) -> Self {
         Self {
             session,
             extensions,
@@ -380,19 +383,18 @@ impl TaskHandler for ToolTaskHandler {
                     .get(tname)
                     .or_else(|| resolved.callable.get(tname))
             {
-                let ctx = ScopedTaskContext::new(
-                    self.session.clone(),
-                    self.settings.clone(),
+                let ctx = self.extensions.tool_context(
                     runtime,
-                    call_id.clone(),
-                    None,
-                    Some(inner_cp.clone()),
-                )
-                .with_extensions(
-                    self.extensions.clone(),
-                    handler.descriptor().replay_policy == ReplayPolicy::Unsafe,
+                    ToolContextOptions {
+                        call_id: call_id.clone(),
+                        wake: None,
+                        checkpoint: Some(inner_cp.clone()),
+                        caller_is_unsafe: handler.descriptor().replay_policy
+                            == ReplayPolicy::Unsafe,
+                        allow_nested_tools: true,
+                    },
                 );
-                let _ignored = handler.cancel(args, &ctx).await;
+                let _ignored = handler.cancel(args, &*ctx).await;
             }
 
             if nested {
@@ -420,10 +422,8 @@ impl TaskHandler for ToolTaskHandler {
                     tool_name,
                     content: "Tool execution aborted".to_owned(),
                     details: None,
-                    is_error: true,
                     control: ToolControl::default(),
-                    aborted: true,
-                    task_failed: false,
+                    settlement: ToolTaskSettlement::Aborted,
                     diagnostics: Vec::new(),
                     dropped_bytes: 0,
                     dropped_lines: 0,

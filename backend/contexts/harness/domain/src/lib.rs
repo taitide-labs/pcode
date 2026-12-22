@@ -34,7 +34,8 @@ pub use inbox::{
 };
 pub use live::{
     CompactionFailure, CompactionRetry, CompactionStatus, LiveGenerationMessage, LiveState,
-    ProviderState, RunFailure, RunState, ToolSlot, ToolSlotStatus, UsageCounters, UsageState,
+    ProviderState, RunFailure, RunStage, RunState, ToolSlot, ToolSlotStatus, UsageCounters,
+    UsageState,
 };
 pub use messages::{
     AssistantStopReason, MessageRole, ModelMessage, ModelToolCall, ParsedMessage, ToolCallRef,

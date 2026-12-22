@@ -1,10 +1,12 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{
-    ConversationDocPolicy, DocumentScopeKind, DocumentSpec, LatestForkPolicy, RewindableForkPolicy,
-    SignalSpec,
+    CheckpointFn, ConversationDocPolicy, DocumentScopeKind, DocumentSpec, LatestForkPolicy,
+    RewindableForkPolicy, SignalSpec,
 };
-use serde_json::json;
+use serde::Serialize;
 use std::sync::Arc;
+
+use crate::{InboxState, LiveState, UsageState};
 
 pub const RESERVED_SYS_PREFIX: &str = "sys.";
 
@@ -28,18 +30,21 @@ pub const ENTRY_RESET: &str = "sys.reset";
 
 pub const SIGNAL_SUBMISSION_SETTLED: &str = "sys.submission-settled";
 
-fn json_obj(val: JsonValue) -> JsonObject {
-    match val {
-        JsonValue::Object(map) => map,
-        JsonValue::Null
-        | JsonValue::Bool(_)
-        | JsonValue::Number(_)
-        | JsonValue::String(_)
-        | JsonValue::Array(_) => JsonObject::new(),
+fn typed_initial<T: Serialize>(value: &T) -> JsonObject {
+    match serde_json::to_value(value) {
+        Ok(JsonValue::Object(map)) => map,
+        Ok(
+            JsonValue::Null
+            | JsonValue::Bool(_)
+            | JsonValue::Number(_)
+            | JsonValue::String(_)
+            | JsonValue::Array(_),
+        )
+        | Err(_) => JsonObject::new(),
     }
 }
 
-fn checkpoint_every(max_deltas: usize) -> pcode_durable_core::CheckpointFn {
+fn checkpoint_every(max_deltas: usize) -> CheckpointFn {
     Arc::new(move |_val, _ops, info| info.deltas_since_base >= max_deltas)
 }
 
@@ -64,10 +69,7 @@ pub fn live_doc_spec() -> DocumentSpec {
         scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Latest {
             fork: LatestForkPolicy::Initial,
         }),
-        initial: json_obj(json!({
-            "tools": [],
-            "compactions": []
-        })),
+        initial: typed_initial(&LiveState::default()),
         checkpoint_when: checkpoint_every(32),
     }
 }
@@ -80,7 +82,7 @@ pub fn inbox_doc_spec() -> DocumentSpec {
         scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Latest {
             fork: LatestForkPolicy::Initial,
         }),
-        initial: json_obj(json!({ "items": [] })),
+        initial: typed_initial(&InboxState::default()),
         checkpoint_when: checkpoint_every(24),
     }
 }
@@ -106,7 +108,7 @@ pub fn usage_doc_spec() -> DocumentSpec {
         scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Latest {
             fork: LatestForkPolicy::Initial,
         }),
-        initial: json_obj(json!({ "models": {} })),
+        initial: typed_initial(&UsageState::default()),
         checkpoint_when: checkpoint_every(24),
     }
 }

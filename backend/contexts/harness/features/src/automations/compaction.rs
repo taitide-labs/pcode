@@ -23,9 +23,7 @@ use crate::doc_ops::{
     load_visible_entries, mutate_doc_in_tx, read_candidate_live_and_inbox, read_doc_typed,
     record_model_usage_in_tx, write_doc_diff,
 };
-use crate::{ExtensionRegistry, ModelProvider, ModelProviderError, ModelRequest};
-
-use super::hook_ctx::ScopedTaskContext;
+use crate::{ExtensionHost, ModelProvider, ModelProviderError, ModelRequest, ToolContextOptions};
 
 struct CompactionRetryRequest {
     tail: EntryId,
@@ -37,7 +35,7 @@ struct CompactionRetryRequest {
 pub struct CompactionTaskHandler {
     session: Session,
     provider: Arc<dyn ModelProvider>,
-    extensions: ExtensionRegistry,
+    extensions: Arc<dyn ExtensionHost>,
     settings: HarnessSettings,
 }
 
@@ -58,7 +56,7 @@ impl CompactionTaskHandler {
     pub fn new(
         session: Session,
         provider: Arc<dyn ModelProvider>,
-        extensions: ExtensionRegistry,
+        extensions: Arc<dyn ExtensionHost>,
         settings: HarnessSettings,
     ) -> Self {
         Self {
@@ -267,14 +265,9 @@ impl CompactionTaskHandler {
         };
 
         let resolved = self.extensions.resolve_agent(&agent);
-        let hook_ctx = ScopedTaskContext::new(
-            self.session.clone(),
-            self.settings.clone(),
-            runtime,
-            String::new(),
-            None,
-            None,
-        );
+        let hook_ctx = self
+            .extensions
+            .tool_context(runtime, ToolContextOptions::default());
         let hook_in = BeforeCompactInput {
             conversation_id: cid,
             reason: input.reason.as_str().to_owned(),
@@ -284,7 +277,7 @@ impl CompactionTaskHandler {
         };
         let mut decision = None;
         for hook in &resolved.hooks {
-            if let Ok(Some(dec)) = hook.before_compact(&hook_in, &hook_ctx).await {
+            if let Ok(Some(dec)) = hook.before_compact(&hook_in, &*hook_ctx).await {
                 decision = Some(dec);
                 break;
             }
