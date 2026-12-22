@@ -4,8 +4,7 @@ name: Nightly
 
 on:
   schedule:
-    # 每周日 03:37（东八区 UTC+8），避开 GitHub 整点/半点高峰
-    - cron: "37 19 * * 6"
+    - cron: "37 19 * * 6" # 周日 03:37 UTC+8
   workflow_dispatch:
     inputs:
       job:
