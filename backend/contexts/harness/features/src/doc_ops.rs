@@ -34,7 +34,7 @@ fn mint_provider_session_id(now_ms: u64, conversation_id: ConversationId) -> Str
     let ts_hi = (now_ms >> 16) & 0xffff_ffff;
     let ts_lo = now_ms & 0xffff;
     let ver_rand_a = 0x7000 | ((seq ^ conversation_id.get()) & 0x0fff);
-    let var_rand_b = 0x8000 | ((conversation_id.get().wrapping_mul(2654435761) ^ seq) & 0x3fff);
+    let var_rand_b = 0x8000 | ((conversation_id.get().wrapping_mul(2_654_435_761) ^ seq) & 0x3fff);
     let node = (conversation_id.get() << 24)
         ^ (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0xffff_ffff_ffff);
     format!(

@@ -1,15 +1,16 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionHooks, ExtensionMetadata,
-    ExtensionNamespace, HookContext, JoinPolicy, NestedToolOutcome, NestedToolRequest,
-    ReplayPolicy, SignalKey, SignalSpec, TaskId, ToolCaller, ToolControl, ToolDescriptor,
-    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark,
+    BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks,
+    ExtensionMetadata, ExtensionNamespace, HookContext, JoinPolicy, NestedToolOutcome,
+    NestedToolRequest, ReplayPolicy, SignalKey, SignalSpec, TaskId, ToolCaller, ToolControl,
+    ToolDescriptor, ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug)]
 pub struct CodingToolsExtension {
     files: Arc<Mutex<BTreeMap<String, String>>>,
 }
@@ -49,7 +50,7 @@ impl ToolHandler for ReadFileTool {
         &'a self,
         arguments: &'a JsonObject,
         _ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let path = arguments
             .get("path")
             .and_then(JsonValue::as_str)
@@ -61,7 +62,7 @@ impl ToolHandler for ReadFileTool {
                 .lock()
                 .ok()
                 .and_then(|m| m.get(&path).cloned())
-                .ok_or_else(|| format!("file not found: {path}"))?;
+                .ok_or_else(|| ExtensionError::execution(format!("file not found: {path}")))?;
             Ok(ToolExecutionOutput::Result {
                 content,
                 details: Some(json!({ "path": path })),
@@ -100,7 +101,7 @@ impl ToolHandler for WriteFileTool {
         &'a self,
         arguments: &'a JsonObject,
         _ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let path = arguments
             .get("path")
             .and_then(JsonValue::as_str)
@@ -142,6 +143,7 @@ impl ExtensionBundle for CodingToolsExtension {
     }
 }
 
+#[derive(Debug)]
 pub struct ApprovalGateExtension {
     target_tool: String,
 }
@@ -165,18 +167,19 @@ impl ExtensionHooks for ApprovalHooks {
         tool_name: &'a str,
         _arguments: &'a JsonObject,
         ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<BeforeToolDecision, String>> {
+    ) -> BoxFuture<'a, Result<BeforeToolDecision, ExtensionError>> {
         let needs_gate = tool_name == self.target_tool;
         Box::pin(async move {
             if !needs_gate {
                 return Ok(BeforeToolDecision::Allow { arguments: None });
             }
             let spec = SignalSpec::new("approve", 1, Arc::new(|_| true), None)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ExtensionError::invalid_input(e.to_string()))?;
             if ctx.read_signal(&spec, "main").await?.is_some() {
                 return Ok(BeforeToolDecision::Allow { arguments: None });
             }
-            let key = SignalKey::new("approve", "main").map_err(|e| e.to_string())?;
+            let key = SignalKey::new("approve", "main")
+                .map_err(|e| ExtensionError::invalid_input(e.to_string()))?;
             Ok(BeforeToolDecision::Sleep {
                 until: None,
                 signals: vec![key],
@@ -200,6 +203,7 @@ impl ExtensionBundle for ApprovalGateExtension {
     }
 }
 
+#[derive(Debug)]
 pub struct SubagentExtension;
 
 struct SubagentTool;
@@ -223,7 +227,7 @@ impl ToolHandler for SubagentTool {
         &'a self,
         arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let prompt = arguments
             .get("prompt")
             .and_then(JsonValue::as_str)
@@ -234,7 +238,7 @@ impl ToolHandler for SubagentTool {
                 && cp.get("childConversationId").is_some()
             {
                 let spec = SignalSpec::new("pcode.submission-settled", 1, Arc::new(|_| true), None)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| ExtensionError::invalid_input(e.to_string()))?;
                 let sig = ctx.read_signal(&spec, "subagent-done").await?;
                 return Ok(ToolExecutionOutput::Result {
                     content: format!("subagent-done:{sig:?}"),
@@ -249,7 +253,7 @@ impl ToolHandler for SubagentTool {
                 .submit_input(child_cid, prompt, Some("subagent-done".to_owned()))
                 .await?;
             let key = SignalKey::new("pcode.submission-settled", "subagent-done")
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ExtensionError::invalid_input(e.to_string()))?;
             Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
                 checkpoint: json!({
                     "childConversationId": child_cid.get(),
@@ -275,6 +279,7 @@ impl ExtensionBundle for SubagentExtension {
     }
 }
 
+#[derive(Debug)]
 pub struct CompositeMcpExtension {
     wrapped_invocations: Arc<AtomicUsize>,
 }
@@ -317,7 +322,7 @@ impl ToolHandler for HiddenMcpTool {
         &'a self,
         arguments: &'a JsonObject,
         _ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let id = arguments.get("id").and_then(JsonValue::as_u64).unwrap_or(0);
         Box::pin(async move {
             Ok(ToolExecutionOutput::Result {
@@ -351,7 +356,7 @@ impl ToolHandler for DeferredDeployTool {
         &'a self,
         _arguments: &'a JsonObject,
         _ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async {
             Ok(ToolExecutionOutput::Result {
                 content: "deployed-v1".to_owned(),
@@ -379,7 +384,7 @@ impl ToolHandler for ToolSearchTool {
         &'a self,
         _arguments: &'a JsonObject,
         _ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async {
             Ok(ToolExecutionOutput::Result {
                 content: "unlocked deploy_prod".to_owned(),
@@ -411,7 +416,7 @@ impl ToolHandler for BatchOrchestratorTool {
         &'a self,
         _arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async move {
             let mut args1 = JsonObject::new();
             args1.insert("id".to_owned(), json!(101));
@@ -430,13 +435,16 @@ impl ToolHandler for BatchOrchestratorTool {
                     res.content,
                     res.subject.unwrap_or(JsonValue::Null)
                 ),
-                NestedToolOutcome::Handle { .. } => return Err("expected sync result".to_owned()),
+                NestedToolOutcome::Handle { .. } => {
+                    return Err(ExtensionError::execution("expected sync result"));
+                }
             };
 
             if let Some(cp) = ctx.checkpoint()
                 && let Some(async_tid) = cp.get("asyncTaskId").and_then(JsonValue::as_u64)
             {
-                let tid = TaskId::new(async_tid).ok_or_else(|| "invalid asyncTaskId".to_owned())?;
+                let tid = TaskId::new(async_tid)
+                    .ok_or_else(|| ExtensionError::invalid_input("invalid asyncTaskId"))?;
                 let outs = ctx.task_outcomes(&[tid]).await?;
                 return Ok(ToolExecutionOutput::Result {
                     content: format!("{first_text};async={outs:?}"),
@@ -490,7 +498,7 @@ impl ToolHandler for CountingToolWrapper {
         &'a self,
         arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         self.counter.fetch_add(1, Ordering::SeqCst);
         self.inner.execute(arguments, ctx)
     }
@@ -499,7 +507,7 @@ impl ToolHandler for CountingToolWrapper {
         &'a self,
         arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         self.inner.cancel(arguments, ctx)
     }
 

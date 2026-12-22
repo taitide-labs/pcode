@@ -2,7 +2,7 @@
 
 Status: accepted
 
-将不可变 JSON 修订追踪与增量协议独立拆分为纯无 I/O 契约包 `contracts/delta`，提供 7 种原子操作（`Replace`、`Set`、`Delete`、`Append`、`Truncate`、`Permute`、`Move`）、慢消费者折叠队列 `PendingOps` 与可选路径字典编码 `WireOp`。
+将不可变 JSON 修订追踪与增量协议独立拆分为纯无 I/O 契约包 `contracts/delta`，提供 7 种原子操作（`Replace`、`Set`、`Delete`、`Append`、`Truncate`、`Splice`、`Permute`）、慢消费者折叠队列 `PendingOps` 与可选路径字典编码 `WireOp`。
 
 模型流式输出与滚动工具日志具备高频尾部追加和头部截断特征；通用的 RFC 6902 JSON Patch 缺少这两种原语与慢消费者叶节点自动折叠，会导致严重的流式写放大。将其置于独立叶子契约包，可令存储后端、内存文档追踪、`Watch` 视图与跨端客户端全链路零翻译复用。
 

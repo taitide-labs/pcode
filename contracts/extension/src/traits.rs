@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::{
     AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeCompactDecision,
-    BeforeCompactInput, BeforeToolDecision, ExtensionMetadata, ExtensionNamespace,
+    BeforeCompactInput, BeforeToolDecision, ExtensionError, ExtensionMetadata, ExtensionNamespace,
     ExtensionTaskStep, HookTaskRequest, NestedToolOutcome, NestedToolRequest, PromptInput,
     RunEndSummary, ToolDescriptor, ToolExecutionOutput, YieldHookDecision,
 };
@@ -23,18 +23,18 @@ pub trait HookContext: Send + Sync {
         &'a self,
         spec: &'a SignalSpec,
         key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<SignalState>, String>>;
+    ) -> BoxFuture<'a, Result<Option<SignalState>, ExtensionError>>;
 
     fn memo_put<'a>(
         &'a self,
         name: &'a str,
         candidate: JsonValue,
-    ) -> BoxFuture<'a, Result<JsonValue, String>>;
+    ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>>;
 
     fn snapshot_doc<'a>(
         &'a self,
         address: &'a DocumentAddress,
-    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, String>>;
+    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, ExtensionError>>;
 }
 
 pub trait ToolExecutionContext: HookContext {
@@ -48,43 +48,50 @@ pub trait ToolExecutionContext: HookContext {
         false
     }
 
-    fn report_output<'a>(&'a self, chunk: String) -> BoxFuture<'a, Result<(), String>> {
+    fn report_output(&self, chunk: String) -> BoxFuture<'_, Result<(), ExtensionError>> {
         drop(chunk);
         Box::pin(async { Ok(()) })
     }
 
-    fn create_owned_conversation<'a>(
-        &'a self,
+    fn create_owned_conversation(
+        &self,
         agent_patch: Option<JsonObject>,
-    ) -> BoxFuture<'a, Result<ConversationId, String>>;
+    ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>>;
 
-    fn submit_input<'a>(
-        &'a self,
+    fn submit_input(
+        &self,
         target_conversation_id: ConversationId,
         content: String,
         notify_key: Option<String>,
-    ) -> BoxFuture<'a, Result<SubmissionId, String>>;
+    ) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>>;
 
     fn task_outcomes<'a>(
         &'a self,
         _ids: &'a [TaskId],
-    ) -> BoxFuture<'a, Result<Vec<TaskOutcome>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<TaskOutcome>, ExtensionError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn execute_tool<'a>(
-        &'a self,
+    fn execute_tool(
+        &self,
         req: NestedToolRequest,
-    ) -> BoxFuture<'a, Result<NestedToolOutcome, String>> {
+    ) -> BoxFuture<'_, Result<NestedToolOutcome, ExtensionError>> {
         drop(req);
-        Box::pin(async { Err("nested execute_tool is not supported in this context".to_owned()) })
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "nested execute_tool is not supported in this context",
+            ))
+        })
     }
 }
 
 pub trait ExtensionTaskRuntime: HookContext {
-    fn memo_get<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<JsonValue>, String>>;
+    fn memo_get<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<JsonValue>, ExtensionError>>;
 
-    fn submit_steer<'a>(&'a self, content: String) -> BoxFuture<'a, Result<SubmissionId, String>>;
+    fn submit_steer(&self, content: String) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>>;
 }
 
 pub trait ExtensionTaskHandler: Send + Sync {
@@ -92,7 +99,7 @@ pub trait ExtensionTaskHandler: Send + Sync {
 
     fn version(&self) -> u32;
 
-    fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, String>;
+    fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, ExtensionError>;
 
     fn run_phase<'a>(
         &'a self,
@@ -100,14 +107,14 @@ pub trait ExtensionTaskHandler: Send + Sync {
         checkpoint: &'a JsonValue,
         wake: Option<&'a WakeReason>,
         runtime: &'a dyn ExtensionTaskRuntime,
-    ) -> BoxFuture<'a, Result<ExtensionTaskStep, String>>;
+    ) -> BoxFuture<'a, Result<ExtensionTaskStep, ExtensionError>>;
 
     fn run_abort<'a>(
         &'a self,
         _input: &'a JsonValue,
         _checkpoint: &'a JsonValue,
         _runtime: &'a dyn ExtensionTaskRuntime,
-    ) -> BoxFuture<'a, Result<TaskOutcome, String>> {
+    ) -> BoxFuture<'a, Result<TaskOutcome, ExtensionError>> {
         Box::pin(async {
             Ok(TaskOutcome::Aborted {
                 reason: Some("aborted".to_owned()),
@@ -124,13 +131,13 @@ pub trait ToolHandler: Send + Sync {
         &'a self,
         arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>>;
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>>;
 
     fn cancel<'a>(
         &'a self,
         _arguments: &'a JsonObject,
         _ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -154,7 +161,7 @@ pub trait ExtensionHooks: Send + Sync {
         &'a self,
         messages: Vec<JsonValue>,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Vec<JsonValue>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<JsonValue>, ExtensionError>> {
         Box::pin(async move { Ok(messages) })
     }
 
@@ -162,7 +169,7 @@ pub trait ExtensionHooks: Send + Sync {
         &'a self,
         payload: JsonValue,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<JsonValue, String>> {
+    ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>> {
         Box::pin(async move { Ok(payload) })
     }
 
@@ -172,7 +179,7 @@ pub trait ExtensionHooks: Send + Sync {
         _content: &'a str,
         _tool_call_count: usize,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -183,7 +190,7 @@ pub trait ExtensionHooks: Send + Sync {
         _tool_name: &'a str,
         _arguments: &'a JsonObject,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<BeforeToolDecision, String>> {
+    ) -> BoxFuture<'a, Result<BeforeToolDecision, ExtensionError>> {
         Box::pin(async { Ok(BeforeToolDecision::Allow { arguments: None }) })
     }
 
@@ -191,7 +198,7 @@ pub trait ExtensionHooks: Send + Sync {
         &'a self,
         _input: &'a AfterToolInput,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Option<AfterToolDecision>, String>> {
+    ) -> BoxFuture<'a, Result<Option<AfterToolDecision>, ExtensionError>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -200,7 +207,7 @@ pub trait ExtensionHooks: Send + Sync {
         _assistant_entry: EntryId,
         _result_entries: &'a [EntryId],
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<AfterToolsDecision, String>> {
+    ) -> BoxFuture<'a, Result<AfterToolsDecision, ExtensionError>> {
         Box::pin(async { Ok(AfterToolsDecision::default()) })
     }
 
@@ -208,7 +215,7 @@ pub trait ExtensionHooks: Send + Sync {
         &'a self,
         _answer_text: &'a str,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, String>> {
+    ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, ExtensionError>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -216,7 +223,7 @@ pub trait ExtensionHooks: Send + Sync {
         &'a self,
         _answer_entry: EntryId,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Vec<HookTaskRequest>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<HookTaskRequest>, ExtensionError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -224,7 +231,7 @@ pub trait ExtensionHooks: Send + Sync {
         &'a self,
         _input: &'a BeforeCompactInput,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Option<BeforeCompactDecision>, String>> {
+    ) -> BoxFuture<'a, Result<Option<BeforeCompactDecision>, ExtensionError>> {
         Box::pin(async { Ok(None) })
     }
 }

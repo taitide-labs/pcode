@@ -2448,6 +2448,7 @@ dependencies = [
  "pcode-delta",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

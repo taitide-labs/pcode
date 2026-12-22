@@ -27,14 +27,14 @@ use crate::{ModelResponse, ResolvedAgent};
 use super::GenerationTaskHandler;
 use super::hooks::{collect_after_run_tasks, create_hook_child_tasks, find_yield_continuation};
 
-fn completed_answer(answer_eid: EntryId) -> Option<NextTaskState> {
+fn completed_answer(answer_eid: EntryId) -> NextTaskState {
     let result = serde_json::to_value(GenerationTaskResult {
         entry_id: answer_eid,
     })
     .unwrap_or_else(|_| json!({ "entryId": answer_eid.get() }));
-    Some(NextTaskState::Terminal {
+    NextTaskState::Terminal {
         outcome: TaskOutcome::Completed { result },
-    })
+    }
 }
 
 pub(super) fn settle_run_inputs_in_tx(
@@ -171,7 +171,7 @@ fn enter_finish_or_continue_in_tx(
                 run.turns = 0;
             }
             write_doc_diff(w, tr.cid, &live_doc_spec(), &live)?;
-            return Ok(completed_answer(tr.answer_eid));
+            return Ok(Some(completed_answer(tr.answer_eid)));
         }
         settle_run_inputs_in_tx(
             w,
@@ -189,7 +189,7 @@ fn enter_finish_or_continue_in_tx(
             applied.first_entry_id,
         )?;
         write_doc_diff(w, tr.cid, &live_doc_spec(), &live)?;
-        return Ok(completed_answer(tr.answer_eid));
+        return Ok(Some(completed_answer(tr.answer_eid)));
     }
 
     let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
@@ -432,7 +432,7 @@ impl GenerationTaskHandler {
                     applied.first_entry_id,
                 )?;
                 write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                Ok(completed_answer(answer_eid))
+                Ok(Some(completed_answer(answer_eid)))
             })
             .await?;
 
@@ -487,7 +487,7 @@ impl GenerationTaskHandler {
                     applied.first_entry_id,
                 )?;
                 write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                Ok(completed_answer(answer_eid))
+                Ok(Some(completed_answer(answer_eid)))
             })
             .await?;
 
@@ -523,11 +523,7 @@ impl GenerationTaskHandler {
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
                 let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
-                let failed_inputs = live
-                    .run
-                    .as_ref()
-                    .map(|r| r.inputs.clone())
-                    .unwrap_or_default();
+                let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
                 let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
                 settle_run_inputs_in_tx(
                     w,

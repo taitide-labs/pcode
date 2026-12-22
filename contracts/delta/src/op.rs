@@ -145,33 +145,33 @@ impl Serialize for Op {
         match self {
             Self::ReplaceRoot(value) => {
                 let mut seq = serializer.serialize_seq(Some(2))?;
-                seq.serialize_element("r")?;
+                seq.serialize_element("replace")?;
                 seq.serialize_element(value)?;
                 seq.end()
             }
             Self::Set { path, value } => {
                 let mut seq = serializer.serialize_seq(Some(3))?;
-                seq.serialize_element("s")?;
+                seq.serialize_element("set")?;
                 seq.serialize_element(path)?;
                 seq.serialize_element(value)?;
                 seq.end()
             }
             Self::Delete { path } => {
                 let mut seq = serializer.serialize_seq(Some(2))?;
-                seq.serialize_element("d")?;
+                seq.serialize_element("delete")?;
                 seq.serialize_element(path)?;
                 seq.end()
             }
             Self::AppendString { path, text } => {
                 let mut seq = serializer.serialize_seq(Some(3))?;
-                seq.serialize_element("a")?;
+                seq.serialize_element("append")?;
                 seq.serialize_element(path)?;
                 seq.serialize_element(text)?;
                 seq.end()
             }
             Self::TruncateString { path, count } => {
                 let mut seq = serializer.serialize_seq(Some(3))?;
-                seq.serialize_element("t")?;
+                seq.serialize_element("truncate")?;
                 seq.serialize_element(path)?;
                 seq.serialize_element(count)?;
                 seq.end()
@@ -183,7 +183,7 @@ impl Serialize for Op {
                 items,
             } => {
                 let mut seq = serializer.serialize_seq(Some(5))?;
-                seq.serialize_element("p")?;
+                seq.serialize_element("splice")?;
                 seq.serialize_element(path)?;
                 seq.serialize_element(index)?;
                 seq.serialize_element(remove)?;
@@ -192,7 +192,7 @@ impl Serialize for Op {
             }
             Self::PermuteArray { path, permutation } => {
                 let mut seq = serializer.serialize_seq(Some(3))?;
-                seq.serialize_element("m")?;
+                seq.serialize_element("permute")?;
                 seq.serialize_element(path)?;
                 seq.serialize_element(permutation)?;
                 seq.end()
@@ -228,29 +228,29 @@ impl<'de> Visitor<'de> for OpVisitor {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let verb: String = next_field(&mut seq, "op verb")?;
         let op = match verb.as_str() {
-            "r" => Op::ReplaceRoot(next_field(&mut seq, "replacement value")?),
-            "s" => Op::Set {
+            "replace" => Op::ReplaceRoot(next_field(&mut seq, "replacement value")?),
+            "set" => Op::Set {
                 path: next_field(&mut seq, "set path")?,
                 value: next_field(&mut seq, "set value")?,
             },
-            "d" => Op::Delete {
+            "delete" => Op::Delete {
                 path: next_field(&mut seq, "delete path")?,
             },
-            "a" => Op::AppendString {
+            "append" => Op::AppendString {
                 path: next_field(&mut seq, "append path")?,
                 text: next_field(&mut seq, "append text")?,
             },
-            "t" => Op::TruncateString {
+            "truncate" => Op::TruncateString {
                 path: next_field(&mut seq, "truncate path")?,
                 count: next_field(&mut seq, "truncate count")?,
             },
-            "p" => Op::SpliceArray {
+            "splice" => Op::SpliceArray {
                 path: next_field(&mut seq, "splice path")?,
                 index: next_field(&mut seq, "splice index")?,
                 remove: next_field(&mut seq, "splice remove")?,
                 items: next_field(&mut seq, "splice items")?,
             },
-            "m" => Op::PermuteArray {
+            "permute" => Op::PermuteArray {
                 path: next_field(&mut seq, "permute path")?,
                 permutation: next_field(&mut seq, "permutation")?,
             },

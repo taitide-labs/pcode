@@ -206,9 +206,16 @@ pub fn detect_wait_cycle(
     None
 }
 
-fn task_cancellation_intent(task: &TaskRecord) -> Option<Option<AbortReason>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancellationIntent {
+    None,
+    Unspecified,
+    Reason(AbortReason),
+}
+
+fn task_cancellation_intent(task: &TaskRecord) -> CancellationIntent {
     if task.status == TaskStatus::Terminal {
-        return None;
+        return CancellationIntent::None;
     }
     let env = TaskEnvelopeData::from_record(task).ok();
     let held_non_completed = env
@@ -216,13 +223,15 @@ fn task_cancellation_intent(task: &TaskRecord) -> Option<Option<AbortReason>> {
         .and_then(|e| e.state.outcome())
         .is_some_and(|outcome| !outcome.is_completed());
     if held_non_completed {
-        return Some(None);
+        return CancellationIntent::Unspecified;
     }
     if task.abort_requested {
-        let reason = env.and_then(|e| e.abort_reason);
-        return Some(reason);
+        return match env.and_then(|e| e.abort_reason) {
+            Some(reason) => CancellationIntent::Reason(reason),
+            None => CancellationIntent::Unspecified,
+        };
     }
-    None
+    CancellationIntent::None
 }
 
 impl OwnershipIndex<'_> {
@@ -288,8 +297,10 @@ pub fn derive_cascade_marks(
     let mut best: BTreeMap<TaskId, (usize, Option<AbortReason>)> = BTreeMap::new();
 
     for task in tasks {
-        let Some(intent_reason) = task_cancellation_intent(task) else {
-            continue;
+        let intent_reason = match task_cancellation_intent(task) {
+            CancellationIntent::None => continue,
+            CancellationIntent::Unspecified => None,
+            CancellationIntent::Reason(reason) => Some(reason),
         };
         for (child_id, depth) in index.traverse_from_task_with_depth(task.id, false) {
             let Some(child) = index.by_id.get(&child_id) else {

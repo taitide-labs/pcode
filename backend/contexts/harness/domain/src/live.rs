@@ -63,6 +63,10 @@ pub struct ToolSlot {
     pub diagnostics: Vec<pcode_delta::JsonValue>,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
 const fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }

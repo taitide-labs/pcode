@@ -13,3 +13,4 @@ pcode-contracts-core.workspace = true
 pcode-delta.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true

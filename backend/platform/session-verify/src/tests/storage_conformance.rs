@@ -4,9 +4,9 @@ use pcode_session::{
     CommitOutcome, ConversationDocPolicy, ConversationId, ConversationOwner, ConversationParent,
     ConversationQuery, ConversationRecord, DocumentAddress, DocumentContent, DocumentCreate,
     DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey, EntryId, EntryQuery,
-    EntryRecord, LatestForkPolicy, MemoryStorage, ROOT_CONVERSATION_ID, RewindableForkPolicy,
-    ScanOrder, Seq, Storage, StorageRefusal, StorageWrite, SubmissionId, SubmissionQuery,
-    SubmissionRecord, SubmissionStatus, TaskId, TaskQuery, TaskRecord, TaskStatus,
+    EntryRecord, MemoryStorage, ROOT_CONVERSATION_ID, RewindableForkPolicy, ScanOrder, Seq,
+    Storage, StorageRefusal, StorageWrite, SubmissionId, SubmissionQuery, SubmissionRecord,
+    SubmissionStatus, TaskId, TaskQuery, TaskRecord, TaskStatus,
 };
 use serde_json::json;
 
@@ -57,7 +57,7 @@ fn assert_prefix_atomic_multi_batch_and_id_immutability(storage: &dyn Storage) {
             refused: StorageRefusal::EmptyBatch
         })
     );
-    assert!(receipts.is_empty());
+    assert_eq!(receipts, [] as [(usize, Seq); 0]);
 
     let c1 = ConversationRecord {
         id: ROOT_CONVERSATION_ID,
@@ -444,9 +444,6 @@ fn assert_tasks_submissions_and_counters(storage: &dyn Storage) {
         assert_eq!(c.last_task_id, 1);
         assert_eq!(c.last_submission_id, 1);
     }
-    let _policy = ConversationDocPolicy::Latest {
-        fork: LatestForkPolicy::Initial,
-    };
 }
 
 fn run_storage_conformance(storage: &dyn Storage) {

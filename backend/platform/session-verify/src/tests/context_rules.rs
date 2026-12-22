@@ -356,7 +356,7 @@ fn custom_system_hoists_only_when_preceded_solely_by_user_and_multi_msg_contribu
         "app.custom",
         Some(vec![json!({"role":"system","content":"custom_sys"})]),
     );
-    let ctx_user_only = derive_context(&[e1.clone(), e2.clone()]);
+    let ctx_user_only = derive_context(&[e1.clone(), e2]);
     assert_eq!(
         ctx_user_only
             .messages

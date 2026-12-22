@@ -73,29 +73,31 @@ pub enum WireOp {
 impl Serialize for WireOp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::DefinePath { id, path } => serialize_3(serializer, "#", id, path),
-            Self::ReplaceRoot(value) => serialize_2(serializer, "r", value),
+            Self::DefinePath { id, path } => serialize_3(serializer, "define", id, path),
+            Self::ReplaceRoot(value) => serialize_2(serializer, "replace", value),
             Self::Set {
                 path: Some(p),
                 value,
-            } => serialize_3(serializer, "s", p, value),
-            Self::Set { path: None, value } => serialize_2(serializer, "s", value),
-            Self::Delete { path: Some(p) } => serialize_2(serializer, "d", p),
+            } => serialize_3(serializer, "set", p, value),
+            Self::Set { path: None, value } => serialize_2(serializer, "set", value),
+            Self::Delete { path: Some(p) } => serialize_2(serializer, "delete", p),
             Self::Delete { path: None } => {
                 let mut seq = serializer.serialize_seq(Some(1))?;
-                seq.serialize_element("d")?;
+                seq.serialize_element("delete")?;
                 seq.end()
             }
             Self::AppendString {
                 path: Some(p),
                 text,
-            } => serialize_3(serializer, "a", p, text),
-            Self::AppendString { path: None, text } => serialize_2(serializer, "a", text),
+            } => serialize_3(serializer, "append", p, text),
+            Self::AppendString { path: None, text } => serialize_2(serializer, "append", text),
             Self::TruncateString {
                 path: Some(p),
                 count,
-            } => serialize_3(serializer, "t", p, count),
-            Self::TruncateString { path: None, count } => serialize_2(serializer, "t", count),
+            } => serialize_3(serializer, "truncate", p, count),
+            Self::TruncateString { path: None, count } => {
+                serialize_2(serializer, "truncate", count)
+            }
             Self::SpliceArray {
                 path,
                 index,
@@ -105,11 +107,11 @@ impl Serialize for WireOp {
             Self::PermuteArray {
                 path: Some(p),
                 permutation,
-            } => serialize_3(serializer, "m", p, permutation),
+            } => serialize_3(serializer, "permute", p, permutation),
             Self::PermuteArray {
                 path: None,
                 permutation,
-            } => serialize_2(serializer, "m", permutation),
+            } => serialize_2(serializer, "permute", permutation),
         }
     }
 }
@@ -147,7 +149,7 @@ fn serialize_splice<S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     let len = if path.is_some() { 5 } else { 4 };
     let mut seq = serializer.serialize_seq(Some(len))?;
-    seq.serialize_element("p")?;
+    seq.serialize_element("splice")?;
     if let Some(p) = path {
         seq.serialize_element(p)?;
     }
@@ -183,14 +185,14 @@ fn parse_wire_tuple(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
                 detail: "missing wire op verb".to_owned(),
             })?;
     match verb {
-        "#" => parse_define(raw),
-        "r" => parse_replace(raw),
-        "s" => parse_set(raw),
-        "d" => parse_delete(raw),
-        "a" => parse_append(raw),
-        "t" => parse_truncate(raw),
-        "p" => parse_splice(raw),
-        "m" => parse_permute(raw),
+        "define" => parse_define(raw),
+        "replace" => parse_replace(raw),
+        "set" => parse_set(raw),
+        "delete" => parse_delete(raw),
+        "append" => parse_append(raw),
+        "truncate" => parse_truncate(raw),
+        "splice" => parse_splice(raw),
+        "permute" => parse_permute(raw),
         other => Err(DeltaError::InvalidWireOp {
             detail: format!("unknown wire verb `{other}`"),
         }),

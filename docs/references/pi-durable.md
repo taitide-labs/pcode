@@ -34,7 +34,7 @@
 | 事务回调形态 | 单闭包 `async (tx)` + 运行时 `ReadAfterWrite` 错误 | 两阶段消费式 Typestate `ReadTx → WriteTx`，在编译期拦截写后读、写期异步 I/O 与草稿逃逸（[ADR-0002](/docs/adr/0002-two-phase-typestate-transaction.md)） | 不回退；任何新增事务能力须显式归入读阶段或同步写阶段 |
 | 扩展接入边界 | 同包内直接传 JS 扩展对象与闭包 | 独立纯协议包 `contracts/extension`，持久化只认 `(name, version)` 与严格 JSON（[ADR-0003](/docs/adr/0003-versioned-extension-contract.md)） | 不回退；上游新增工具/钩子能力时先映射为纯协议类型再落内核 |
 | 保留命名空间 | 品牌前缀 `pi.*` | 单一无品牌中性前缀 `sys.*` | 不回退；上游新增的 `pi.<name>` 统一映射为 `sys.<name>` |
-| 增量操作序列化标签 | 单字母元组码 `r`/`s`/`d`/`a`/`t`/`p`/`m` | 完整小写动词 `replace`/`set`/`delete`/`append`/`truncate`/`permute`/`move`（[ADR-0001](/docs/adr/0001-shared-json-delta-contract.md)） | 仅当实测证明 SQLite JSON 增量体积构成真实瓶颈或需跨实现线级互通时重估 |
+| 增量操作序列化标签 | 单字母元组码 `r`/`s`/`d`/`a`/`t`/`p`/`m` | 完整小写动词 `replace`/`set`/`delete`/`append`/`truncate`/`splice`/`permute`（[ADR-0001](/docs/adr/0001-shared-json-delta-contract.md)） | 仅当实测证明 SQLite JSON 增量体积构成真实瓶颈或需跨实现线级互通时重估 |
 | 存储后端矩阵 | `Memory`、`SQLite`（含无 Savepoint 适配）、`JSONL`、`IndexedDB`、`Chord Store` | 仅维护 `Memory` 与 `SQLite`（桌面与常驻服务端单二进制宿主） | 仅当本仓明确扩展至浏览器离线存储、无 Savepoint 云端运行时或分布式存储时按需新增适配器 |
 | 状态订阅机制 | 异步 `Watch` + 提交线同步 `observe_*` 与 `publishing()` 作用域（适配 Chord 信号图） | 仅提供异步 `Watch`，提交线发布期零外部同步回调 | 仅当本地响应式 UI 实测异步 `Watch` 引发不可接受的帧撕裂且能静态保证回调无重入时重估 |
 | 宿主环境与定时器 | 抽象 Node `ExecutionEnv`、支持 Serverless 拒绝后台 `setTimer` | 不内置宿主进程/文件系统抽象，通过统一 `Clock` Port 调度 | 仅当引入短生命周期无状态宿主时重估 |

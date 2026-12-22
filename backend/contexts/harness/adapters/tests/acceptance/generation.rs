@@ -1,8 +1,9 @@
 use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
 use pcode_delta::JsonValue;
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionHooks, ExtensionMetadata, ExtensionTaskHandler,
-    ExtensionTaskRuntime, ExtensionTaskStep, HookContext, HookTaskRequest, YieldHookDecision,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionMetadata,
+    ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep, HookContext, HookTaskRequest,
+    YieldHookDecision,
 };
 use pcode_harness_features::ModelProviderError;
 use pcode_harness_public::{
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 struct ReviewTask;
 
 impl ExtensionTaskHandler for ReviewTask {
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         "ext.review"
     }
 
@@ -23,7 +24,7 @@ impl ExtensionTaskHandler for ReviewTask {
         1
     }
 
-    fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, String> {
+    fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, ExtensionError> {
         Ok(json!({ "phase": "check" }))
     }
 
@@ -33,7 +34,7 @@ impl ExtensionTaskHandler for ReviewTask {
         _checkpoint: &'a JsonValue,
         _wake: Option<&'a WakeReason>,
         _runtime: &'a dyn ExtensionTaskRuntime,
-    ) -> BoxFuture<'a, Result<ExtensionTaskStep, String>> {
+    ) -> BoxFuture<'a, Result<ExtensionTaskStep, ExtensionError>> {
         let draft = input
             .get("answer")
             .and_then(JsonValue::as_str)
@@ -57,7 +58,7 @@ struct AuditAfterRunTask {
 }
 
 impl ExtensionTaskHandler for AuditAfterRunTask {
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         "ext.audit-after-run"
     }
 
@@ -65,7 +66,7 @@ impl ExtensionTaskHandler for AuditAfterRunTask {
         1
     }
 
-    fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, String> {
+    fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, ExtensionError> {
         Ok(json!({ "phase": "log" }))
     }
 
@@ -75,7 +76,7 @@ impl ExtensionTaskHandler for AuditAfterRunTask {
         _checkpoint: &'a JsonValue,
         _wake: Option<&'a WakeReason>,
         _runtime: &'a dyn ExtensionTaskRuntime,
-    ) -> BoxFuture<'a, Result<ExtensionTaskStep, String>> {
+    ) -> BoxFuture<'a, Result<ExtensionTaskStep, ExtensionError>> {
         let rec = Arc::clone(&self.recorded_entries);
         let eid = input.get("entry").and_then(JsonValue::as_u64).unwrap_or(0);
         Box::pin(async move {
@@ -102,7 +103,7 @@ impl ExtensionHooks for ReviewAndAuditHooks {
         &'a self,
         answer_text: &'a str,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, String>> {
+    ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, ExtensionError>> {
         let text = answer_text.to_owned();
         Box::pin(async move {
             Ok(Some(YieldHookDecision::Tasks {
@@ -118,7 +119,7 @@ impl ExtensionHooks for ReviewAndAuditHooks {
         &'a self,
         answer_entry: EntryId,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Vec<HookTaskRequest>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<HookTaskRequest>, ExtensionError>> {
         Box::pin(async move {
             Ok(vec![HookTaskRequest {
                 kind: "ext.audit-after-run".to_owned(),

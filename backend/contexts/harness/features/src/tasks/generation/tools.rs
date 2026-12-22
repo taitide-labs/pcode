@@ -124,11 +124,7 @@ fn fail_turn_limit_in_tx(
     dec: &mut RoundDecision<'_>,
     turns: u32,
 ) -> Result<(), SessionError> {
-    let failed_inputs = live
-        .run
-        .as_ref()
-        .map(|r| r.inputs.clone())
-        .unwrap_or_default();
+    let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
     let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
     settle_run_inputs_in_tx(
         w,
@@ -209,11 +205,7 @@ fn apply_round_decision_in_tx(
         },
     )?;
     if applied.placed_reset {
-        let failed_inputs = live
-            .run
-            .as_ref()
-            .map(|r| r.inputs.clone())
-            .unwrap_or_default();
+        let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
         let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
         settle_run_inputs_in_tx(
             w,
@@ -554,8 +546,7 @@ fn collect_tool_controls(outcomes: &[TaskOutcome]) -> (bool, Option<String>, Vec
         let control = match outcome {
             TaskOutcome::Completed { result } => {
                 serde_json::from_value::<ToolTaskResult>(result.clone())
-                    .map(|r| r.control)
-                    .unwrap_or_default()
+                    .map_or_default(|r| r.control)
             }
             TaskOutcome::Failed { .. }
             | TaskOutcome::Aborted { .. }

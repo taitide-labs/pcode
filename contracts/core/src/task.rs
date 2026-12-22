@@ -144,7 +144,7 @@ impl SignalKey {
 
 #[must_use]
 pub fn signal_memo_key(signal: &str, key: &str) -> String {
-    format!("pcode.signal.{signal}/{key}")
+    format!("sys.signal.{signal}/{key}")
 }
 
 pub type SignalValidateFn = Arc<dyn Fn(&JsonValue) -> bool + Send + Sync>;

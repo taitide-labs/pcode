@@ -18,6 +18,10 @@ enum SigSlot {
     Expired,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Stateright BFS state tracks safety predicates and reachability witnesses"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct OwnershipState {
     parent: NodeStatus,
@@ -165,7 +169,7 @@ impl Model for OwnershipModel {
             }
             Action::DeliverSignal => match next.sig {
                 SigSlot::Empty => {
-                    if !next.parent_abort && !(next.parent == NodeStatus::Sleeping && next.time_due)
+                    if !(next.parent_abort || next.parent == NodeStatus::Sleeping && next.time_due)
                     {
                         next.sig = SigSlot::Delivered;
                     } else if next.parent == NodeStatus::Sleeping && next.time_due {
@@ -200,10 +204,7 @@ impl Model for OwnershipModel {
                 next.child_abort = true;
                 next.saw_cascade_abort = true;
             }
-            Action::FinishChild => {
-                next.child = NodeStatus::Terminal;
-            }
-            Action::RunChildAbort => {
+            Action::FinishChild | Action::RunChildAbort => {
                 next.child = NodeStatus::Terminal;
             }
             Action::RunParentAbort => {

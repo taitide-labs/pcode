@@ -1,0 +1,16 @@
+id: no-ctor-before-main
+language: rust
+severity: error
+message: "禁止在 main() 之前通过 ctor/dtor 隐式执行初始化代码，请改为显式构造与依赖注入"
+files:
+  - "apps/**/*.rs"
+  - "backend/**/*.rs"
+  - "client/**/*.rs"
+  - "contracts/**/*.rs"
+  - "e2e/**/*.rs"
+rule:
+  any:
+    - kind: attribute_item
+      regex: "^#\\[(ctor::)?(ctor|dtor)\\b"
+    - kind: use_declaration
+      regex: "\\bctor::"

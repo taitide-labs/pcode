@@ -3,8 +3,8 @@ use crate::support::{
 };
 use pcode_delta::JsonValue;
 use pcode_extension::{
-    BeforeCompactDecision, BeforeCompactInput, BoxFuture, ExtensionBundle, ExtensionHooks,
-    ExtensionMetadata, HookContext,
+    BeforeCompactDecision, BeforeCompactInput, BoxFuture, ExtensionBundle, ExtensionError,
+    ExtensionHooks, ExtensionMetadata, HookContext,
 };
 use pcode_harness_public::{
     CompactionReason, CompactionResult, CompactionSettings, HarnessSettings, OnAbortPolicy,
@@ -26,7 +26,7 @@ impl ExtensionHooks for CustomCompactHooks {
         &'a self,
         _input: &'a BeforeCompactInput,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Option<BeforeCompactDecision>, String>> {
+    ) -> BoxFuture<'a, Result<Option<BeforeCompactDecision>, ExtensionError>> {
         let dec = self.decision.clone();
         Box::pin(async move { Ok(Some(dec)) })
     }
@@ -125,7 +125,7 @@ async fn manual_compaction_tracks_live_compactions_honors_before_compact_and_cle
     assert!(parsed.entry_id.is_some());
 
     let live_after = read_live_state(&env.harness, cid).await;
-    assert!(live_after.compactions.is_empty());
+    assert_eq!(live_after.compactions, []);
 
     let ctx = env
         .harness

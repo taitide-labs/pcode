@@ -154,22 +154,19 @@ impl ModelProvider for FakeModelProvider {
                 reqs.push(req_clone);
             }
             let turn = self.queue.lock().ok().and_then(|mut q| q.pop_front());
-            match turn {
-                Some(t) => {
-                    if let Some(hook) = t.on_start {
-                        hook().await;
-                    }
-                    for chunk in t.chunks {
-                        on_chunk(chunk).await;
-                        yield_once().await;
-                    }
-                    t.outcome
+            if let Some(t) = turn {
+                if let Some(hook) = t.on_start {
+                    hook().await;
                 }
-                None => {
-                    let resp = default_ok_response();
-                    on_chunk(resp.content.clone()).await;
-                    Ok(resp)
+                for chunk in t.chunks {
+                    on_chunk(chunk).await;
+                    yield_once().await;
                 }
+                t.outcome
+            } else {
+                let resp = default_ok_response();
+                on_chunk(resp.content.clone()).await;
+                Ok(resp)
             }
         })
     }

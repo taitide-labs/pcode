@@ -124,13 +124,13 @@ impl Change<'_> {
 
     #[must_use]
     pub fn prepare(mut self) -> Prepared {
-        let ops = if !self.dirty_direct {
+        let ops = if self.dirty_direct {
+            diff_revisions(&self.tracker.value, &self.draft)
+        } else {
             match self.fast_ops.take() {
                 PendingTake::Ops(ops) => ops,
                 PendingTake::Replace => vec![Op::ReplaceRoot(self.draft.clone())],
             }
-        } else {
-            diff_revisions(&self.tracker.value, &self.draft)
         };
         let value = if ops.is_empty() {
             self.tracker.value.clone()

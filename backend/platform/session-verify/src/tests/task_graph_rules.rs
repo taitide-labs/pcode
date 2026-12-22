@@ -1,7 +1,7 @@
 use pcode_session::{
     AbortReason, ConversationId, ConversationOwner, ConversationRecord, JoinPolicy,
     ROOT_CONVERSATION_ID, SignalKey, SignalMemoEntry, TaskEnvelopeData, TaskEnvelopeState, TaskId,
-    TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus, Wake, WakeReason, compute_wake,
+    TaskOutcome, TaskOutcomeError, TaskRecord, Wake, WakeReason, compute_wake,
     derive_cascade_marks, derive_fail_fast_marks, detect_wait_cycle, evaluate_sleep_wakeup,
     evaluate_wait_wakeup, has_live_ordinary_owned_work, ordinary_conversation_live_tasks,
     ordinary_owned_live_tasks,
@@ -223,7 +223,7 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
         mk_task(11, 1, Some(10), false, false, &ff_failed_env),
         mk_task(12, 1, Some(10), false, false, &p),
     ]);
-    assert!(aborted_waiter_marks.is_empty());
+    assert_eq!(aborted_waiter_marks, [] as [TaskId; 0]);
 }
 
 #[test]
@@ -354,5 +354,4 @@ fn wait_policy_and_host_wake_reflect_parked_and_blocked_tasks() {
             ended: vec![tid(20)],
         })
     );
-    let _status_check = TaskStatus::Completing;
 }

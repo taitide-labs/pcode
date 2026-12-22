@@ -43,6 +43,7 @@ fn submission_data(notify: Option<&SubmissionNotify>) -> serde_json::Value {
     }
 }
 
+#[derive(Debug)]
 pub struct BoundaryParams<'a> {
     pub conversation_id: ConversationId,
     pub boundary: BoundaryKind,
@@ -51,6 +52,7 @@ pub struct BoundaryParams<'a> {
     pub by_task_id: Option<TaskId>,
 }
 
+#[derive(Debug)]
 pub struct BoundaryApplied {
     pub placed_user_ids: Vec<SubmissionId>,
     pub first_entry_id: Option<EntryId>,

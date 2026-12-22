@@ -42,8 +42,8 @@ impl MemoryStorage {
     }
 
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, MemoryState>, StorageError> {
-        self.state.lock().map_err(|_| StorageError::Backend {
-            detail: "in-memory storage mutex poisoned".to_owned(),
+        self.state.lock().map_err(|err| StorageError::Backend {
+            detail: format!("in-memory storage mutex poisoned: {err}"),
         })
     }
 }

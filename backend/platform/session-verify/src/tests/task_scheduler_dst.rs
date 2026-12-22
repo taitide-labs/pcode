@@ -60,7 +60,7 @@ struct SandwichHandler {
 }
 
 impl TaskHandler for SandwichHandler {
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         "app.sandwich"
     }
 
@@ -216,7 +216,7 @@ struct PaymentHandler {
 }
 
 impl TaskHandler for PaymentHandler {
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         "app.payment"
     }
 
@@ -317,7 +317,7 @@ struct CheckoutHandler {
 }
 
 impl TaskHandler for CheckoutHandler {
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         "app.checkout"
     }
 
@@ -358,12 +358,11 @@ impl TaskHandler for CheckoutHandler {
         let join_ids: Vec<TaskId> = checkpoint
             .get("children")
             .and_then(JsonValue::as_array)
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_u64().and_then(TaskId::new))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         Box::pin(async move {
             match phase.as_str() {
                 "spawn" => {
@@ -537,7 +536,7 @@ struct AskPersonHandler {
 }
 
 impl TaskHandler for AskPersonHandler {
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         "app.ask-person"
     }
 
@@ -779,7 +778,7 @@ struct CrashLoopHandler {
 }
 
 impl TaskHandler for CrashLoopHandler {
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         "app.crashy"
     }
 

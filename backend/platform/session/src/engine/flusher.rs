@@ -30,7 +30,7 @@ async fn run_flusher(inner: Arc<SessionInner>) {
             let Ok(mut guard) = inner.state.lock() else {
                 return;
             };
-            if guard.failed || guard.pending_batches.is_empty() {
+            if guard.is_failed() || guard.pending_batches.is_empty() {
                 guard.flusher_running = false;
                 return;
             }
@@ -87,7 +87,7 @@ fn publish_single(state: &mut EngineState, item: QueuedCommit, seq: Seq) {
 }
 
 fn fail_remaining_queue(state: &mut EngineState, detail: String) {
-    state.failed = true;
+    state.mark_poisoned();
     state.flusher_running = false;
     state.in_flight_keys.clear();
     state.doc_cache.clear();

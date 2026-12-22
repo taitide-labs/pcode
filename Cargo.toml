@@ -59,14 +59,25 @@ thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "time", "macros"] }
 
 [workspace.lints.rust]
+rust_2018_idioms = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
 let_underscore_drop = "deny"
+missing_debug_implementations = "deny"
 redundant_imports = "deny"
 unused_qualifications = "deny"
 unreachable_pub = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+similar_names = "allow"
+
 allow_attributes = "forbid"
 allow_attributes_without_reason = "forbid"
 
@@ -87,6 +98,29 @@ panic = "deny"
 indexing_slicing = "deny"
 wildcard_enum_match_arm = "deny"
 large_futures = "deny"
+
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_lossless = "deny"
+cast_possible_wrap = "deny"
+cast_precision_loss = "deny"
+ptr_as_ptr = "deny"
+fn_to_numeric_cast_any = "deny"
+
+rc_buffer = "deny"
+string_add = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
+mem_forget = "deny"
+lossy_float_literal = "deny"
+try_err = "deny"
+verbose_file_reads = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+redundant_clone = "deny"
+missing_assert_message = "deny"
+map_err_ignore = "deny"
 
 cognitive_complexity = "deny"
 too_many_lines = "deny"

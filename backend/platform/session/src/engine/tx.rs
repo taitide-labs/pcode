@@ -121,7 +121,7 @@ impl<'tx> ReadTx<'tx> {
             && doc.record.id == def_id
         {
             doc.version = def_ver;
-            doc.value = (*def_val).clone();
+            doc.value.clone_from(&(*def_val));
         }
         Ok(stored)
     }

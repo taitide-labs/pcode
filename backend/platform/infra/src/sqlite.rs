@@ -35,8 +35,8 @@ impl SqliteStorage {
     }
 
     fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
-        self.conn.lock().map_err(|_| StorageError::Backend {
-            detail: "sqlite storage mutex poisoned".to_owned(),
+        self.conn.lock().map_err(|err| StorageError::Backend {
+            detail: format!("sqlite storage mutex poisoned: {err}"),
         })
     }
 }

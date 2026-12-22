@@ -45,7 +45,7 @@ proptest! {
     fn diff_apply_roundtrip_holds_for_arbitrary_json(before in arb_json(), after in arb_json()) {
         let ops = diff_revisions(&before, &after);
         let imm = apply_immutable(Some(&before), &ops);
-        let mut_res = apply(Some(before.clone()), &ops);
+        let mut_res = apply(Some(before), &ops);
         prop_assert_eq!(imm.as_ref().ok(), Some(&after));
         prop_assert_eq!(mut_res.as_ref().ok(), Some(&after));
     }

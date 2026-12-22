@@ -227,14 +227,16 @@ fn row_to_task(row: &Row<'_>) -> Result<TaskRecord, StorageError> {
         id,
         conversation_id,
         kind,
-        version: u32::try_from(version_raw).map_err(|_| corrupt_err("invalid task version"))?,
+        version: u32::try_from(version_raw)
+            .map_err(|err| corrupt_err(format!("invalid task version: {err}")))?,
         input: decode_json(&input_json)?,
         status: decode_json(&status_json)?,
         state_data: decode_json(&state_data_json)?,
         owner_task_id: owner_task_raw.map(decode_task_id).transpose()?,
         background: bg_raw != 0,
         abort_requested: abort_raw != 0,
-        restarts: u32::try_from(restarts_raw).map_err(|_| corrupt_err("invalid task restarts"))?,
+        restarts: u32::try_from(restarts_raw)
+            .map_err(|err| corrupt_err(format!("invalid task restarts: {err}")))?,
         started_at: started_raw.map(from_sql_u64).transpose()?,
         ended_at: ended_raw.map(from_sql_u64).transpose()?,
     })
@@ -516,34 +518,31 @@ pub(super) fn find_document_by_address(
 ) -> Result<Option<StoredDocument>, StorageError> {
     let scope_key_json = encode_json(&address.scope)?;
     let mut records = Vec::new();
-    match &address.key {
-        Some(doc_key) => {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, kind, doc_key, scope_json, created_at, retired_at
-                     FROM documents WHERE kind = ?1 AND scope_key_json = ?2 AND doc_key = ?3 ORDER BY id ASC",
-                )
-                .map_err(db_err)?;
-            let mut rows = stmt
-                .query(params![address.kind, scope_key_json, doc_key])
-                .map_err(db_err)?;
-            while let Some(row) = rows.next().map_err(db_err)? {
-                records.push(row_to_doc_record(row)?);
-            }
+    if let Some(doc_key) = &address.key {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, doc_key, scope_json, created_at, retired_at
+                 FROM documents WHERE kind = ?1 AND scope_key_json = ?2 AND doc_key = ?3 ORDER BY id ASC",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt
+            .query(params![address.kind, scope_key_json, doc_key])
+            .map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            records.push(row_to_doc_record(row)?);
         }
-        None => {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, kind, doc_key, scope_json, created_at, retired_at
-                     FROM documents WHERE kind = ?1 AND scope_key_json = ?2 AND doc_key IS NULL ORDER BY id ASC",
-                )
-                .map_err(db_err)?;
-            let mut rows = stmt
-                .query(params![address.kind, scope_key_json])
-                .map_err(db_err)?;
-            while let Some(row) = rows.next().map_err(db_err)? {
-                records.push(row_to_doc_record(row)?);
-            }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, doc_key, scope_json, created_at, retired_at
+                 FROM documents WHERE kind = ?1 AND scope_key_json = ?2 AND doc_key IS NULL ORDER BY id ASC",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt
+            .query(params![address.kind, scope_key_json])
+            .map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            records.push(row_to_doc_record(row)?);
         }
     }
     let found = records.into_iter().find(|rec| is_active_at(rec, at));

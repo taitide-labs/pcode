@@ -390,7 +390,7 @@ fn tracker_append_text_and_stale_adoption_rules() {
         ));
 
         let same_replace = tracker.prepare_replace(json!({ "output": "hello world", "count": 0 }));
-        assert!(same_replace.ops().is_empty());
+        assert_eq!(same_replace.ops(), []);
         assert_eq!(tracker.adopt(same_replace), Ok(()));
         assert_eq!(tracker.revision(), 2);
 

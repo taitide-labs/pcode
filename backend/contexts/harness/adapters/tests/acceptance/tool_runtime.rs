@@ -3,9 +3,9 @@ use crate::support::{
 };
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionHooks, ExtensionMetadata, HookContext,
-    ReplayPolicy, SignalSpec, ToolControl, ToolDescriptor, ToolExecutionContext,
-    ToolExecutionOutput, ToolHandler,
+    BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks,
+    ExtensionMetadata, HookContext, ReplayPolicy, SignalSpec, ToolControl, ToolDescriptor,
+    ToolExecutionContext, ToolExecutionOutput, ToolHandler,
 };
 use pcode_harness_domain::ModelToolCall;
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, ToolExecutionMode, WhenBusy};
@@ -37,7 +37,7 @@ impl ToolHandler for RecordingTool {
         &'a self,
         args: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let label = args
             .get("label")
             .and_then(JsonValue::as_str)
@@ -81,16 +81,15 @@ impl ExtensionHooks for RecordingHooks {
         _tool_name: &'a str,
         _args: &'a JsonObject,
         ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<BeforeToolDecision, String>> {
+    ) -> BoxFuture<'a, Result<BeforeToolDecision, ExtensionError>> {
         self.gate_calls.fetch_add(1, Ordering::SeqCst);
         let allowed = self.allow_gate.load(Ordering::SeqCst);
         Box::pin(async move {
             if allowed {
                 Ok(BeforeToolDecision::Allow { arguments: None })
             } else {
-                let spec = SignalSpec::new("ext.gate", 1, Arc::new(|_| true), None)
-                    .map_err(|e| e.to_string())?;
-                let key = spec.key("k").map_err(|e| e.to_string())?;
+                let spec = SignalSpec::new("ext.gate", 1, Arc::new(|_| true), None)?;
+                let key = spec.key("k")?;
                 Ok(BeforeToolDecision::Sleep {
                     until: Some(ctx.now_ms().saturating_add(60_000)),
                     signals: vec![key],

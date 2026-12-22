@@ -21,8 +21,7 @@ fn compaction_produced_summary(outcome: &TaskOutcome) -> bool {
     match outcome {
         TaskOutcome::Completed { result } => {
             serde_json::from_value::<CompactionResult>(result.clone())
-                .ok()
-                .is_some_and(|r| r.entry_id.is_some() || r.submission_id.is_some())
+                .is_ok_and(|r| r.entry_id.is_some() || r.submission_id.is_some())
         }
         TaskOutcome::Failed { .. }
         | TaskOutcome::Aborted { .. }

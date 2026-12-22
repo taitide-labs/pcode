@@ -417,7 +417,7 @@ impl Session {
 
     pub fn subscribe_close(&self, listener: CloseListenerFn) -> Result<u64, SessionError> {
         let mut guard = self.inner.lock_state()?;
-        if guard.close_fired {
+        if guard.close_listeners_fired {
             drop(guard);
             let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 listener();
@@ -523,7 +523,7 @@ impl Session {
     pub async fn close(&self) -> Result<(), SessionError> {
         let should_flush = {
             let guard = self.inner.lock_state()?;
-            !guard.closed && !guard.failed && !self.inner.options.read_only
+            guard.is_open() && !self.inner.options.read_only
         };
         if should_flush {
             self.flush_deferred().await?;
@@ -531,10 +531,10 @@ impl Session {
         self.inner.wait_for_all_published().await?;
 
         let mut guard = self.inner.lock_state()?;
-        if guard.closed {
+        if guard.is_closed() {
             return Ok(());
         }
-        guard.closed = true;
+        guard.mark_closed();
         guard.fire_close_listeners();
         guard.end_all_watchers(&WatchEnd::Ended);
         guard.gate_notify.notify_waiters();
@@ -543,7 +543,7 @@ impl Session {
 
     #[must_use]
     pub fn is_failed(&self) -> bool {
-        self.inner.state.lock().is_ok_and(|guard| guard.failed)
+        self.inner.state.lock().is_ok_and(|guard| guard.is_failed())
     }
 
     #[must_use]

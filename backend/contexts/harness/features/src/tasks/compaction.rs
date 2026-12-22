@@ -155,7 +155,32 @@ impl CompactionTaskHandler {
                 }
                 let mut active_start = w.latest_active_head(cid)?;
 
-                let result = if !blocking {
+                let result = if blocking {
+                    let stale =
+                        is_stale_head_write(Some(EntryHead::Entry(first_kept)), active_start);
+                    let res = if stale {
+                        CompactionResult {
+                            entry_id: None,
+                            submission_id: None,
+                            skipped: true,
+                        }
+                    } else {
+                        let eid = w.append_entry(cid, summary_draft)?;
+                        CompactionResult {
+                            entry_id: Some(eid),
+                            submission_id: None,
+                            skipped: false,
+                        }
+                    };
+                    mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                        let _removed = live.remove_compaction(tid);
+                        if res.entry_id.is_some() {
+                            live.compaction_failure = None;
+                        }
+                        Ok(())
+                    })?;
+                    res
+                } else {
                     let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
                     let mut ctx = AdmitContext {
                         conversation_id: cid,
@@ -185,31 +210,6 @@ impl CompactionTaskHandler {
                         submission_id: Some(outcome.submission_id),
                         skipped: outcome.status == pcode_session::SubmissionStatus::Unanswered,
                     }
-                } else {
-                    let stale =
-                        is_stale_head_write(Some(EntryHead::Entry(first_kept)), active_start);
-                    let res = if stale {
-                        CompactionResult {
-                            entry_id: None,
-                            submission_id: None,
-                            skipped: true,
-                        }
-                    } else {
-                        let eid = w.append_entry(cid, summary_draft)?;
-                        CompactionResult {
-                            entry_id: Some(eid),
-                            submission_id: None,
-                            skipped: false,
-                        }
-                    };
-                    mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
-                        let _removed = live.remove_compaction(tid);
-                        if res.entry_id.is_some() {
-                            live.compaction_failure = None;
-                        }
-                        Ok(())
-                    })?;
-                    res
                 };
 
                 Ok(Some(NextTaskState::Terminal {

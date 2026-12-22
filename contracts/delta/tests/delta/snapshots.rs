@@ -36,18 +36,18 @@ fn op_tuple_serialization_matches_golden_format() {
             },
         ])
     })();
-    assert!(built.is_ok());
+    assert!(built.is_ok(), "building golden op sequence must succeed");
     if let Ok(ops) = built {
         insta::assert_json_snapshot!(ops, @r##"
         [
           [
-            "r",
+            "replace",
             {
               "ok": true
             }
           ],
           [
-            "s",
+            "set",
             [
               "msg",
               "text"
@@ -55,14 +55,14 @@ fn op_tuple_serialization_matches_golden_format() {
             "hi"
           ],
           [
-            "d",
+            "delete",
             [
               "msg",
               "text"
             ]
           ],
           [
-            "a",
+            "append",
             [
               "msg",
               "text"
@@ -70,7 +70,7 @@ fn op_tuple_serialization_matches_golden_format() {
             "!"
           ],
           [
-            "t",
+            "truncate",
             [
               "msg",
               "text"
@@ -78,7 +78,7 @@ fn op_tuple_serialization_matches_golden_format() {
             2
           ],
           [
-            "p",
+            "splice",
             [
               "items"
             ],
@@ -89,7 +89,7 @@ fn op_tuple_serialization_matches_golden_format() {
             ]
           ],
           [
-            "m",
+            "permute",
             [
               "items"
             ],
@@ -108,7 +108,7 @@ fn wire_op_interning_and_short_form_matches_golden_format() {
     let p_res = (|| -> Result<NonEmptyPath, DeltaError> {
         NonEmptyPath::try_from_segments(vec![Segment::key("msg")?, Segment::key("text")?])
     })();
-    assert!(p_res.is_ok());
+    assert!(p_res.is_ok(), "building wire op path must succeed");
     if let Ok(p) = p_res {
         let mut enc = Encoder::new();
         let w1 = enc.encode(&[
@@ -130,7 +130,7 @@ fn wire_op_interning_and_short_form_matches_golden_format() {
         {
           "batch1": [
             [
-              "s",
+              "set",
               [
                 "msg",
                 "text"
@@ -138,13 +138,13 @@ fn wire_op_interning_and_short_form_matches_golden_format() {
               "a"
             ],
             [
-              "a",
+              "append",
               "b"
             ]
           ],
           "batch2": [
             [
-              "#",
+              "define",
               0,
               [
                 "msg",
@@ -152,7 +152,7 @@ fn wire_op_interning_and_short_form_matches_golden_format() {
               ]
             ],
             [
-              "a",
+              "append",
               0,
               "c"
             ]

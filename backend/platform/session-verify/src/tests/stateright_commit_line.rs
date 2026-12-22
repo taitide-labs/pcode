@@ -10,6 +10,10 @@ struct PendingCommit {
     will_refuse: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Stateright BFS state tracks safety predicates and reachability witnesses"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CommitLineState {
     next_id: u8,

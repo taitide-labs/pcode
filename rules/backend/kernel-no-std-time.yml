@@ -1,0 +1,21 @@
+id: backend-kernel-no-std-time
+language: rust
+severity: error
+message: "后端内核禁止直接读取系统时钟 std::time::{SystemTime, Instant}，请通过注入的 Clock Port 获取时间以保证确定性仿真"
+files:
+  - "backend/contexts/*/domain/**/*.rs"
+  - "backend/contexts/*/features/**/*.rs"
+  - "backend/platform/session/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\bstd::time::(\\{[^}]*\\b(SystemTime|Instant)\\b|(SystemTime|Instant)\\b)"
+    - kind: scoped_identifier
+      regex: "^std::time::(SystemTime|Instant)$"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end

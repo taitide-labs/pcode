@@ -182,11 +182,7 @@ impl TaskHandler for GenerationTaskHandler {
                             now_ms,
                         )?;
                     } else {
-                        let failed_inputs = live
-                            .run
-                            .as_ref()
-                            .map(|r| r.inputs.clone())
-                            .unwrap_or_default();
+                        let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
                         let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
                         let was_after_run = live.run.as_ref().is_some_and(|r| r.after_run);
                         settle_run_inputs_in_tx(

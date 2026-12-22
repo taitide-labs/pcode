@@ -88,7 +88,7 @@ local all_steps = new Mapping {
   ["cargo_clippy"] {
     profiles = List("code", "!fix")
     glob = cargo_manifests + List("**/*.rs", "clippy.toml")
-    check = "cargo clippy -q --workspace --all-targets --locked -- -D warnings"
+    check = "cargo clippy -q --workspace --all-targets --all-features --locked -- -D warnings"
     diagnostic_format = "rustc"
   }
 

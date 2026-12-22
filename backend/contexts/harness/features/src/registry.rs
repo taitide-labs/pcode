@@ -56,7 +56,9 @@ impl TaskHandler for ExtensionTaskAdapter {
     fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, SessionError> {
         self.inner
             .initial_checkpoint(input)
-            .map_err(|detail| SessionError::InvalidTaskState { detail })
+            .map_err(|err| SessionError::InvalidTaskState {
+                detail: err.to_string(),
+            })
     }
 
     fn run_phase<'a>(
@@ -81,7 +83,9 @@ impl TaskHandler for ExtensionTaskAdapter {
             let step = handler
                 .run_phase(&task.input, checkpoint, wake, &ctx)
                 .await
-                .map_err(|detail| SessionError::InvalidTaskState { detail })?;
+                .map_err(|err| SessionError::InvalidTaskState {
+                    detail: err.to_string(),
+                })?;
             let next_state = match step {
                 ExtensionTaskStep::Running { checkpoint } => NextTaskState::Running { checkpoint },
                 ExtensionTaskStep::Waiting {
@@ -133,7 +137,9 @@ impl TaskHandler for ExtensionTaskAdapter {
             let outcome = handler
                 .run_abort(&task.input, checkpoint, &ctx)
                 .await
-                .map_err(|detail| SessionError::InvalidTaskState { detail })?;
+                .map_err(|err| SessionError::InvalidTaskState {
+                    detail: err.to_string(),
+                })?;
             runtime
                 .commit(CommitOptions::default(), move |_w, _cur| {
                     Ok(Some(NextTaskState::Terminal { outcome }))
@@ -162,7 +168,7 @@ impl std::fmt::Debug for ExtensionRegistry {
         let count = self.inner.read().map_or(0, |g| g.bundles.len());
         f.debug_struct("ExtensionRegistry")
             .field("bundle_count", &count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

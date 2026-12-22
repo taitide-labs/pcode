@@ -69,9 +69,15 @@ pub(super) struct QueuedCommit {
     pub(super) done_tx: oneshot::Sender<Result<(), SessionError>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EngineLifecycle {
+    Open,
+    Closed,
+    Poisoned,
+}
+
 pub(super) struct EngineState {
-    pub(super) failed: bool,
-    pub(super) closed: bool,
+    pub(super) lifecycle: EngineLifecycle,
     pub(super) flusher_running: bool,
     pub(super) next_batch_id: u64,
     pub(super) next_close_listener_id: u64,
@@ -85,18 +91,38 @@ pub(super) struct EngineState {
     pub(super) doc_watches: BTreeMap<DocumentAddress, Vec<WatchSender>>,
     pub(super) commit_observers: Vec<mpsc::UnboundedSender<CommitEvent>>,
     pub(super) close_listeners: BTreeMap<u64, CloseListenerFn>,
-    pub(super) close_fired: bool,
+    pub(super) close_listeners_fired: bool,
 }
 
 impl EngineState {
+    pub(super) const fn is_open(&self) -> bool {
+        matches!(self.lifecycle, EngineLifecycle::Open)
+    }
+
+    pub(super) const fn is_failed(&self) -> bool {
+        matches!(self.lifecycle, EngineLifecycle::Poisoned)
+    }
+
+    pub(super) const fn is_closed(&self) -> bool {
+        matches!(self.lifecycle, EngineLifecycle::Closed)
+    }
+
+    pub(super) fn mark_closed(&mut self) {
+        if matches!(self.lifecycle, EngineLifecycle::Open) {
+            self.lifecycle = EngineLifecycle::Closed;
+        }
+    }
+
+    pub(super) fn mark_poisoned(&mut self) {
+        self.lifecycle = EngineLifecycle::Poisoned;
+    }
+
     pub(super) fn check_open(&self) -> Result<(), SessionError> {
-        if self.failed {
-            return Err(SessionError::SessionFailed);
+        match self.lifecycle {
+            EngineLifecycle::Open => Ok(()),
+            EngineLifecycle::Closed => Err(SessionError::SessionClosed),
+            EngineLifecycle::Poisoned => Err(SessionError::SessionFailed),
         }
-        if self.closed {
-            return Err(SessionError::SessionClosed);
-        }
-        Ok(())
     }
 
     pub(super) fn alloc_batch_id(&mut self) -> u64 {
@@ -145,10 +171,10 @@ impl EngineState {
     }
 
     pub(super) fn fire_close_listeners(&mut self) {
-        if self.close_fired {
+        if self.close_listeners_fired {
             return;
         }
-        self.close_fired = true;
+        self.close_listeners_fired = true;
         let listeners: Vec<CloseListenerFn> = std::mem::take(&mut self.close_listeners)
             .into_values()
             .collect();
@@ -198,8 +224,7 @@ impl SessionInner {
             options,
             line_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(EngineState {
-                failed: false,
-                closed: false,
+                lifecycle: EngineLifecycle::Open,
                 flusher_running: false,
                 next_batch_id: 1,
                 next_close_listener_id: 1,
@@ -213,16 +238,16 @@ impl SessionInner {
                 doc_watches: BTreeMap::new(),
                 commit_observers: Vec::new(),
                 close_listeners: BTreeMap::new(),
-                close_fired: false,
+                close_listeners_fired: false,
             }),
             flush_notify: Arc::new(Notify::new()),
         }
     }
 
     pub(super) fn lock_state(&self) -> Result<MutexGuard<'_, EngineState>, SessionError> {
-        self.state.lock().map_err(|_| {
+        self.state.lock().map_err(|err| {
             SessionError::Storage(StorageError::Backend {
-                detail: "session engine mutex poisoned".to_owned(),
+                detail: format!("session engine mutex poisoned: {err}"),
             })
         })
     }
@@ -283,7 +308,7 @@ impl SessionInner {
             notified.as_mut().enable();
             {
                 let guard = self.lock_state()?;
-                if guard.failed {
+                if guard.is_failed() {
                     return Err(SessionError::SessionFailed);
                 }
                 if guard.in_flight_keys.is_empty() {

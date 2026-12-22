@@ -108,11 +108,13 @@ pub(super) fn corrupt_err(detail: impl Into<String>) -> StorageError {
 }
 
 pub(super) fn to_sql_i64(value: u64) -> Result<i64, StorageError> {
-    i64::try_from(value).map_err(|_| corrupt_err(format!("u64 exceeds SQLite i64: {value}")))
+    i64::try_from(value)
+        .map_err(|err| corrupt_err(format!("u64 exceeds SQLite i64 ({value}): {err}")))
 }
 
 pub(super) fn from_sql_u64(value: i64) -> Result<u64, StorageError> {
-    u64::try_from(value).map_err(|_| corrupt_err(format!("negative integer in storage: {value}")))
+    u64::try_from(value)
+        .map_err(|err| corrupt_err(format!("negative integer in storage ({value}): {err}")))
 }
 
 pub(super) fn decode_conv_id(value: i64) -> Result<ConversationId, StorageError> {

@@ -1,7 +1,8 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    ExtensionTaskRuntime, HookContext, NestedToolExecutionResult, NestedToolOutcome,
-    NestedToolRequest, ReplayPolicy, ToolExecutionContext, ToolExecutionOutput, ToolHandler,
+    ExtensionError, ExtensionTaskRuntime, HookContext, NestedToolExecutionResult,
+    NestedToolOutcome, NestedToolRequest, ReplayPolicy, ToolExecutionContext, ToolExecutionOutput,
+    ToolHandler,
 };
 use pcode_harness_domain::{
     DOC_AGENT, LiveState, TASK_TOOL, ToolCheckpoint, ToolSlot, ToolSlotStatus, live_doc_spec,
@@ -12,8 +13,8 @@ use pcode_harness_public::{
 use pcode_session::{
     BoxFuture, CommitOptions, ConversationId, ConversationOwner, ConversationOwnership,
     DocumentAddress, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, Session,
-    SignalSpec, SignalState, SubmissionId, TaskCreateOptions, TaskId, TaskOwnership, TaskRuntime,
-    WakeReason,
+    SignalSpec, SignalState, SubmissionId, TaskCreateOptions, TaskId, TaskOutcome, TaskOwnership,
+    TaskRuntime, WakeReason,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -117,12 +118,12 @@ impl HookContext for ScopedTaskContext<'_> {
         &'a self,
         spec: &'a SignalSpec,
         key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<SignalState>, String>> {
+    ) -> BoxFuture<'a, Result<Option<SignalState>, ExtensionError>> {
         Box::pin(async move {
             self.runtime
                 .read_signal(spec, key)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| ExtensionError::execution(e.to_string()))
         })
     }
 
@@ -130,24 +131,24 @@ impl HookContext for ScopedTaskContext<'_> {
         &'a self,
         name: &'a str,
         candidate: JsonValue,
-    ) -> BoxFuture<'a, Result<JsonValue, String>> {
+    ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>> {
         Box::pin(async move {
             self.runtime
                 .memo_put(name, candidate)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| ExtensionError::execution(e.to_string()))
         })
     }
 
     fn snapshot_doc<'a>(
         &'a self,
         address: &'a DocumentAddress,
-    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, String>> {
+    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, ExtensionError>> {
         Box::pin(async move {
             self.runtime
                 .snapshot_doc(address)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| ExtensionError::execution(e.to_string()))
         })
     }
 }
@@ -157,7 +158,7 @@ impl ScopedTaskContext<'_> {
         &self,
         parent_tid: TaskId,
         req: &NestedToolRequest,
-    ) -> Result<Option<NestedToolOutcome>, String> {
+    ) -> Result<Option<NestedToolOutcome>, ExtensionError> {
         let nested_addr = DocumentAddress {
             kind: DOC_NESTED_CALL.to_owned(),
             scope: DocumentScopeKey::Task(parent_tid),
@@ -167,7 +168,7 @@ impl ScopedTaskContext<'_> {
             .runtime
             .snapshot_doc(&nested_addr)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| ExtensionError::execution(e.to_string()))?
         else {
             return Ok(None);
         };
@@ -177,10 +178,10 @@ impl ScopedTaskContext<'_> {
             .unwrap_or("");
         let saved_args = existing.get("arguments").and_then(JsonValue::as_object);
         if saved_name != req.tool_name || saved_args != Some(&req.arguments) {
-            return Err(format!(
+            return Err(ExtensionError::invalid_input(format!(
                 "nested call key `{}` reused with mismatched tool or arguments",
                 req.key
-            ));
+            )));
         }
         if let Some(res_val) = existing.get("result")
             && let Ok(parsed) = serde_json::from_value::<NestedToolExecutionResult>(res_val.clone())
@@ -203,7 +204,7 @@ impl ScopedTaskContext<'_> {
         nested_call_id: String,
         tool: Arc<dyn ToolHandler>,
         req: NestedToolRequest,
-    ) -> Result<NestedToolOutcome, String> {
+    ) -> Result<NestedToolOutcome, ExtensionError> {
         let abandon = self.caller_is_unsafe;
         let req_key = req.key;
         let req_args = req.arguments;
@@ -273,7 +274,7 @@ impl ScopedTaskContext<'_> {
                 })
             })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ExtensionError::execution(e.to_string()))?;
         Ok(NestedToolOutcome::Handle { task_id: child_tid })
     }
 
@@ -284,7 +285,7 @@ impl ScopedTaskContext<'_> {
         ext_reg: &ExtensionRegistry,
         tool: Arc<dyn ToolHandler>,
         req: NestedToolRequest,
-    ) -> Result<NestedToolOutcome, String> {
+    ) -> Result<NestedToolOutcome, ExtensionError> {
         let started_ms = self.runtime.now_ms();
         let child_ctx = ScopedTaskContext::new(
             Arc::clone(&self.session),
@@ -309,12 +310,11 @@ impl ScopedTaskContext<'_> {
                 ..
             }) => (content, details, is_error),
             Ok(ToolExecutionOutput::Park(_)) => {
-                return Err(
-                    "nested tool requested park; use execute_tool with wait=false and ToolPark::Wait"
-.to_owned(),
-                );
+                return Err(ExtensionError::unsupported(
+                    "nested tool requested park; use execute_tool with wait=false and ToolPark::Wait",
+                ));
             }
-            Err(err) => (err, None, true),
+            Err(err) => (err.to_string(), None, true),
         };
 
         let (subject, diagnostics) = extract_bounded_subject(&tool, &req.arguments, &content);
@@ -327,7 +327,7 @@ impl ScopedTaskContext<'_> {
             duration_ms,
             diagnostics,
         };
-        let result_val = serde_json::to_value(&nested_result).map_err(|e| e.to_string())?;
+        let result_val = serde_json::to_value(&nested_result)?;
         let req_key = req.key;
         let req_tool = req.tool_name;
         let req_args = req.arguments;
@@ -348,19 +348,23 @@ impl ScopedTaskContext<'_> {
                 Ok(None)
             })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ExtensionError::execution(e.to_string()))?;
         Ok(NestedToolOutcome::Completed(nested_result))
     }
 
     async fn execute_nested_tool(
         &self,
         req: NestedToolRequest,
-    ) -> Result<NestedToolOutcome, String> {
+    ) -> Result<NestedToolOutcome, ExtensionError> {
         if req.key.is_empty() || req.key.contains('\0') {
-            return Err("nested tool key must be non-empty and valid".to_owned());
+            return Err(ExtensionError::invalid_input(
+                "nested tool key must be non-empty and valid",
+            ));
         }
         let Some(ref ext_reg) = self.extensions else {
-            return Err("nested execute_tool unavailable outside tool context".to_owned());
+            return Err(ExtensionError::unavailable(
+                "nested execute_tool unavailable outside tool context",
+            ));
         };
         let cid = self.runtime.conversation_id();
         let parent_tid = self.runtime.task_id();
@@ -370,7 +374,7 @@ impl ScopedTaskContext<'_> {
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ExtensionError::execution(e.to_string()))?;
         let resolved = ext_reg.resolve_agent(&agent);
 
         let target_name = match &req.namespace {
@@ -379,7 +383,9 @@ impl ScopedTaskContext<'_> {
                 if resolved.callable.contains_key(&qualified) {
                     qualified
                 } else if resolved.namespaces.get(ns).is_some_and(|n| n.pending) {
-                    return Err(format!("namespace `{ns}` is pending connection"));
+                    return Err(ExtensionError::unavailable(format!(
+                        "namespace `{ns}` is pending connection"
+                    )));
                 } else {
                     req.tool_name.clone()
                 }
@@ -387,7 +393,9 @@ impl ScopedTaskContext<'_> {
             None => req.tool_name.clone(),
         };
         let Some(tool) = resolved.callable.get(&target_name).cloned() else {
-            return Err(format!("callable tool `{target_name}` not found"));
+            return Err(ExtensionError::unavailable(format!(
+                "callable tool `{target_name}` not found"
+            )));
         };
         let nested_call_id = format!("{}/{}", self.call_id, req.key);
 
@@ -418,7 +426,7 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
         self.runtime.is_cancelled()
     }
 
-    fn report_output<'a>(&'a self, chunk: String) -> BoxFuture<'a, Result<(), String>> {
+    fn report_output(&self, chunk: String) -> BoxFuture<'_, Result<(), ExtensionError>> {
         let cid = self.runtime.conversation_id();
         let tid = self.runtime.task_id();
         let within_ms = self.settings.stream_persist_within_ms;
@@ -440,14 +448,14 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
                     })
                 })
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| ExtensionError::execution(err.to_string()))
         })
     }
 
-    fn create_owned_conversation<'a>(
-        &'a self,
+    fn create_owned_conversation(
+        &self,
         agent_patch: Option<JsonObject>,
-    ) -> BoxFuture<'a, Result<ConversationId, String>> {
+    ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>> {
         let session = Arc::clone(&self.session);
         let owner = ConversationOwner {
             conversation_id: self.runtime.conversation_id(),
@@ -460,16 +468,16 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
             };
             commands::create_conversation(&session, ConversationOwnership::Task(owner), agent)
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| ExtensionError::execution(err.to_string()))
         })
     }
 
-    fn submit_input<'a>(
-        &'a self,
+    fn submit_input(
+        &self,
         target_conversation_id: ConversationId,
         content: String,
         notify_key: Option<String>,
-    ) -> BoxFuture<'a, Result<SubmissionId, String>> {
+    ) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>> {
         let session = Arc::clone(&self.session);
         let settings = self.settings.clone();
         let notify = notify_key.map(|key| SubmissionNotify {
@@ -493,7 +501,7 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
                 },
             )
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| ExtensionError::execution(err.to_string()))?;
             Ok(outcome.submission_id)
         })
     }
@@ -501,24 +509,37 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
     fn task_outcomes<'a>(
         &'a self,
         ids: &'a [TaskId],
-    ) -> BoxFuture<'a, Result<Vec<pcode_session::TaskOutcome>, String>> {
-        Box::pin(async move { self.runtime.outcomes(ids).await.map_err(|e| e.to_string()) })
+    ) -> BoxFuture<'a, Result<Vec<TaskOutcome>, ExtensionError>> {
+        Box::pin(async move {
+            self.runtime
+                .outcomes(ids)
+                .await
+                .map_err(|e| ExtensionError::execution(e.to_string()))
+        })
     }
 
-    fn execute_tool<'a>(
-        &'a self,
+    fn execute_tool(
+        &self,
         req: NestedToolRequest,
-    ) -> BoxFuture<'a, Result<NestedToolOutcome, String>> {
+    ) -> BoxFuture<'_, Result<NestedToolOutcome, ExtensionError>> {
         Box::pin(async move { self.execute_nested_tool(req).await })
     }
 }
 
 impl ExtensionTaskRuntime for ScopedTaskContext<'_> {
-    fn memo_get<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<JsonValue>, String>> {
-        Box::pin(async move { self.runtime.memo_get(name).await.map_err(|e| e.to_string()) })
+    fn memo_get<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<JsonValue>, ExtensionError>> {
+        Box::pin(async move {
+            self.runtime
+                .memo_get(name)
+                .await
+                .map_err(|e| ExtensionError::execution(e.to_string()))
+        })
     }
 
-    fn submit_steer<'a>(&'a self, content: String) -> BoxFuture<'a, Result<SubmissionId, String>> {
+    fn submit_steer(&self, content: String) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>> {
         let session = Arc::clone(&self.session);
         let settings = self.settings.clone();
         let cid = self.runtime.conversation_id();
@@ -539,7 +560,7 @@ impl ExtensionTaskRuntime for ScopedTaskContext<'_> {
                 },
             )
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| ExtensionError::execution(err.to_string()))?;
             Ok(outcome.submission_id)
         })
     }

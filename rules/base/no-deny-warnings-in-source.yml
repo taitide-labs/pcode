@@ -1,0 +1,13 @@
+id: no-deny-warnings-in-source
+language: rust
+severity: error
+message: "禁止在源码中写 #![deny(warnings)] 或 #![forbid(warnings)]；警告门禁统一由根 Cargo.toml 与 CI -D warnings 管理"
+files:
+  - "apps/**/*.rs"
+  - "backend/**/*.rs"
+  - "client/**/*.rs"
+  - "contracts/**/*.rs"
+  - "e2e/**/*.rs"
+rule:
+  kind: inner_attribute_item
+  regex: "^#!\\[(deny|forbid)\\(warnings\\)\\]$"

@@ -10,8 +10,8 @@ use crate::support::{
 use pcode_backend_core::{Clock, SimClock};
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionHooks, ExtensionMetadata, HookContext, ReplayPolicy,
-    RunEndSummary, SignalKey, ToolControl, ToolDescriptor, ToolExecutionContext,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionMetadata, HookContext,
+    ReplayPolicy, RunEndSummary, SignalKey, ToolControl, ToolDescriptor, ToolExecutionContext,
     ToolExecutionOutput, ToolHandler, ToolPark,
 };
 use pcode_harness_adapters::{
@@ -107,7 +107,7 @@ impl ToolHandler for ConfigurableTool {
         &'a self,
         arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>> {
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let args = arguments.clone();
         Box::pin(async move {
@@ -127,7 +127,7 @@ impl ToolHandler for ConfigurableTool {
                         control: ToolControl::default(),
                     })
                 }
-                ToolMode::ThrowError(msg) => Err(msg.to_owned()),
+                ToolMode::ThrowError(msg) => Err(ExtensionError::execution(msg)),
                 ToolMode::HugeOutput { lines } => {
                     let body = (0..lines)
                         .map(|i| format!("line-{i:04}-payload"))
@@ -142,7 +142,7 @@ impl ToolHandler for ConfigurableTool {
                 }
                 ToolMode::ParkUntilSignal => {
                     if ctx.wake().is_none() {
-                        let key = SignalKey::new("resume", "main").map_err(|e| e.to_string())?;
+                        let key = SignalKey::new("resume", "main")?;
                         return Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
                             checkpoint: json!({ "waiting": true }),
                             until: None,
@@ -164,7 +164,7 @@ impl ToolHandler for ConfigurableTool {
         &'a self,
         _arguments: &'a JsonObject,
         _ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         self.cancelled.store(true, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
@@ -202,7 +202,7 @@ impl ExtensionHooks for FullHooksRecorder {
         &'a self,
         mut messages: Vec<JsonValue>,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Vec<JsonValue>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<JsonValue>, ExtensionError>> {
         if let Ok(mut g) = self.events.lock() {
             g.push("before_request".to_owned());
         }
@@ -214,7 +214,7 @@ impl ExtensionHooks for FullHooksRecorder {
         &'a self,
         payload: JsonValue,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<JsonValue, String>> {
+    ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>> {
         if let Ok(mut g) = self.events.lock() {
             g.push("before_provider_request".to_owned());
         }
@@ -227,7 +227,7 @@ impl ExtensionHooks for FullHooksRecorder {
         _content: &'a str,
         tool_call_count: usize,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         if let Ok(mut g) = self.events.lock() {
             g.push(format!("after_response:{stop_reason}:{tool_call_count}"));
         }
@@ -864,7 +864,10 @@ async fn run_one_crash_point(crash_at: usize) {
         "submission must converge to Done after crash at commit {crash_at}"
     );
     let live = read_live_state(&h2, cid).await;
-    assert!(live.run.is_none());
+    assert!(
+        live.run.is_none(),
+        "live.run must be cleared after crash recovery at commit {crash_at}"
+    );
     assert_harness_invariants(&h2, cid).await;
 }
 
@@ -962,7 +965,7 @@ async fn continue_drains_queued_inbox_and_read_only_mode_blocks_writes() {
     let graph = ro.inspect().await.expect("read-only inspect");
     assert!(graph.tasks.is_empty());
     let ro_ctx = ro.context(cid, None).await.expect("read-only context");
-    assert!(!ro_ctx.messages.is_empty());
+    assert_ne!(ro_ctx.messages, [] as [JsonValue; 0]);
     let write_err = ro
         .submit(
             cid,

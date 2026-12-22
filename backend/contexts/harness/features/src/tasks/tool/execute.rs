@@ -74,8 +74,7 @@ fn truncate_output(content: String) -> (String, usize, usize, Vec<JsonValue>) {
         let dropped = lines.len().saturating_sub(MAX_OUTPUT_LINES);
         let head = lines
             .get(..MAX_OUTPUT_LINES)
-            .map(|slice| slice.join("\n"))
-            .unwrap_or_default();
+            .map_or_default(|slice| slice.join("\n"));
         (head, dropped)
     } else {
         (content, 0)
@@ -237,7 +236,7 @@ async fn invoke_tool_handler(
         Ok(out) => (out, false),
         Err(err) => (
             ToolExecutionOutput::Result {
-                content: err,
+                content: err.to_string(),
                 details: None,
                 is_error: true,
                 control: ToolControl::default(),
@@ -535,7 +534,7 @@ pub(super) async fn commit_tool_result(
                         slot.dropped_bytes = payload.dropped_bytes;
                         slot.dropped_lines = payload.dropped_lines;
                         slot.duration_ms = duration_ms;
-                        slot.diagnostics = payload.diagnostics.clone();
+                        slot.diagnostics.clone_from(&payload.diagnostics);
                     }
                 }
                 Ok(())
