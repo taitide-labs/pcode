@@ -8,7 +8,7 @@ use pcode_harness_domain::{
 };
 use pcode_harness_public::CompactionReason;
 
-use crate::doc_ops::mutate_doc_in_tx;
+use crate::shared::doc_ops::mutate_doc_in_tx;
 
 pub fn spawn_compaction_in_tx(
     w: &mut WriteTx<'_>,

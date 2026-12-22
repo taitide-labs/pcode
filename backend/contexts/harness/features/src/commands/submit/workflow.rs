@@ -9,7 +9,7 @@ use pcode_harness_domain::{
 use pcode_harness_public::{HarnessSettings, InboxItem};
 use std::collections::BTreeMap;
 
-use crate::doc_ops::{
+use crate::shared::doc_ops::{
     append_user_input_entry, load_candidate_submissions, settle_submission, write_doc_diff,
 };
 

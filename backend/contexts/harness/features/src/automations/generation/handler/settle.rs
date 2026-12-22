@@ -16,7 +16,7 @@ use serde_json::json;
 use pcode_durable_engine::TaskRuntime;
 
 use crate::commands::{BoundaryApplied, BoundaryParams, apply_boundary_in_tx};
-use crate::doc_ops::{
+use crate::shared::doc_ops::{
     active_range_start_from_visible, append_user_input_entry, convert_partial_stream_in_tx,
     load_candidate_submissions, load_visible_entries, read_candidate_live_and_inbox,
     read_doc_typed, record_model_usage_in_tx, settle_submission, spawn_generation_task,

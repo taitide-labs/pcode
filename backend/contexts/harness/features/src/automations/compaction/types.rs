@@ -1,6 +1,4 @@
-use crate::automations::model_types::{
-    ModelProviderError, ModelRequest, ModelResponse, ResolvedAgent,
-};
+use crate::shared::model_types::{ModelProviderError, ModelRequest, ModelResponse, ResolvedAgent};
 use pcode_durable_engine::{BoxFuture, TaskRuntime};
 use pcode_extension::HookContext;
 use pcode_harness_public::AgentState;

@@ -18,7 +18,7 @@ use pcode_durable_engine::TaskRuntime;
 use serde_json::json;
 use std::sync::Arc;
 
-use crate::doc_ops::{mutate_doc_in_tx, read_doc_typed};
+use crate::shared::doc_ops::{mutate_doc_in_tx, read_doc_typed};
 use crate::{ResolvedAgent, ToolContextOptions};
 
 use super::ToolTaskHandler;

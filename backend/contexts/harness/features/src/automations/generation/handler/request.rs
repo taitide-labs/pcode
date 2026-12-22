@@ -15,7 +15,7 @@ use pcode_durable_engine::TaskRuntime;
 use std::sync::{Arc, Mutex};
 
 use crate::commands::spawn_compaction_in_tx;
-use crate::doc_ops::{load_visible_entries, mutate_doc_in_tx, read_doc_typed};
+use crate::shared::doc_ops::{load_visible_entries, mutate_doc_in_tx, read_doc_typed};
 use crate::{
     DeferredPollOutcome, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink,
     ResolvedAgent, ToolContextOptions,

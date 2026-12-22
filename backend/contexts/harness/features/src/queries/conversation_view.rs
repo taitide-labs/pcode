@@ -2,7 +2,7 @@ use pcode_durable_engine::{ConversationId, Session, SessionError};
 use pcode_harness_domain::{HarnessError, ValidatedWindow};
 use pcode_harness_public::{ConversationView, ConversationWindow};
 
-use crate::doc_ops::{load_visible_entries, read_builtin_docs_map};
+use crate::shared::doc_ops::{load_visible_entries, read_builtin_docs_map};
 
 pub async fn conversation_view(
     session: &Session,

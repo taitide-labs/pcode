@@ -1,4 +1,4 @@
-use crate::automations::model_types::{ResolvedAgent, ToolContextOptions};
+use crate::shared::model_types::{ResolvedAgent, ToolContextOptions};
 use pcode_durable_engine::TaskRuntime;
 use pcode_extension::ToolExecutionContext;
 use pcode_harness_public::AgentState;

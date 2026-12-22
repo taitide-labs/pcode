@@ -1,7 +1,7 @@
 use pcode_durable_engine::{ConversationId, DocumentWatch, Session, SessionError};
 use pcode_harness_domain::{DOC_LIVE, HarnessError};
 
-use crate::doc_ops::conv_doc_addr;
+use crate::shared::doc_ops::conv_doc_addr;
 
 pub async fn watch_conversation_doc(
     session: &Session,

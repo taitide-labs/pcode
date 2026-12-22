@@ -2,7 +2,7 @@ use pcode_durable_engine::{CommitOptions, ConversationId, ConversationOwnership,
 use pcode_harness_domain::{DOC_AGENT, HarnessError};
 use pcode_harness_public::AgentState;
 
-use crate::doc_ops::{create_builtin_docs_for_new_conversation, read_candidate_doc_typed};
+use crate::shared::doc_ops::{create_builtin_docs_for_new_conversation, read_candidate_doc_typed};
 
 pub async fn create_conversation(
     session: &Session,

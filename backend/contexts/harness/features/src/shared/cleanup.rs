@@ -8,7 +8,7 @@ use pcode_harness_domain::{
 use pcode_harness_public::{CompactionReason, RunFailureReason};
 use std::collections::BTreeMap;
 
-use crate::doc_ops::{read_candidate_doc_typed, settle_submission, write_doc_diff};
+use crate::shared::doc_ops::{read_candidate_doc_typed, settle_submission, write_doc_diff};
 
 fn classify_outcome(outcome: &TaskOutcome) -> Option<(RunFailureReason, Option<String>)> {
     match outcome {

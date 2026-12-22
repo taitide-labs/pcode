@@ -14,13 +14,13 @@ use pcode_harness_public::{
 };
 use serde_json::json;
 
-use crate::doc_ops::{
+use crate::shared::doc_ops::{
     active_range_start_from_visible, append_user_input_entry, load_candidate_submissions,
     load_visible_entries, read_candidate_live_and_inbox, settle_submission, spawn_generation_task,
     write_doc_diff,
 };
 
-use super::boundary::{BoundaryParams, apply_boundary_in_tx};
+use super::workflow::{BoundaryParams, apply_boundary_in_tx};
 
 const fn draft_kind(draft: &SubmitDraft) -> SubmissionKind {
     match draft {

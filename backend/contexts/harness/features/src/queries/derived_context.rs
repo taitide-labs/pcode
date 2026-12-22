@@ -1,7 +1,7 @@
 use pcode_durable_engine::{ConversationId, EntryId, Session};
 use pcode_harness_domain::{DerivedContext, HarnessError, derive_context};
 
-use crate::doc_ops::load_visible_entries;
+use crate::shared::doc_ops::load_visible_entries;
 
 pub async fn derived_context(
     session: &Session,

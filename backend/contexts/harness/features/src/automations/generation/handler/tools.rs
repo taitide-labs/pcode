@@ -18,7 +18,7 @@ use pcode_durable_engine::TaskRuntime;
 use crate::ModelResponse;
 use crate::ToolContextOptions;
 use crate::commands::{BoundaryParams, apply_boundary_in_tx};
-use crate::doc_ops::{
+use crate::shared::doc_ops::{
     active_range_start_from_visible, load_visible_entries, mutate_doc_in_tx,
     read_candidate_doc_typed, read_candidate_live_and_inbox, read_doc_typed,
     record_model_usage_in_tx, spawn_generation_task, write_doc_diff,

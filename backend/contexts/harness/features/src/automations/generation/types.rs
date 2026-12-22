@@ -1,4 +1,4 @@
-use crate::automations::model_types::{
+use crate::shared::model_types::{
     DeferredPollOutcome, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink,
     ResolvedAgent, ToolContextOptions,
 };

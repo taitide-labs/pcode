@@ -2,7 +2,7 @@ use pcode_durable_engine::{CommitOptions, ConversationId, Session};
 use pcode_harness_domain::{HarnessError, agent_doc_spec};
 use pcode_harness_public::AgentState;
 
-use crate::doc_ops::write_doc_diff;
+use crate::shared::doc_ops::write_doc_diff;
 
 pub async fn configure_agent(
     session: &Session,

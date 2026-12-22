@@ -3,7 +3,7 @@ use pcode_durable_engine::{
 };
 use pcode_harness_domain::{DOC_AGENT, HarnessError};
 
-use crate::doc_ops::{conv_doc_addr, create_builtin_docs_for_new_conversation};
+use crate::shared::doc_ops::{conv_doc_addr, create_builtin_docs_for_new_conversation};
 
 pub async fn fork_conversation(
     session: &Session,

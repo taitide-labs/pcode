@@ -1,6 +1,6 @@
 use crate::support::{
-    FaultInjectingStorage, assert_harness_invariants, input_draft, open_in_memory_sqlite,
-    open_sqlite_env, read_live_state, text_response,
+    FaultInjectingStorage, TestEnv, assert_harness_invariants, input_draft, open_in_memory_sqlite,
+    read_live_state, text_response,
 };
 use pcode_backend_core::{Clock, SimClock};
 use pcode_durable_engine::{
@@ -15,80 +15,82 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
-    let env = open_sqlite_env(HarnessSettings::default());
-    let cid = env
-        .harness
-        .create_conversation(ConversationOwnership::Ownerless, None)
-        .await
-        .expect("create conversation");
-
-    let session_clone = env.harness.session().clone();
-    let settings_clone = HarnessSettings::default();
-    let injected_sub = Arc::new(std::sync::Mutex::new(None));
-    let injected_ref = Arc::clone(&injected_sub);
-
-    env.provider.push_response_with_hook(
-        Ok(text_response("answer 1")),
-        Arc::new(move || {
-            let session = session_clone.clone();
-            let settings = settings_clone.clone();
-            let slot = Arc::clone(&injected_ref);
-            Box::pin(async move {
-                let res = pcode_harness_features::commands::submit(
-                    &session,
-                    &settings,
-                    cid,
-                    input_draft(
-                        "concurrent follow-up",
-                        Some("conc-1"),
-                        WhenBusy::FollowUp,
-                        OnAbortPolicy::Withdraw,
-                    ),
-                )
-                .await;
-                if let Ok(outcome) = res
-                    && let Ok(mut g) = slot.lock()
-                {
-                    *g = Some(outcome.submission_id);
-                }
-            })
-        }),
-    );
-    env.provider.push_response(Ok(text_response("answer 2")));
-
-    let s1 = env
-        .harness
-        .submit(
-            cid,
-            input_draft("initial", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
-        )
-        .await
-        .expect("submit s1");
-    env.harness.run_until_idle().await.expect("run until idle");
-
-    let s2_id = injected_sub
-        .lock()
-        .ok()
-        .and_then(|g| *g)
-        .expect("concurrent submission recorded");
-    assert_eq!(env.provider.recorded_requests().len(), 2);
-    assert!(matches!(
-        env.harness
-            .session()
-            .get_submission(s1.submission_id)
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
             .await
-            .expect("get s1"),
-        Some(ref r) if r.status == SubmissionStatus::Done
-    ));
-    assert!(matches!(
-        env.harness
-            .session()
-            .get_submission(s2_id)
+            .expect("create conversation");
+
+        let session_clone = env.harness.session().clone();
+        let settings_clone = HarnessSettings::default();
+        let injected_sub = Arc::new(std::sync::Mutex::new(None));
+        let injected_ref = Arc::clone(&injected_sub);
+
+        env.provider.push_response_with_hook(
+            Ok(text_response("answer 1")),
+            Arc::new(move || {
+                let session = session_clone.clone();
+                let settings = settings_clone.clone();
+                let slot = Arc::clone(&injected_ref);
+                Box::pin(async move {
+                    let res = pcode_harness_features::commands::submit(
+                        &session,
+                        &settings,
+                        cid,
+                        input_draft(
+                            "concurrent follow-up",
+                            Some("conc-1"),
+                            WhenBusy::FollowUp,
+                            OnAbortPolicy::Withdraw,
+                        ),
+                    )
+                    .await;
+                    if let Ok(outcome) = res
+                        && let Ok(mut g) = slot.lock()
+                    {
+                        *g = Some(outcome.submission_id);
+                    }
+                })
+            }),
+        );
+        env.provider.push_response(Ok(text_response("answer 2")));
+
+        let s1 = env
+            .harness
+            .submit(
+                cid,
+                input_draft("initial", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
+            )
             .await
-            .expect("get s2"),
-        Some(ref r) if r.status == SubmissionStatus::Done
-    ));
-    assert_harness_invariants(&env.harness, cid).await;
+            .expect("submit s1");
+        env.harness.run_until_idle().await.expect("run until idle");
+
+        let s2_id = injected_sub
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .expect("concurrent submission recorded");
+        assert_eq!(env.provider.recorded_requests().len(), 2);
+        assert!(matches!(
+            env.harness
+                .session()
+                .get_submission(s1.submission_id)
+                .await
+                .expect("get s1"),
+            Some(ref r) if r.status == SubmissionStatus::Done
+        ));
+        assert!(matches!(
+            env.harness
+                .session()
+                .get_submission(s2_id)
+                .await
+                .expect("get s2"),
+            Some(ref r) if r.status == SubmissionStatus::Done
+        ));
+        (env, cid)
+    })
+    .await;
 }
 
 #[tokio::test]

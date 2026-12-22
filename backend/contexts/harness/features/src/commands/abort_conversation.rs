@@ -7,7 +7,7 @@ use pcode_harness_domain::{
 };
 use pcode_harness_public::{ConversationAbortResult, InboxItem, WithdrawnInput};
 
-use crate::doc_ops::{
+use crate::shared::doc_ops::{
     load_candidate_submissions, read_candidate_doc_typed, settle_submission, write_doc_diff,
 };
 

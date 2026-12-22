@@ -58,7 +58,7 @@ pub(crate) fn open_in_memory_sqlite() -> Arc<SqliteStorage> {
     Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"))
 }
 
-pub(crate) fn open_sqlite_env(settings: HarnessSettings) -> TestEnv {
+fn open_sqlite_env(settings: HarnessSettings) -> TestEnv {
     let storage: Arc<dyn Storage> = open_in_memory_sqlite();
     let clock = Arc::new(SimClock::new(10_000));
     let provider = Arc::new(FakeModelProvider::new());

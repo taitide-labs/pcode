@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use crate::ResolvedAgent;
 use crate::commands::spawn_compaction_in_tx;
-use crate::doc_ops::{load_visible_entries, read_doc_typed};
+use crate::shared::doc_ops::{load_visible_entries, read_doc_typed};
 
 use super::GenerationTaskHandler;
 

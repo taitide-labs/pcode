@@ -1,7 +1,7 @@
 use pcode_durable_engine::{CommitOptions, Session, SubmissionId, SubmissionStatus};
 use pcode_harness_domain::{DOC_INBOX, HarnessError, InboxState, UnansweredReason, inbox_doc_spec};
 
-use crate::doc_ops::{read_candidate_doc_typed, settle_submission, write_doc_diff};
+use crate::shared::doc_ops::{read_candidate_doc_typed, settle_submission, write_doc_diff};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortSubmissionResult {

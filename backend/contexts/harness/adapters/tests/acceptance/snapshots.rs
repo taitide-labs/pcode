@@ -1,4 +1,4 @@
-use crate::support::{assert_harness_invariants, input_draft, open_sqlite_env, text_response};
+use crate::support::{TestEnv, input_draft, text_response};
 use insta::assert_json_snapshot;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
@@ -7,15 +7,9 @@ use pcode_durable_engine::{
 use pcode_harness_public::{ConversationWindow, HarnessSettings, OnAbortPolicy, WhenBusy};
 use serde_json::json;
 
-async fn build_single_turn_view_json() -> Result<
-    (
-        crate::support::TestEnv,
-        pcode_durable_engine::ConversationId,
-        JsonValue,
-    ),
-    pcode_harness_domain::HarnessError,
-> {
-    let env = open_sqlite_env(HarnessSettings::default());
+async fn build_single_turn_view_json(
+    env: &TestEnv,
+) -> Result<(pcode_durable_engine::ConversationId, JsonValue), pcode_harness_domain::HarnessError> {
     env.provider
         .push_response(Ok(text_response("Hello from durable harness.")));
 
@@ -58,18 +52,19 @@ async fn build_single_turn_view_json() -> Result<
     {
         provider_doc.insert("sessionId".to_owned(), json!("<redacted-uuidv7>"));
     }
-    Ok((env, cid, view_json))
+    Ok((cid, view_json))
 }
 
 #[tokio::test]
 async fn conversation_view_wire_snapshot_matches_sys_protocol() {
-    let (env, cid, view_json) = build_single_turn_view_json()
-        .await
-        .expect("build single-turn view");
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let (cid, view_json) = build_single_turn_view_json(&env)
+            .await
+            .expect("build single-turn view");
 
-    assert_json_snapshot!(
-        view_json,
-        @r###"
+        assert_json_snapshot!(
+            view_json,
+            @r###"
     {
       "before": null,
       "conversation": {
@@ -134,50 +129,52 @@ async fn conversation_view_wire_snapshot_matches_sys_protocol() {
       ]
     }
     "###
-    );
-    assert_harness_invariants(&env.harness, cid).await;
+        );
+        (env, cid)
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn task_graph_wire_snapshot_exposes_blocked_reason_and_state() {
-    let env = open_sqlite_env(HarnessSettings::default());
-    let cid = env
-        .harness
-        .create_conversation(ConversationOwnership::Ownerless, None)
-        .await
-        .expect("create conversation");
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conversation");
 
-    let blocked_tid = env
-        .harness
-        .session()
-        .commit(CommitOptions::default(), async move |tx| {
-            tx.write(|w| {
-                w.create_task(
-                    "ext.uninstalled",
-                    1,
-                    json!({ "job": "audit" }),
-                    json!({ "phase": "init" }),
-                    &TaskCreateOptions {
-                        ownership: TaskOwnership::Conversation,
-                        conversation_id: cid,
-                        background: true,
-                        abandon_on_restart: false,
-                    },
-                )
+        let blocked_tid = env
+            .harness
+            .session()
+            .commit(CommitOptions::default(), async move |tx| {
+                tx.write(|w| {
+                    w.create_task(
+                        "ext.uninstalled",
+                        1,
+                        json!({ "job": "audit" }),
+                        json!({ "phase": "init" }),
+                        &TaskCreateOptions {
+                            ownership: TaskOwnership::Conversation,
+                            conversation_id: cid,
+                            background: true,
+                            abandon_on_restart: false,
+                        },
+                    )
+                })
             })
-        })
-        .await
-        .expect("seed blocked task");
+            .await
+            .expect("seed blocked task");
 
-    let graph_json = serde_json::to_value(env.harness.inspect().await.expect("inspect graph"))
-        .expect("serialize task graph");
+        let graph_json = serde_json::to_value(env.harness.inspect().await.expect("inspect graph"))
+            .expect("serialize task graph");
 
-    assert_json_snapshot!(
-        json!({
-            "blockedTaskId": blocked_tid.get(),
-            "taskGraph": graph_json,
-        }),
-        @r###"
+        assert_json_snapshot!(
+            json!({
+                "blockedTaskId": blocked_tid.get(),
+                "taskGraph": graph_json,
+            }),
+            @r###"
     {
       "blockedTaskId": 7,
       "taskGraph": {
@@ -200,6 +197,8 @@ async fn task_graph_wire_snapshot_exposes_blocked_reason_and_state() {
       }
     }
     "###
-    );
-    assert_harness_invariants(&env.harness, cid).await;
+        );
+        (env, cid)
+    })
+    .await;
 }
