@@ -1,16 +1,25 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{
-    DeltaError, JsonValue, NonEmptyPath, Op, PendingOps, PendingTake, apply, diff_revisions,
-};
+use crate::apply::apply_in_place;
+use crate::{DeltaError, JsonValue, NonEmptyPath, Op, PendingOps, PendingTake, diff_revisions};
 
 static NEXT_TRACKER_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Tracker {
     id: u64,
     value: JsonValue,
     revision: u64,
+}
+
+impl Clone for Tracker {
+    fn clone(&self) -> Self {
+        Self {
+            id: NEXT_TRACKER_ID.fetch_add(1, Ordering::Relaxed),
+            value: self.value.clone(),
+            revision: self.revision,
+        }
+    }
 }
 
 #[must_use]
@@ -114,8 +123,7 @@ impl Change<'_> {
             path,
             text: chunk.to_owned(),
         };
-        let next = apply(Some(self.draft.clone()), std::slice::from_ref(&op))?;
-        self.draft = next;
+        apply_in_place(&mut self.draft, &op)?;
         if !self.dirty_direct {
             self.fast_ops.push(std::slice::from_ref(&op));
         }
@@ -172,5 +180,10 @@ impl Prepared {
     #[must_use]
     pub fn ops(&self) -> &[Op] {
         &self.ops
+    }
+
+    #[must_use]
+    pub fn into_value_and_ops(self) -> (JsonValue, Vec<Op>) {
+        (self.value, self.ops)
     }
 }

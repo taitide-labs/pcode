@@ -1,0 +1,12 @@
+id: backend-domain-no-json-macro
+language: rust
+severity: error
+message: "领域内核禁止使用 serde_json::json! 手拼无类型 JSON，请定义强类型结构或枚举进行序列化"
+files:
+  - "backend/contexts/*/domain/src/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\bserde_json::json\\b"
+    - kind: macro_invocation
+      regex: "^(serde_json::)?json!"

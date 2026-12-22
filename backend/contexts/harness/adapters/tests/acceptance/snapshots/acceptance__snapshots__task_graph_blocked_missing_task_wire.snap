@@ -1,0 +1,25 @@
+---
+source: backend/contexts/harness/adapters/tests/acceptance/snapshots.rs
+expression: "json!({ \"blockedTaskId\": blocked_tid.get(), \"taskGraph\": graph_json, })"
+---
+{
+  "blockedTaskId": 7,
+  "taskGraph": {
+    "tasks": {
+      "7": {
+        "abortRequested": false,
+        "background": true,
+        "blocked": "missing_task",
+        "conversationId": 1,
+        "conversations": [],
+        "id": 7,
+        "kind": "ext.uninstalled",
+        "owner": null,
+        "state": {
+          "phase": "init",
+          "status": "pending"
+        }
+      }
+    }
+  }
+}

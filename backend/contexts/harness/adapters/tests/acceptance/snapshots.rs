@@ -1,21 +1,15 @@
-use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
+use crate::support::{TestEnv, input_draft, text_response};
 use insta::assert_json_snapshot;
 use pcode_delta::JsonValue;
-use pcode_harness_public::{ConversationWindow, HarnessSettings, OnAbortPolicy, WhenBusy};
-use pcode_harness_session::{
+use pcode_durable_engine::{
     CommitOptions, ConversationOwnership, TaskCreateOptions, TaskOwnership,
 };
+use pcode_harness_public::{ConversationWindow, HarnessSettings, OnAbortPolicy, WhenBusy};
 use serde_json::json;
 
-async fn build_single_turn_view_json() -> Result<
-    (
-        crate::support::TestEnv,
-        pcode_harness_session::ConversationId,
-        JsonValue,
-    ),
-    pcode_harness_domain::HarnessError,
-> {
-    let env = open_memory_env(HarnessSettings::default());
+async fn build_single_turn_view_json(
+    env: &TestEnv,
+) -> Result<(pcode_durable_engine::ConversationId, JsonValue), pcode_harness_domain::HarnessError> {
     env.provider
         .push_response(Ok(text_response("Hello from durable harness.")));
 
@@ -58,148 +52,64 @@ async fn build_single_turn_view_json() -> Result<
     {
         provider_doc.insert("sessionId".to_owned(), json!("<redacted-uuidv7>"));
     }
-    Ok((env, cid, view_json))
+    Ok((cid, view_json))
 }
 
 #[tokio::test]
 async fn conversation_view_wire_snapshot_matches_sys_protocol() {
-    let (env, cid, view_json) = build_single_turn_view_json()
-        .await
-        .expect("build single-turn view");
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let (cid, view_json) = build_single_turn_view_json(&env)
+            .await
+            .expect("build single-turn view");
 
-    assert_json_snapshot!(
-        view_json,
-        @r###"
-    {
-      "before": null,
-      "conversation": {
-        "id": 1,
-        "owner": null,
-        "parent": null
-      },
-      "docs": {
-        "sys.agent": {},
-        "sys.inbox": {
-          "items": []
-        },
-        "sys.live": {
-          "compactions": [],
-          "tools": []
-        },
-        "sys.provider": {
-          "sessionId": "<redacted-uuidv7>"
-        },
-        "sys.usage": {
-          "models": {
-            "default/model": {
-              "calls": 1,
-              "inputTokens": 12,
-              "outputTokens": 6
-            }
-          }
-        }
-      },
-      "entries": [
-        {
-          "byTaskId": null,
-          "conversationId": 1,
-          "data": null,
-          "edits": [],
-          "head": null,
-          "id": 8,
-          "kind": "sys.user",
-          "model": [
-            {
-              "content": "ping",
-              "role": "user"
-            }
-          ]
-        },
-        {
-          "byTaskId": 9,
-          "conversationId": 1,
-          "data": null,
-          "edits": [],
-          "head": null,
-          "id": 10,
-          "kind": "sys.assistant",
-          "model": [
-            {
-              "content": "Hello from durable harness.",
-              "role": "assistant",
-              "stopReason": "stop"
-            }
-          ]
-        }
-      ]
-    }
-    "###
-    );
-    assert_harness_invariants(&env.harness, cid).await;
+        assert_json_snapshot!("conversation_view_single_turn_wire", view_json);
+        (env, cid)
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn task_graph_wire_snapshot_exposes_blocked_reason_and_state() {
-    let env = open_memory_env(HarnessSettings::default());
-    let cid = env
-        .harness
-        .create_conversation(ConversationOwnership::Ownerless, None)
-        .await
-        .expect("create conversation");
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conversation");
 
-    let blocked_tid = env
-        .harness
-        .session()
-        .commit(CommitOptions::default(), async move |tx| {
-            tx.write(|w| {
-                w.create_task(
-                    "ext.uninstalled",
-                    1,
-                    json!({ "job": "audit" }),
-                    json!({ "phase": "init" }),
-                    &TaskCreateOptions {
-                        ownership: TaskOwnership::Conversation,
-                        conversation_id: cid,
-                        background: true,
-                        abandon_on_restart: false,
-                    },
-                )
+        let blocked_tid = env
+            .harness
+            .session()
+            .commit(CommitOptions::default(), async move |tx| {
+                tx.write(|w| {
+                    w.create_task(
+                        "ext.uninstalled",
+                        1,
+                        json!({ "job": "audit" }),
+                        json!({ "phase": "init" }),
+                        &TaskCreateOptions {
+                            ownership: TaskOwnership::Conversation,
+                            conversation_id: cid,
+                            background: true,
+                            abandon_on_restart: false,
+                        },
+                    )
+                })
             })
-        })
-        .await
-        .expect("seed blocked task");
+            .await
+            .expect("seed blocked task");
 
-    let graph_json = serde_json::to_value(env.harness.inspect().await.expect("inspect graph"))
-        .expect("serialize task graph");
+        let graph_json = serde_json::to_value(env.harness.inspect().await.expect("inspect graph"))
+            .expect("serialize task graph");
 
-    assert_json_snapshot!(
-        json!({
-            "blockedTaskId": blocked_tid.get(),
-            "taskGraph": graph_json,
-        }),
-        @r###"
-    {
-      "blockedTaskId": 7,
-      "taskGraph": {
-        "tasks": {
-          "7": {
-            "abortRequested": false,
-            "background": true,
-            "blocked": "missing_task",
-            "conversationId": 1,
-            "conversations": [],
-            "id": 7,
-            "kind": "ext.uninstalled",
-            "owner": null,
-            "state": {
-              "phase": "init",
-              "status": "pending"
-            }
-          }
-        }
-      }
-    }
-    "###
-    );
-    assert_harness_invariants(&env.harness, cid).await;
+        assert_json_snapshot!(
+            "task_graph_blocked_missing_task_wire",
+            json!({
+                "blockedTaskId": blocked_tid.get(),
+                "taskGraph": graph_json,
+            })
+        );
+        (env, cid)
+    })
+    .await;
 }

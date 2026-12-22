@@ -38,68 +38,7 @@ fn op_tuple_serialization_matches_golden_format() {
     })();
     assert!(built.is_ok(), "building golden op sequence must succeed");
     if let Ok(ops) = built {
-        insta::assert_json_snapshot!(ops, @r##"
-        [
-          [
-            "replace",
-            {
-              "ok": true
-            }
-          ],
-          [
-            "set",
-            [
-              "msg",
-              "text"
-            ],
-            "hi"
-          ],
-          [
-            "delete",
-            [
-              "msg",
-              "text"
-            ]
-          ],
-          [
-            "append",
-            [
-              "msg",
-              "text"
-            ],
-            "!"
-          ],
-          [
-            "truncate",
-            [
-              "msg",
-              "text"
-            ],
-            2
-          ],
-          [
-            "splice",
-            [
-              "items"
-            ],
-            1,
-            0,
-            [
-              42
-            ]
-          ],
-          [
-            "permute",
-            [
-              "items"
-            ],
-            [
-              1,
-              0
-            ]
-          ]
-        ]
-        "##);
+        insta::assert_json_snapshot!("delta_op_tuple_wire_format", ops);
     }
 }
 
@@ -126,38 +65,9 @@ fn wire_op_interning_and_short_form_matches_golden_format() {
             text: "c".to_owned(),
         }]);
 
-        insta::assert_json_snapshot!(json!({ "batch1": w1, "batch2": w2 }), @r##"
-        {
-          "batch1": [
-            [
-              "set",
-              [
-                "msg",
-                "text"
-              ],
-              "a"
-            ],
-            [
-              "append",
-              "b"
-            ]
-          ],
-          "batch2": [
-            [
-              "define",
-              0,
-              [
-                "msg",
-                "text"
-              ]
-            ],
-            [
-              "append",
-              0,
-              "c"
-            ]
-          ]
-        }
-        "##);
+        insta::assert_json_snapshot!(
+            "delta_wire_op_interning_and_short_form",
+            json!({ "batch1": w1, "batch2": w2 })
+        );
     }
 }

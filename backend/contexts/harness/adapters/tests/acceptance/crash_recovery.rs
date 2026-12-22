@@ -1,101 +1,102 @@
 use crate::support::{
-    FaultInjectingStorage, assert_harness_invariants, input_draft, open_memory_env,
+    FaultInjectingStorage, TestEnv, assert_harness_invariants, input_draft, open_in_memory_sqlite,
     read_live_state, text_response,
 };
 use pcode_backend_core::{Clock, SimClock};
-use pcode_harness_adapters::SqliteStorage;
-use pcode_harness_adapters::{FakeModelProvider, Harness};
-use pcode_harness_features::ModelProvider;
-use pcode_harness_public::{HarnessSettings, OnAbortPolicy, WhenBusy};
-use pcode_harness_session::{
-    CommitOptions, ConversationOwnership, MemoryStorage, Storage, SubmissionStatus,
-    TaskCreateOptions, TaskOwnership,
+use pcode_durable_engine::{
+    CommitOptions, ConversationOwnership, Storage, SubmissionStatus, TaskCreateOptions,
+    TaskOwnership,
 };
+use pcode_harness_adapters::SqliteStorage;
+use pcode_harness_adapters::{FakeModelProvider, Harness, ModelProvider};
+use pcode_harness_public::{HarnessSettings, OnAbortPolicy, WhenBusy};
 use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
 async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
-    let env = open_memory_env(HarnessSettings::default());
-    let cid = env
-        .harness
-        .create_conversation(ConversationOwnership::Ownerless, None)
-        .await
-        .expect("create conversation");
-
-    let session_clone = env.harness.session().clone();
-    let settings_clone = HarnessSettings::default();
-    let injected_sub = Arc::new(std::sync::Mutex::new(None));
-    let injected_ref = Arc::clone(&injected_sub);
-
-    env.provider.push_response_with_hook(
-        Ok(text_response("answer 1")),
-        Arc::new(move || {
-            let session = session_clone.clone();
-            let settings = settings_clone.clone();
-            let slot = Arc::clone(&injected_ref);
-            Box::pin(async move {
-                let res = pcode_harness_features::commands::submit(
-                    &session,
-                    &settings,
-                    cid,
-                    input_draft(
-                        "concurrent follow-up",
-                        Some("conc-1"),
-                        WhenBusy::FollowUp,
-                        OnAbortPolicy::Withdraw,
-                    ),
-                )
-                .await;
-                if let Ok(outcome) = res
-                    && let Ok(mut g) = slot.lock()
-                {
-                    *g = Some(outcome.submission_id);
-                }
-            })
-        }),
-    );
-    env.provider.push_response(Ok(text_response("answer 2")));
-
-    let s1 = env
-        .harness
-        .submit(
-            cid,
-            input_draft("initial", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
-        )
-        .await
-        .expect("submit s1");
-    env.harness.run_until_idle().await.expect("run until idle");
-
-    let s2_id = injected_sub
-        .lock()
-        .ok()
-        .and_then(|g| *g)
-        .expect("concurrent submission recorded");
-    assert_eq!(env.provider.recorded_requests().len(), 2);
-    assert!(matches!(
-        env.harness
-            .session()
-            .get_submission(s1.submission_id)
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
             .await
-            .expect("get s1"),
-        Some(ref r) if r.status == SubmissionStatus::Done
-    ));
-    assert!(matches!(
-        env.harness
-            .session()
-            .get_submission(s2_id)
+            .expect("create conversation");
+
+        let session_clone = env.harness.session().clone();
+        let settings_clone = HarnessSettings::default();
+        let injected_sub = Arc::new(std::sync::Mutex::new(None));
+        let injected_ref = Arc::clone(&injected_sub);
+
+        env.provider.push_response_with_hook(
+            Ok(text_response("answer 1")),
+            Arc::new(move || {
+                let session = session_clone.clone();
+                let settings = settings_clone.clone();
+                let slot = Arc::clone(&injected_ref);
+                Box::pin(async move {
+                    let res = pcode_harness_features::commands::submit(
+                        &session,
+                        &settings,
+                        cid,
+                        input_draft(
+                            "concurrent follow-up",
+                            Some("conc-1"),
+                            WhenBusy::FollowUp,
+                            OnAbortPolicy::Withdraw,
+                        ),
+                    )
+                    .await;
+                    if let Ok(outcome) = res
+                        && let Ok(mut g) = slot.lock()
+                    {
+                        *g = Some(outcome.submission_id);
+                    }
+                })
+            }),
+        );
+        env.provider.push_response(Ok(text_response("answer 2")));
+
+        let s1 = env
+            .harness
+            .submit(
+                cid,
+                input_draft("initial", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
+            )
             .await
-            .expect("get s2"),
-        Some(ref r) if r.status == SubmissionStatus::Done
-    ));
-    assert_harness_invariants(&env.harness, cid).await;
+            .expect("submit s1");
+        env.harness.run_until_idle().await.expect("run until idle");
+
+        let s2_id = injected_sub
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .expect("concurrent submission recorded");
+        assert_eq!(env.provider.recorded_requests().len(), 2);
+        assert!(matches!(
+            env.harness
+                .session()
+                .get_submission(s1.submission_id)
+                .await
+                .expect("get s1"),
+            Some(ref r) if r.status == SubmissionStatus::Done
+        ));
+        assert!(matches!(
+            env.harness
+                .session()
+                .get_submission(s2_id)
+                .await
+                .expect("get s2"),
+            Some(ref r) if r.status == SubmissionStatus::Done
+        ));
+        (env, cid)
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn storage_commit_refusal_poisons_session_and_reopen_recovers_active_run() {
-    let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+    let mem = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<SqliteStorage>::clone(
         &mem,
     )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(20_000));
@@ -153,7 +154,7 @@ async fn storage_commit_refusal_poisons_session_and_reopen_recovers_active_run()
     assert!(matches!(
         after_poison,
         Err(pcode_harness_domain::HarnessError::Session(
-            pcode_harness_session::SessionError::SessionFailed
+            pcode_durable_engine::SessionError::SessionFailed
         ))
     ));
 
@@ -262,10 +263,7 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
             .expect("get ephemeral")
             .expect("ephemeral record present");
         assert!(ephemeral.abort_requested);
-        assert_eq!(
-            ephemeral.status,
-            pcode_harness_session::TaskStatus::Terminal
-        );
+        assert_eq!(ephemeral.status, pcode_durable_engine::TaskStatus::Terminal);
         assert_harness_invariants(&harness, cid).await;
     }
 
@@ -274,8 +272,8 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
 
 #[tokio::test]
 async fn fatal_storage_error_poisons_harness_and_reopen_recovers_cleanly() {
-    let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+    let mem = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<SqliteStorage>::clone(
         &mem,
     )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(40_000));
@@ -305,7 +303,7 @@ async fn fatal_storage_error_poisons_harness_and_reopen_recovers_cleanly() {
         matches!(
             err,
             pcode_harness_domain::HarnessError::Session(
-                pcode_harness_session::SessionError::Storage(_)
+                pcode_durable_engine::SessionError::Storage(_)
             )
         ),
         "expected storage error, got {err:?}"
@@ -331,7 +329,7 @@ async fn fatal_storage_error_poisons_harness_and_reopen_recovers_cleanly() {
         matches!(
             after_poison,
             pcode_harness_domain::HarnessError::Session(
-                pcode_harness_session::SessionError::SessionFailed
+                pcode_durable_engine::SessionError::SessionFailed
             )
         ),
         "expected SessionFailed after poison, got {after_poison:?}"
@@ -371,7 +369,7 @@ fn compaction_crash_settings() -> HarnessSettings {
 async fn seed_two_turn_conversation(
     harness: &Harness,
     provider: &FakeModelProvider,
-) -> Result<pcode_harness_session::ConversationId, pcode_harness_domain::HarnessError> {
+) -> Result<pcode_durable_engine::ConversationId, pcode_harness_domain::HarnessError> {
     provider.push_response(Ok(text_response(&"R1 ".repeat(40))));
     provider.push_response(Ok(text_response("R2 short")));
     let cid = harness
@@ -402,8 +400,8 @@ async fn seed_two_turn_conversation(
 async fn run_compaction_crash_at(
     crash_offset: usize,
 ) -> Result<(), pcode_harness_domain::HarnessError> {
-    let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+    let mem = open_in_memory_sqlite();
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<SqliteStorage>::clone(
         &mem,
     )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(60_000));
@@ -430,10 +428,7 @@ async fn run_compaction_crash_at(
     h2.reconcile_on_open().await?;
     let outcome = h2.wait_for_task(comp_tid).await?;
     assert!(
-        matches!(
-            outcome,
-            pcode_harness_session::TaskOutcome::Completed { .. }
-        ),
+        matches!(outcome, pcode_durable_engine::TaskOutcome::Completed { .. }),
         "compaction must converge to Completed after crash at offset {crash_offset}, got {outcome:?}"
     );
     let live = read_live_state(&h2, cid).await;
@@ -447,8 +442,8 @@ async fn run_compaction_crash_at(
 
 #[tokio::test]
 async fn crash_after_every_commit_preserves_invariants_across_compaction_workflow() {
-    let baseline_mem = Arc::new(MemoryStorage::new());
-    let baseline_fault = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+    let baseline_mem = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let baseline_fault = Arc::new(FaultInjectingStorage::new(Arc::<SqliteStorage>::clone(
         &baseline_mem,
     )));
     let compaction_commits = {
@@ -495,8 +490,8 @@ async fn run_generation_retry_crash_at(
         },
         ..HarnessSettings::default()
     };
-    let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+    let mem = open_in_memory_sqlite();
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<SqliteStorage>::clone(
         &mem,
     )));
     let sim_clock = Arc::new(SimClock::new(70_000));

@@ -1,19 +1,25 @@
+use crate::upstreams::ExtensionRegistry;
+use crate::upstreams::model::{ModelPortAdapter, ModelProvider};
 use pcode_backend_core::Clock;
 use pcode_delta::JsonValue;
+use pcode_durable_engine::{
+    ConversationId, ConversationOwnership, DocumentWatch, EntryId, ROOT_CONVERSATION_ID, Session,
+    SessionOptions, SignalDeliveryResult, SignalSpec, Storage, SubmissionId, SubmissionRecord,
+    SubmissionStatus, TaskId, TaskOutcome, TaskRecord, Wake,
+};
+use pcode_durable_engine::{OnWakeFn, SchedulerOptions, TaskRegistry, TaskScheduler};
 use pcode_extension::{ExtensionBundle, HarnessReport};
-use pcode_harness_domain::{DerivedContext, HarnessError, TASK_TOOL, UsageState};
+use pcode_harness_domain::{
+    BuiltinTaskKind, DerivedContext, HarnessError, ToolCheckpoint, UsageState,
+};
 use pcode_harness_features::{
-    CompactionTaskHandler, ExtensionRegistry, GenerationTaskHandler, ModelProvider, OnWakeFn,
-    SchedulerOptions, TaskRegistry, TaskScheduler, ToolTaskHandler, commands, queries,
+    CompactionExtensionPort, CompactionModelPort, CompactionTaskHandler, GenerationExtensionPort,
+    GenerationModelPort, GenerationTaskHandler, ToolExtensionPort, ToolTaskHandler,
+    cleanup_scheduler_terminal, commands, is_tool_abandon_exempt, queries, streams,
 };
 use pcode_harness_public::{
     AgentState, CompactionReason, ConversationAbortResult, ConversationView, ConversationWindow,
     HarnessSettings, SubmitDraft, SubmitOutcome, TaskGraph,
-};
-use pcode_harness_session::{
-    ConversationId, ConversationOwnership, DocumentWatch, EntryId, ROOT_CONVERSATION_ID, Session,
-    SessionOptions, SignalDeliveryResult, SignalSpec, Storage, SubmissionId, SubmissionRecord,
-    SubmissionStatus, TaskId, TaskOutcome, TaskRecord, Wake,
 };
 use std::sync::Arc;
 
@@ -36,6 +42,7 @@ impl std::fmt::Debug for HarnessHostOptions {
     }
 }
 
+#[derive(Clone)]
 pub struct Harness {
     session: Session,
     scheduler: TaskScheduler,
@@ -54,7 +61,8 @@ impl std::fmt::Debug for Harness {
 }
 
 fn is_tool_parked_at_gate(task: &TaskRecord, checkpoint: &JsonValue) -> bool {
-    task.kind == TASK_TOOL && checkpoint.get("phase").and_then(JsonValue::as_str) == Some("call")
+    BuiltinTaskKind::parse(&task.kind) == Some(BuiltinTaskKind::Tool)
+        && ToolCheckpoint::from_json(checkpoint).is_ok_and(|cp| cp.is_gate_parked())
 }
 
 impl Harness {
@@ -92,22 +100,29 @@ impl Harness {
         let task_registry = TaskRegistry::new();
         let extensions =
             ExtensionRegistry::new(session.clone(), task_registry.clone(), settings.clone());
+        let model_adapter = Arc::new(ModelPortAdapter::new(provider));
+        let gen_model: Arc<dyn GenerationModelPort> =
+            Arc::<ModelPortAdapter>::clone(&model_adapter);
+        let comp_model: Arc<dyn CompactionModelPort> = model_adapter;
+        let gen_ext: Arc<dyn GenerationExtensionPort> = Arc::new(extensions.clone());
+        let tool_ext: Arc<dyn ToolExtensionPort> = Arc::new(extensions.clone());
+        let comp_ext: Arc<dyn CompactionExtensionPort> = Arc::new(extensions.clone());
 
         task_registry.register(Arc::new(GenerationTaskHandler::new(
             session.clone(),
-            Arc::clone(&provider),
-            extensions.clone(),
+            gen_model,
+            gen_ext,
             settings.clone(),
         )));
         task_registry.register(Arc::new(ToolTaskHandler::new(
             session.clone(),
-            extensions.clone(),
+            tool_ext,
             settings.clone(),
         )));
         task_registry.register(Arc::new(CompactionTaskHandler::new(
             session.clone(),
-            provider,
-            extensions.clone(),
+            comp_model,
+            comp_ext,
             settings.clone(),
         )));
 
@@ -117,6 +132,8 @@ impl Harness {
             SchedulerOptions {
                 restart_limit: settings.restart_limit,
                 on_wake: host.on_wake,
+                on_terminal_cleanup: Some(Arc::new(cleanup_scheduler_terminal)),
+                is_abandon_exempt: Some(Arc::new(is_tool_abandon_exempt)),
             },
         );
         Ok(Self {
@@ -158,7 +175,7 @@ impl Harness {
         loop {
             let Some(rec) = self.session.get_submission(submission_id).await? else {
                 return Err(HarnessError::Session(
-                    pcode_harness_session::SessionError::SubmissionNotFound { id: submission_id },
+                    pcode_durable_engine::SessionError::SubmissionNotFound { id: submission_id },
                 ));
             };
             if matches!(
@@ -318,7 +335,7 @@ impl Harness {
         &self,
         conversation_id: ConversationId,
     ) -> Result<DocumentWatch, HarnessError> {
-        queries::watch_live(&self.session, conversation_id).await
+        streams::watch_live(&self.session, conversation_id).await
     }
 
     pub async fn watch_conversation_doc(
@@ -326,7 +343,7 @@ impl Harness {
         conversation_id: ConversationId,
         kind: &str,
     ) -> Result<DocumentWatch, HarnessError> {
-        queries::watch_conversation_doc(&self.session, conversation_id, kind).await
+        streams::watch_conversation_doc(&self.session, conversation_id, kind).await
     }
 
     pub async fn task_graph(&self) -> Result<TaskGraph, HarnessError> {
@@ -347,7 +364,11 @@ impl Harness {
 
     pub async fn close(&self) -> Result<(), HarnessError> {
         self.scheduler.close().await?;
-        self.session.close().await?;
         Ok(())
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Harness>();
+};

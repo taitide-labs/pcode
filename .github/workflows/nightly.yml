@@ -90,7 +90,7 @@ jobs:
               pkg_args+=(-p "$pkg")
             done < <(
               cargo metadata --no-deps --format-version 1 \
-                | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/contexts/harness/(session|domain|features)/)")) | .name' \
+                | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/platform/durable/(core|engine)/|backend/contexts/harness/(domain|features)/)")) | .name' \
                 | sort
             )
           fi
@@ -99,7 +99,7 @@ jobs:
             test_pkg_args+=(--test-package "$tpkg")
           done < <(
             cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/contexts/harness/(session|domain|features|adapters|verify)/)")) | .name' \
+              | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/platform/durable/(core|engine|sqlite)/|backend/contexts/harness/(domain|features|adapters)/)")) | .name' \
               | sort
           )
           mkdir -p target/mutants
@@ -166,13 +166,10 @@ jobs:
       - name: Run Kani proofs
         run: |
           set -euo pipefail
-          verify_pkg=$(
-            cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(.manifest_path | test("/backend/contexts/harness/verify/")) | .name' \
-              | head -n 1
-          )
-          test -n "$verify_pkg"
-          cargo kani -p "$verify_pkg"
+          cargo kani -p pcode-backend-core
+          cargo kani -p pcode-contracts-core
+          cargo kani -p pcode-delta
+          cargo kani -p pcode-durable-core
 
   codeql:
     name: CodeQL Deep Scan

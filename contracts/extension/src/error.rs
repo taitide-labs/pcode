@@ -2,6 +2,7 @@ use pcode_contracts_core::ContractError;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ExtensionError {
     #[error("extension operation unsupported: {detail}")]
     Unsupported { detail: String },

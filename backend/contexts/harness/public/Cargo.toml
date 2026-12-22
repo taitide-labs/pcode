@@ -10,5 +10,5 @@ workspace = true
 
 [dependencies]
 pcode-delta.workspace = true
-pcode-harness-session.workspace = true
+pcode-durable-core.workspace = true
 serde.workspace = true

@@ -402,3 +402,41 @@ fn tracker_append_text_and_stale_adoption_rules() {
         ));
     }
 }
+
+#[test]
+fn cloned_tracker_gets_distinct_identity_and_rejects_cross_adoption() {
+    let mut t1 = pcode_delta::Tracker::new(serde_json::json!({ "text": "a" }));
+    let mut t2 = t1.clone();
+    let mut ch = t1.begin_change();
+    let path = NonEmptyPath::single(Segment::key("text").expect("key"));
+    ch.append_text(path, "b").expect("append");
+    let prepared = ch.prepare();
+    assert!(
+        matches!(
+            t2.adopt(prepared.clone()),
+            Err(DeltaError::InvalidAdoption { .. })
+        ),
+        "cloned tracker must reject prepared change from original tracker"
+    );
+    t1.adopt(prepared)
+        .expect("original tracker adopts its own prepared change");
+    assert_eq!(t1.value(), &serde_json::json!({ "text": "ab" }));
+}
+
+#[test]
+fn pending_ops_push_enforces_max_pending_ops_on_first_batch() {
+    let mut pending = PendingOps::new();
+    let path = NonEmptyPath::single(Segment::key("k").expect("key"));
+    let oversized: Vec<Op> = (0..=MAX_PENDING_OPS)
+        .map(|i| Op::Set {
+            path: path.clone(),
+            value: serde_json::json!(i),
+        })
+        .collect();
+    pending.push(&oversized);
+    assert_eq!(
+        pending.take(),
+        PendingTake::Replace,
+        "single batch exceeding MAX_PENDING_OPS must collapse to Replace"
+    );
+}

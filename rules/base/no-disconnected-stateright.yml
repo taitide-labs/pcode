@@ -1,0 +1,17 @@
+id: no-disconnected-stateright-model
+language: rust
+severity: error
+message: "Stateright 模型检验测试必须直接导入并驱动本仓 pcode_* 生产代码，禁止手抄脱离实现的玩具状态机"
+files:
+  - "**/tests/*.rs"
+  - "**/tests/**/*.rs"
+rule:
+  all:
+    - kind: source_file
+    - has:
+        kind: impl_item
+        regex: "impl\\s+(stateright::)?Model\\s+for\\b"
+    - not:
+        has:
+          kind: use_declaration
+          regex: "\\bpcode_"

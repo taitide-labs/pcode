@@ -1,0 +1,35 @@
+---
+source: contracts/delta/tests/delta/snapshots.rs
+expression: "json!({ \"batch1\": w1, \"batch2\": w2 })"
+---
+{
+  "batch1": [
+    [
+      "set",
+      [
+        "msg",
+        "text"
+      ],
+      "a"
+    ],
+    [
+      "append",
+      "b"
+    ]
+  ],
+  "batch2": [
+    [
+      "define",
+      0,
+      [
+        "msg",
+        "text"
+      ]
+    ],
+    [
+      "append",
+      0,
+      "c"
+    ]
+  ]
+}

@@ -1,11 +1,13 @@
 use pcode_backend_core::SimClock;
-use pcode_harness_domain::{derive_cascade_marks, derive_context};
-use pcode_harness_features::{SchedulerOptions, TaskRegistry, TaskScheduler};
-use pcode_harness_session::{
+use pcode_durable_engine::{
     AbortReason, CommitOptions, ContextEdit, ConversationId, ConversationOwnership, EntryId,
-    EntryRecord, MemoryStorage, Session, SessionOptions, TaskCreateOptions, TaskEnvelopeData,
-    TaskEnvelopeState, TaskId, TaskOwnership, TaskRecord, TaskStatus,
+    EntryRecord, Session, SessionOptions, TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState,
+    TaskId, TaskOwnership, TaskRecord, TaskStatus,
 };
+use pcode_durable_engine::{SchedulerOptions, TaskRegistry, TaskScheduler, derive_cascade_marks};
+use pcode_durable_sqlite::SqliteStorage;
+use pcode_harness_domain::{ToolCheckpoint, derive_context};
+use pcode_harness_features::is_tool_abandon_exempt;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,19 +17,19 @@ fn make_task(
     owner: Option<u64>,
     abort_requested: bool,
     abort_reason: Option<AbortReason>,
-) -> Result<TaskRecord, pcode_harness_session::SessionError> {
+) -> Result<TaskRecord, pcode_durable_engine::SessionError> {
     let task_id =
-        TaskId::new(id).ok_or_else(|| pcode_harness_session::SessionError::InvalidTaskState {
+        TaskId::new(id).ok_or_else(|| pcode_durable_engine::SessionError::InvalidTaskState {
             detail: format!("invalid task id {id}"),
         })?;
     let conversation_id = ConversationId::new(1).ok_or_else(|| {
-        pcode_harness_session::SessionError::InvalidTaskState {
+        pcode_durable_engine::SessionError::InvalidTaskState {
             detail: "invalid conversation id".to_owned(),
         }
     })?;
     let owner_task_id = match owner {
         Some(o) => Some(TaskId::new(o).ok_or_else(|| {
-            pcode_harness_session::SessionError::InvalidTaskState {
+            pcode_durable_engine::SessionError::InvalidTaskState {
                 detail: format!("invalid owner id {o}"),
             }
         })?),
@@ -153,7 +155,7 @@ fn baseline_system_hoist_is_blocked_even_when_earlier_system_message_was_omitted
 async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_tool_owner() {
     let clock = Arc::new(SimClock::new(1_000));
     let session = Session::open(
-        Arc::new(MemoryStorage::new()),
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite")),
         SessionOptions {
             clock,
             read_only: false,
@@ -167,11 +169,17 @@ async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_too
         .commit(CommitOptions::default(), async move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let parked_cp = ToolCheckpoint::Parked {
+                    tool: "demo_tool".to_owned(),
+                    arguments: serde_json::Map::new(),
+                    checkpoint: json!({ "step": 1 }),
+                }
+                .to_json()?;
                 let tool_owner = w.create_task(
                     "sys.tool",
                     5,
                     json!({}),
-                    json!({ "phase": "parked" }),
+                    parked_cp,
                     &TaskCreateOptions {
                         ownership: TaskOwnership::Conversation,
                         conversation_id: cid,
@@ -212,7 +220,10 @@ async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_too
     let scheduler = TaskScheduler::new(
         session.clone(),
         TaskRegistry::new(),
-        SchedulerOptions::default(),
+        SchedulerOptions {
+            is_abandon_exempt: Some(Arc::new(is_tool_abandon_exempt)),
+            ..SchedulerOptions::default()
+        },
     );
     scheduler.reconcile_on_open().await.expect("reconcile");
 
@@ -252,7 +263,7 @@ async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_too
 async fn abort_task_resets_restart_count_so_abort_handler_can_clean_up() {
     let clock = Arc::new(SimClock::new(1_000));
     let session = Session::open(
-        Arc::new(MemoryStorage::new()),
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite")),
         SessionOptions {
             clock,
             read_only: false,

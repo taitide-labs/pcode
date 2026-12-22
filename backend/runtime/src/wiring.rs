@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub fn wire_extensions(
     harness: &Harness,
-    bundles: Vec<Arc<dyn ExtensionBundle>>,
+    bundles: impl IntoIterator<Item = Arc<dyn ExtensionBundle>>,
 ) -> Result<(), HarnessError> {
     for bundle in bundles {
         harness.register_extension(bundle)?;

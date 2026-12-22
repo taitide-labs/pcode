@@ -1,8 +1,11 @@
 mod compaction;
 mod crash_recovery;
 mod generation;
-mod kernel_contracts;
+mod generation_contracts;
+mod lifecycle_contracts;
+mod seeded_dst;
 mod snapshots;
 mod submissions_inbox;
 mod support;
+mod tool_contracts;
 mod tool_runtime;

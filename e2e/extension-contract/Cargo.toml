@@ -12,11 +12,11 @@ serde_json.workspace = true
 
 [dev-dependencies]
 pcode-backend-core.workspace = true
+pcode-durable-core.workspace = true
 pcode-harness-adapters.workspace = true
 pcode-harness-domain.workspace = true
 pcode-harness-features.workspace = true
 pcode-harness-public.workspace = true
-pcode-harness-session.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints]

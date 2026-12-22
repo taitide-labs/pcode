@@ -1,0 +1,64 @@
+---
+source: contracts/delta/tests/delta/snapshots.rs
+expression: ops
+---
+[
+  [
+    "replace",
+    {
+      "ok": true
+    }
+  ],
+  [
+    "set",
+    [
+      "msg",
+      "text"
+    ],
+    "hi"
+  ],
+  [
+    "delete",
+    [
+      "msg",
+      "text"
+    ]
+  ],
+  [
+    "append",
+    [
+      "msg",
+      "text"
+    ],
+    "!"
+  ],
+  [
+    "truncate",
+    [
+      "msg",
+      "text"
+    ],
+    2
+  ],
+  [
+    "splice",
+    [
+      "items"
+    ],
+    1,
+    0,
+    [
+      42
+    ]
+  ],
+  [
+    "permute",
+    [
+      "items"
+    ],
+    [
+      1,
+      0
+    ]
+  ]
+]

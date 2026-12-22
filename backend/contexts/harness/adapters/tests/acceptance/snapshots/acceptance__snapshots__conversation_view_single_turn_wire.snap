@@ -1,0 +1,67 @@
+---
+source: backend/contexts/harness/adapters/tests/acceptance/snapshots.rs
+expression: view_json
+---
+{
+  "before": null,
+  "conversation": {
+    "id": 1,
+    "owner": null,
+    "parent": null
+  },
+  "docs": {
+    "sys.agent": {},
+    "sys.inbox": {
+      "items": []
+    },
+    "sys.live": {
+      "compactions": [],
+      "tools": []
+    },
+    "sys.provider": {
+      "sessionId": "<redacted-uuidv7>"
+    },
+    "sys.usage": {
+      "models": {
+        "default/model": {
+          "calls": 1,
+          "inputTokens": 12,
+          "outputTokens": 6
+        }
+      }
+    }
+  },
+  "entries": [
+    {
+      "byTaskId": null,
+      "conversationId": 1,
+      "data": null,
+      "edits": [],
+      "head": null,
+      "id": 8,
+      "kind": "sys.user",
+      "model": [
+        {
+          "content": "ping",
+          "role": "user"
+        }
+      ]
+    },
+    {
+      "byTaskId": 9,
+      "conversationId": 1,
+      "data": null,
+      "edits": [],
+      "head": null,
+      "id": 10,
+      "kind": "sys.assistant",
+      "model": [
+        {
+          "content": "Hello from durable harness.",
+          "role": "assistant",
+          "stopReason": "stop"
+        }
+      ]
+    }
+  ]
+}

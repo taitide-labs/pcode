@@ -10,14 +10,15 @@ workspace = true
 
 [dependencies]
 pcode-delta.workspace = true
+pcode-durable-engine.workspace = true
 pcode-extension.workspace = true
 pcode-harness-domain.workspace = true
 pcode-harness-public.workspace = true
-pcode-harness-session.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 pcode-backend-core.workspace = true
+pcode-durable-sqlite.workspace = true
 tokio.workspace = true

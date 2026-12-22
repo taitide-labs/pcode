@@ -1,0 +1,12 @@
+id: backend-no-string-error
+language: rust
+severity: error
+message: "后端业务源码禁止返回 Result<_, String>；请定义结构化 Error 类型并保留错误链"
+files:
+  - "backend/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  kind: generic_type
+  regex: "^Result<.*,\\s*String>$"

@@ -1,9 +1,9 @@
 use pcode_backend_core::Clock;
-use pcode_harness_adapters::{Harness, SqliteStorage};
+use pcode_durable_core::{SessionError, Storage};
+use pcode_durable_sqlite::SqliteStorage;
+use pcode_harness_adapters::{Harness, ModelProvider};
 use pcode_harness_domain::HarnessError;
-use pcode_harness_features::ModelProvider;
 use pcode_harness_public::HarnessSettings;
-use pcode_harness_session::{MemoryStorage, SessionError, Storage};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ pub struct BackendRuntime {
 
 impl BackendRuntime {
     pub fn open_sqlite(
-        db_path: &Path,
+        db_path: impl AsRef<Path>,
         clock: Arc<dyn Clock>,
         provider: Arc<dyn ModelProvider>,
         settings: HarnessSettings,
@@ -29,7 +29,8 @@ impl BackendRuntime {
         provider: Arc<dyn ModelProvider>,
         settings: HarnessSettings,
     ) -> Result<Self, HarnessError> {
-        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open_in_memory().map_err(SessionError::from)?);
         let harness = Harness::open(storage, clock, provider, settings)?;
         Ok(Self { harness })
     }

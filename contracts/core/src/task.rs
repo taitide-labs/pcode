@@ -1,5 +1,5 @@
 use pcode_delta::JsonValue;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::pin::Pin;
 use std::sync::Arc;
 use thiserror::Error;
@@ -9,6 +9,7 @@ use crate::TaskId;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ContractError {
     #[error("invalid signal specification: {detail}")]
     InvalidSignalSpec { detail: String },
@@ -84,14 +85,16 @@ pub enum WakeReason {
     Tasks { ended: Vec<TaskId> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum AbortReason {
     Restart,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TaskBlockedReason {
     MissingTask,
     TaskTooOld,
@@ -115,10 +118,10 @@ pub struct Wake {
     pub at: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct SignalKey {
-    pub signal: String,
-    pub key: String,
+    signal: String,
+    key: String,
 }
 
 impl SignalKey {
@@ -139,6 +142,28 @@ impl SignalKey {
             signal: signal_str,
             key: key_str,
         })
+    }
+
+    #[must_use]
+    pub fn signal(&self) -> &str {
+        &self.signal
+    }
+
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+impl<'de> Deserialize<'de> for SignalKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawSignalKey {
+            signal: String,
+            key: String,
+        }
+        let raw = RawSignalKey::deserialize(deserializer)?;
+        Self::new(raw.signal, raw.key).map_err(serde::de::Error::custom)
     }
 }
 
@@ -252,9 +277,19 @@ impl SignalSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalMemoEntry {
+    Value {
+        version: u32,
+        value: JsonValue,
+        consumed: bool,
+    },
+    Expired,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireSignalMemoEntry {
     Value {
         version: u32,
         value: JsonValue,
@@ -266,6 +301,44 @@ pub enum SignalMemoEntry {
     },
 }
 
+impl Serialize for SignalMemoEntry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Value {
+                version,
+                value,
+                consumed,
+            } => WireSignalMemoEntry::Value {
+                version: *version,
+                value: value.clone(),
+                consumed: *consumed,
+            }
+            .serialize(serializer),
+            Self::Expired => WireSignalMemoEntry::Expired { expired: true }.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SignalMemoEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match WireSignalMemoEntry::deserialize(deserializer)? {
+            WireSignalMemoEntry::Value {
+                version,
+                value,
+                consumed,
+            } => Ok(Self::Value {
+                version,
+                value,
+                consumed,
+            }),
+            WireSignalMemoEntry::Expired { expired: true } => Ok(Self::Expired),
+            WireSignalMemoEntry::Expired { expired: false } => Err(serde::de::Error::custom(
+                "expired signal memo entry must have `expired: true`",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SignalState {
@@ -273,7 +346,7 @@ pub enum SignalState {
     Expired,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignalDeliveryResult {
     Delivered,

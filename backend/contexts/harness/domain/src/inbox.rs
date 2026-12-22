@@ -1,13 +1,97 @@
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode};
-use pcode_harness_session::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
+use pcode_durable_core::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
+use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, WhenBusy, WhenIdle};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+
+use crate::primitives::WriteKind;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxState {
     #[serde(default)]
     pub items: Vec<InboxItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConversationActivity {
+    Idle,
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedInputMode {
+    Steer,
+    FollowUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputAdmissionDecision {
+    RejectBusy,
+    RejectIdle,
+    Enqueue(QueuedInputMode),
+    PlaceAndStartRun { drain_existing_inbox: bool },
+}
+
+#[must_use]
+pub const fn decide_input_admission(
+    activity: ConversationActivity,
+    inbox_empty: bool,
+    when_busy: WhenBusy,
+    when_idle: WhenIdle,
+) -> InputAdmissionDecision {
+    match (activity, when_busy, when_idle) {
+        (ConversationActivity::Busy, WhenBusy::Reject, _) => InputAdmissionDecision::RejectBusy,
+        (ConversationActivity::Busy, WhenBusy::Steer, _) => {
+            InputAdmissionDecision::Enqueue(QueuedInputMode::Steer)
+        }
+        (ConversationActivity::Busy, WhenBusy::FollowUp, _) => {
+            InputAdmissionDecision::Enqueue(QueuedInputMode::FollowUp)
+        }
+        (ConversationActivity::Idle, _, WhenIdle::Reject) => InputAdmissionDecision::RejectIdle,
+        (ConversationActivity::Idle, _, WhenIdle::Start) => {
+            InputAdmissionDecision::PlaceAndStartRun {
+                drain_existing_inbox: !inbox_empty,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAdmissionDecision {
+    DirectDisplayWrite,
+    EnqueueWhenBusy,
+    QueueBehindReset,
+    RejectStale,
+    PlaceImmediately,
+    DrainInboxWithWrite,
+}
+
+#[must_use]
+pub const fn decide_write_admission(
+    activity: ConversationActivity,
+    write_kind: WriteKind,
+    inbox_empty: bool,
+    queued_reset: bool,
+    stale_head: bool,
+) -> WriteAdmissionDecision {
+    match (write_kind, activity, queued_reset, inbox_empty, stale_head) {
+        (WriteKind::DisplayOnly, _, false, _, _) => WriteAdmissionDecision::DirectDisplayWrite,
+        (WriteKind::DisplayOnly, ConversationActivity::Busy, true, _, _)
+        | (WriteKind::Context | WriteKind::Reset, ConversationActivity::Busy, _, _, _) => {
+            WriteAdmissionDecision::EnqueueWhenBusy
+        }
+        (WriteKind::DisplayOnly, ConversationActivity::Idle, true, _, _) => {
+            WriteAdmissionDecision::QueueBehindReset
+        }
+        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, false, _) => {
+            WriteAdmissionDecision::DrainInboxWithWrite
+        }
+        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, true, true) => {
+            WriteAdmissionDecision::RejectStale
+        }
+        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, true, false) => {
+            WriteAdmissionDecision::PlaceImmediately
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,62 +108,71 @@ pub struct BoundarySelection {
     pub selected_reset: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireEntryHead {
+    SelfMarker(String),
+    Entry(EntryId),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireEntryDraft {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<Vec<JsonValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<WireEntryHead>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<ContextEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by_task_id: Option<TaskId>,
+}
+
 #[must_use]
 pub fn encode_entry_draft(draft: &EntryDraft) -> JsonObject {
-    let mut obj = JsonObject::new();
-    obj.insert("kind".to_owned(), json!(draft.kind));
-    if let Some(ref model) = draft.model {
-        obj.insert("model".to_owned(), json!(model));
+    let wire = WireEntryDraft {
+        kind: draft.kind.clone(),
+        model: draft.model.clone(),
+        data: draft.data.clone(),
+        head: draft.head.map(|h| match h {
+            EntryHead::SelfEntry => WireEntryHead::SelfMarker("self".to_owned()),
+            EntryHead::Entry(id) => WireEntryHead::Entry(id),
+        }),
+        edits: draft.edits.clone(),
+        by_task_id: draft.by_task_id,
+    };
+    match serde_json::to_value(&wire) {
+        Ok(JsonValue::Object(map)) => map,
+        Ok(
+            JsonValue::Null
+            | JsonValue::Bool(_)
+            | JsonValue::Number(_)
+            | JsonValue::String(_)
+            | JsonValue::Array(_),
+        )
+        | Err(_) => JsonObject::new(),
     }
-    if let Some(ref data) = draft.data {
-        obj.insert("data".to_owned(), data.clone());
-    }
-    if let Some(head) = draft.head {
-        match head {
-            EntryHead::SelfEntry => {
-                obj.insert("head".to_owned(), json!("self"));
-            }
-            EntryHead::Entry(id) => {
-                obj.insert("head".to_owned(), json!(id.get()));
-            }
-        }
-    }
-    if !draft.edits.is_empty()
-        && let Ok(val) = serde_json::to_value(&draft.edits)
-    {
-        obj.insert("edits".to_owned(), val);
-    }
-    if let Some(by_task) = draft.by_task_id {
-        obj.insert("byTaskId".to_owned(), json!(by_task.get()));
-    }
-    obj
 }
 
 #[must_use]
 pub fn decode_entry_draft(obj: &JsonObject) -> Option<EntryDraft> {
-    let kind = obj.get("kind").and_then(JsonValue::as_str)?.to_owned();
-    let model = obj.get("model").and_then(JsonValue::as_array).cloned();
-    let data = obj.get("data").cloned();
-    let head = match obj.get("head") {
-        Some(JsonValue::String(s)) if s == "self" => Some(EntryHead::SelfEntry),
-        Some(JsonValue::Number(n)) => n.as_u64().and_then(EntryId::new).map(EntryHead::Entry),
-        Some(_) | None => None,
+    let wire: WireEntryDraft = serde_json::from_value(JsonValue::Object(obj.clone())).ok()?;
+    let head = match wire.head {
+        Some(WireEntryHead::SelfMarker(ref s)) if s == "self" => Some(EntryHead::SelfEntry),
+        Some(WireEntryHead::Entry(id)) => Some(EntryHead::Entry(id)),
+        Some(WireEntryHead::SelfMarker(_)) => return None,
+        None => None,
     };
-    let edits: Vec<ContextEdit> = obj
-        .get("edits")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let by_task_id = obj
-        .get("byTaskId")
-        .and_then(JsonValue::as_u64)
-        .and_then(TaskId::new);
     Some(EntryDraft {
-        kind,
-        model,
-        data,
+        kind: wire.kind,
+        model: wire.model,
+        data: wire.data,
         head,
-        edits,
-        by_task_id,
+        edits: wire.edits,
+        by_task_id: wire.by_task_id,
     })
 }
 
@@ -88,8 +181,8 @@ fn is_reset_write_obj(entry: &JsonObject) -> bool {
 }
 
 #[must_use]
-pub fn is_display_only_write(draft: &EntryDraft) -> bool {
-    draft.model.is_none() && draft.head.is_none() && draft.edits.is_empty()
+pub const fn is_display_only_write(draft: &EntryDraft) -> bool {
+    matches!(WriteKind::classify(draft), WriteKind::DisplayOnly)
 }
 
 #[must_use]
@@ -101,9 +194,12 @@ pub fn has_queued_reset(inbox: &InboxState) -> bool {
 }
 
 #[must_use]
-pub fn is_stale_head_write(head: Option<EntryHead>, active_range_start: Option<EntryId>) -> bool {
+pub const fn is_stale_head_write(
+    head: Option<EntryHead>,
+    active_range_start: Option<EntryId>,
+) -> bool {
     match (head, active_range_start) {
-        (Some(EntryHead::Entry(target)), Some(active_start)) => target < active_start,
+        (Some(EntryHead::Entry(target)), Some(active_start)) => target.get() < active_start.get(),
         (Some(EntryHead::SelfEntry | EntryHead::Entry(_)) | None, _) => false,
     }
 }

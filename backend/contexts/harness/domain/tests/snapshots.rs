@@ -1,9 +1,9 @@
 use insta::assert_json_snapshot;
+use pcode_durable_core::{ContextEdit, ConversationId, EntryId, EntryRecord};
 use pcode_harness_domain::{
     ENTRY_ASSISTANT, ENTRY_COMPACTION, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER,
     compute_system_prompt_diff, derive_context,
 };
-use pcode_harness_session::{ContextEdit, ConversationId, EntryId, EntryRecord};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -127,69 +127,16 @@ fn derive_context_snapshot_covers_head_edits_baseline_hoist_and_tool_alignment()
     let entries = build_context_snapshot_entries().expect("valid fixture entries");
     let derived = derive_context(&entries);
     assert_json_snapshot!(
+        "derive_context_head_edits_baseline_hoist_tool_alignment",
         json!({
             "head": derived.head.map(EntryId::get),
             "messages": derived.messages,
-        }),
-        @r###"
-    {
-      "head": 3,
-      "messages": [
-        {
-          "content": "baseline sys",
-          "role": "system"
-        },
-        {
-          "content": "[summary]",
-          "role": "user"
-        },
-        {
-          "content": "edited kept prompt",
-          "role": "user"
-        },
-        {
-          "content": "",
-          "role": "assistant",
-          "stopReason": "toolUse",
-          "toolCalls": [
-            {
-              "arguments": {
-                "path": "a.rs"
-              },
-              "id": "call-a",
-              "name": "read"
-            },
-            {
-              "arguments": {
-                "q": "foo"
-              },
-              "id": "call-b",
-              "name": "grep"
-            }
-          ]
-        },
-        {
-          "content": "Tool execution interrupted or missing result",
-          "isError": true,
-          "role": "toolResult",
-          "toolCallId": "call-a",
-          "toolName": "read"
-        },
-        {
-          "content": "hit",
-          "isError": false,
-          "role": "toolResult",
-          "toolCallId": "call-b",
-          "toolName": "grep"
-        }
-      ]
-    }
-    "###
+        })
     );
 }
 
 #[test]
-fn system_prompt_diff_snapshot_tracks_section_and_tool_changes() {
+fn system_prompt_diff_snapshot_covers_initial_addition_update_and_removal() {
     let empty_sections = BTreeMap::new();
     let empty_tools = BTreeMap::new();
 
@@ -228,45 +175,10 @@ fn system_prompt_diff_snapshot_tracks_section_and_tool_changes() {
     let delta = compute_system_prompt_diff(&sections_v1, &sections_v2, &tools_v1, &tools_v2);
 
     assert_json_snapshot!(
+        "system_prompt_diff_lifecycle",
         json!({
             "initial": initial,
             "delta": delta,
-        }),
-        @r###"
-    {
-      "delta": {
-        "removedSections": [],
-        "removedTools": [
-          "write"
-        ],
-        "setSections": {
-          "workspace": "Repo: pcode (updated)"
-        },
-        "setTools": {}
-      },
-      "initial": {
-        "removedSections": [],
-        "removedTools": [],
-        "setSections": {
-          "instructions": "Be concise.",
-          "workspace": "Repo: pcode"
-        },
-        "setTools": {
-          "read": {
-            "description": "Read a file",
-            "parameters": {
-              "type": "object"
-            }
-          },
-          "write": {
-            "description": "Write a file",
-            "parameters": {
-              "type": "object"
-            }
-          }
-        }
-      }
-    }
-    "###
+        })
     );
 }

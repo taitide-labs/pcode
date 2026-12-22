@@ -62,10 +62,7 @@ fn signal_spec_validates_version_and_migrates_same_and_older_payloads() {
     assert_eq!(spec.version(), 2);
     assert_eq!(
         spec.key("req-1").expect("valid key"),
-        SignalKey {
-            signal: "approval".to_owned(),
-            key: "req-1".to_owned(),
-        }
+        SignalKey::new("approval", "req-1").expect("valid signal key")
     );
 
     let same_version = spec
@@ -135,4 +132,46 @@ fn task_outcome_and_blocked_reason_expose_stable_predicates_and_codes() {
         TaskBlockedReason::MigrationFailed.as_str(),
         "migration_failed"
     );
+}
+
+#[test]
+fn signal_key_deserialize_enforces_constructor_invariants() {
+    assert!(
+        serde_json::from_str::<SignalKey>(r#"{"signal":"","key":"k"}"#).is_err(),
+        "empty signal name must be rejected on deserialize"
+    );
+    assert!(
+        serde_json::from_str::<SignalKey>(r#"{"signal":"a/b","key":"k"}"#).is_err(),
+        "slash in signal name must be rejected on deserialize"
+    );
+    assert!(
+        serde_json::from_str::<SignalKey>(r#"{"signal":"ok","key":""}"#).is_err(),
+        "empty signal key must be rejected on deserialize"
+    );
+}
+
+#[test]
+fn signal_memo_entry_expired_roundtrips_true_and_rejects_false() {
+    let encoded = serde_json::to_string(&pcode_contracts_core::SignalMemoEntry::Expired)
+        .expect("serialize expired");
+    assert_eq!(encoded, r#"{"expired":true}"#);
+    assert_eq!(
+        serde_json::from_str::<pcode_contracts_core::SignalMemoEntry>(&encoded)
+            .expect("deserialize expired"),
+        pcode_contracts_core::SignalMemoEntry::Expired
+    );
+    assert!(
+        serde_json::from_str::<pcode_contracts_core::SignalMemoEntry>(r#"{"expired":false}"#)
+            .is_err(),
+        "expired:false is not a valid SignalMemoEntry"
+    );
+}
+
+#[test]
+fn id_checked_next_returns_none_at_u64_max() {
+    let max = pcode_contracts_core::Seq::new(u64::MAX).expect("max seq");
+    assert_eq!(max.checked_next(), None);
+    let one = pcode_contracts_core::Seq::new(1).expect("seq 1");
+    assert_eq!(one.checked_next(), pcode_contracts_core::Seq::new(2));
+    assert_eq!(one.to_string(), "1");
 }

@@ -212,7 +212,7 @@ fn parse_define(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
             path: from_json(path_val, "path")?,
         }),
         _ => Err(DeltaError::InvalidWireOp {
-            detail: "invalid `#` arity".to_owned(),
+            detail: "invalid `define` arity".to_owned(),
         }),
     }
 }
@@ -221,7 +221,7 @@ fn parse_replace(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
     match raw {
         [_, value] => Ok(WireOp::ReplaceRoot(value.clone())),
         _ => Err(DeltaError::InvalidWireOp {
-            detail: "invalid `r` arity".to_owned(),
+            detail: "invalid `replace` arity".to_owned(),
         }),
     }
 }
@@ -237,7 +237,7 @@ fn parse_set(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
             value: value.clone(),
         }),
         _ => Err(DeltaError::InvalidWireOp {
-            detail: "invalid `s` arity".to_owned(),
+            detail: "invalid `set` arity".to_owned(),
         }),
     }
 }
@@ -249,7 +249,7 @@ fn parse_delete(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
             path: Some(from_json(path_val, "path ref")?),
         }),
         _ => Err(DeltaError::InvalidWireOp {
-            detail: "invalid `d` arity".to_owned(),
+            detail: "invalid `delete` arity".to_owned(),
         }),
     }
 }
@@ -265,7 +265,7 @@ fn parse_append(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
             text: from_json(text_val, "append text")?,
         }),
         _ => Err(DeltaError::InvalidWireOp {
-            detail: "invalid `a` arity".to_owned(),
+            detail: "invalid `append` arity".to_owned(),
         }),
     }
 }
@@ -281,7 +281,7 @@ fn parse_truncate(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
             count: from_json(count_val, "truncate count")?,
         }),
         _ => Err(DeltaError::InvalidWireOp {
-            detail: "invalid `t` arity".to_owned(),
+            detail: "invalid `truncate` arity".to_owned(),
         }),
     }
 }
@@ -301,7 +301,7 @@ fn parse_splice(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
             items: from_json(items_val, "splice items")?,
         }),
         _ => Err(DeltaError::InvalidWireOp {
-            detail: "invalid `p` arity".to_owned(),
+            detail: "invalid `splice` arity".to_owned(),
         }),
     }
 }
@@ -317,7 +317,7 @@ fn parse_permute(raw: &[JsonValue]) -> Result<WireOp, DeltaError> {
             permutation: from_json(perm_val, "permutation")?,
         }),
         _ => Err(DeltaError::InvalidWireOp {
-            detail: "invalid `m` arity".to_owned(),
+            detail: "invalid `permute` arity".to_owned(),
         }),
     }
 }
@@ -372,14 +372,18 @@ impl Encoder {
         let resolved = if let Some(&id) = self.ids.get(path) {
             PathRef::Id(id)
         } else if self.seen.contains(path) {
-            let id = self.next_id;
-            self.next_id = self.next_id.saturating_add(1);
-            self.ids.insert(path.clone(), id);
-            out.push(WireOp::DefinePath {
-                id,
-                path: path.clone(),
-            });
-            PathRef::Id(id)
+            if let Some(next_id) = self.next_id.checked_add(1) {
+                let id = self.next_id;
+                self.next_id = next_id;
+                self.ids.insert(path.clone(), id);
+                out.push(WireOp::DefinePath {
+                    id,
+                    path: path.clone(),
+                });
+                PathRef::Id(id)
+            } else {
+                PathRef::Inline(path.clone())
+            }
         } else {
             self.seen.insert(path.clone());
             PathRef::Inline(path.clone())

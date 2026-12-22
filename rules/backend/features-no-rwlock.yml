@@ -1,0 +1,16 @@
+id: backend-features-no-rwlock
+language: rust
+severity: error
+message: "业务垂直切片层禁止持有有状态 RwLock 目录或注册表；请将宿主注册表收敛至 adapters 层并通过窄 Port Trait 注入"
+files:
+  - "backend/contexts/*/features/src/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\bRwLock\\b"
+    - kind: scoped_identifier
+      regex: "RwLock$"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end

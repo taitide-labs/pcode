@@ -1,9 +1,9 @@
 use pcode_delta::JsonValue;
-use pcode_harness_session::{ContextEdit, EntryId, EntryRecord};
-use serde_json::json;
-use std::collections::BTreeMap;
+use pcode_durable_core::{ContextEdit, EntryId, EntryRecord};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::docs::ENTRY_SYSTEM;
+use crate::messages::{MessageRole, ModelMessage, ParsedMessage};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryContribution {
@@ -21,48 +21,34 @@ pub struct DerivedContext {
 #[derive(Debug, Clone)]
 struct TaggedMessage {
     entry_id: EntryId,
-    message: JsonValue,
+    parsed: ParsedMessage,
+    raw: JsonValue,
 }
 
-fn msg_role(msg: &JsonValue) -> Option<&str> {
-    msg.get("role").and_then(JsonValue::as_str)
-}
-
-fn is_excluded_assistant(msg: &JsonValue) -> bool {
-    if msg_role(msg) != Some("assistant") {
-        return false;
+impl TaggedMessage {
+    fn from_raw(entry_id: EntryId, raw: JsonValue) -> Self {
+        let parsed = ParsedMessage::parse(&raw);
+        Self {
+            entry_id,
+            parsed,
+            raw,
+        }
     }
-    matches!(
-        msg.get("stopReason").and_then(JsonValue::as_str),
-        Some("aborted" | "error" | "deferred")
-    )
 }
 
-fn extract_tool_calls(msg: &JsonValue) -> Vec<(String, String)> {
-    let Some(calls) = msg.get("toolCalls").and_then(JsonValue::as_array) else {
-        return Vec::new();
-    };
-    calls
-        .iter()
-        .filter_map(|call| {
-            let id = call.get("id").and_then(JsonValue::as_str)?;
-            let name = call
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("unknown");
-            Some((id.to_owned(), name.to_owned()))
-        })
-        .collect()
-}
-
-fn synthesize_missing_tool_result(call_id: &str, call_name: &str) -> JsonValue {
-    json!({
-        "role": "toolResult",
-        "toolCallId": call_id,
-        "toolName": call_name,
-        "content": "Tool execution interrupted or missing result",
-        "isError": true,
-    })
+fn synthesize_missing_tool_result(
+    entry_id: EntryId,
+    call_id: &str,
+    call_name: &str,
+) -> TaggedMessage {
+    let raw = ModelMessage::ToolResult {
+        call_id: call_id.to_owned(),
+        tool_name: call_name.to_owned(),
+        content: "Tool execution interrupted or missing result".to_owned(),
+        is_error: true,
+    }
+    .to_json();
+    TaggedMessage::from_raw(entry_id, raw)
 }
 
 fn collect_edits<'a>(range: &[&'a EntryRecord]) -> BTreeMap<EntryId, &'a ContextEdit> {
@@ -81,7 +67,7 @@ fn collect_edits<'a>(range: &[&'a EntryRecord]) -> BTreeMap<EntryId, &'a Context
 fn entry_effective_messages(
     entry: &EntryRecord,
     edits: &BTreeMap<EntryId, &ContextEdit>,
-) -> Vec<JsonValue> {
+) -> Vec<TaggedMessage> {
     let raw = match edits.get(&entry.id) {
         Some(ContextEdit::Omit { .. }) => return Vec::new(),
         Some(ContextEdit::Replace { messages, .. }) => messages.as_slice(),
@@ -91,8 +77,8 @@ fn entry_effective_messages(
         },
     };
     raw.iter()
-        .filter(|msg| !is_excluded_assistant(msg))
-        .cloned()
+        .map(|msg| TaggedMessage::from_raw(entry.id, msg.clone()))
+        .filter(|tagged| !tagged.parsed.is_excluded_assistant())
         .collect()
 }
 
@@ -100,77 +86,82 @@ fn reorder_tool_results(raw: &[TaggedMessage]) -> Vec<TaggedMessage> {
     let mut out = Vec::with_capacity(raw.len());
     let mut idx = 0usize;
     while let Some(item) = raw.get(idx) {
-        let role = msg_role(&item.message);
-        if role == Some("toolResult") {
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if role != Some("assistant") {
-            out.push(item.clone());
-            idx = idx.saturating_add(1);
-            continue;
-        }
-
-        let calls = extract_tool_calls(&item.message);
-        let assistant_entry_id = item.entry_id;
-        out.push(item.clone());
-        idx = idx.saturating_add(1);
-
-        if calls.is_empty() {
-            continue;
-        }
-
-        let mut results_by_call: BTreeMap<String, TaggedMessage> = BTreeMap::new();
-        let mut intervening: Vec<TaggedMessage> = Vec::new();
-        while let Some(next_item) = raw.get(idx) {
-            if msg_role(&next_item.message) == Some("assistant") {
-                break;
+        match &item.parsed {
+            ParsedMessage::ToolResult { .. } => {
+                idx = idx.saturating_add(1);
             }
-            if msg_role(&next_item.message) == Some("toolResult") {
-                if let Some(call_id) = next_item
-                    .message
-                    .get("toolCallId")
-                    .and_then(JsonValue::as_str)
-                {
-                    results_by_call.insert(call_id.to_owned(), next_item.clone());
+            ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {
+                out.push(item.clone());
+                idx = idx.saturating_add(1);
+            }
+            ParsedMessage::Assistant { tool_calls, .. } => {
+                let assistant_entry_id = item.entry_id;
+                out.push(item.clone());
+                idx = idx.saturating_add(1);
+
+                if tool_calls.is_empty() {
+                    continue;
                 }
-            } else {
-                intervening.push(next_item.clone());
-            }
-            idx = idx.saturating_add(1);
-        }
 
-        for (call_id, call_name) in calls {
-            if let Some(matched) = results_by_call.remove(&call_id) {
-                out.push(matched);
-            } else {
-                out.push(TaggedMessage {
-                    entry_id: assistant_entry_id,
-                    message: synthesize_missing_tool_result(&call_id, &call_name),
-                });
+                let mut results_by_call: BTreeMap<String, TaggedMessage> = BTreeMap::new();
+                let mut intervening: Vec<TaggedMessage> = Vec::new();
+                while let Some(next_item) = raw.get(idx) {
+                    match &next_item.parsed {
+                        ParsedMessage::Assistant { .. } => break,
+                        ParsedMessage::ToolResult { call_id } => {
+                            if let Some(cid) = call_id {
+                                results_by_call.insert(cid.clone(), next_item.clone());
+                            }
+                        }
+                        ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {
+                            intervening.push(next_item.clone());
+                        }
+                    }
+                    idx = idx.saturating_add(1);
+                }
+
+                for call in tool_calls {
+                    match results_by_call.remove(&call.id) {
+                        Some(matched) => out.push(matched),
+                        None => out.push(synthesize_missing_tool_result(
+                            assistant_entry_id,
+                            &call.id,
+                            &call.name,
+                        )),
+                    }
+                }
+                out.extend(intervening);
             }
         }
-        out.extend(intervening);
     }
     out
 }
 
-fn entry_ever_carried_system(entry: &EntryRecord, all_range: &[&EntryRecord]) -> bool {
-    if entry
-        .model
-        .as_ref()
-        .is_some_and(|msgs| msgs.iter().any(|m| msg_role(m) == Some("system")))
-    {
-        return true;
-    }
-    all_range.iter().any(|other| {
-        other.edits.iter().any(|edit| match edit {
-            ContextEdit::Replace { target, messages } if *target == entry.id => {
-                messages.iter().any(|m| msg_role(m) == Some("system"))
+fn collect_system_replacement_targets(all_range: &[&EntryRecord]) -> BTreeSet<EntryId> {
+    let mut targets = BTreeSet::new();
+    for other in all_range {
+        for edit in &other.edits {
+            if let ContextEdit::Replace { target, messages } = edit
+                && messages
+                    .iter()
+                    .any(|m| ParsedMessage::parse(m).role() == MessageRole::System)
+            {
+                targets.insert(*target);
             }
-            ContextEdit::Omit { .. } | ContextEdit::Replace { .. } => false,
+        }
+    }
+    targets
+}
+
+fn entry_ever_carried_system(
+    entry: &EntryRecord,
+    system_replacement_targets: &BTreeSet<EntryId>,
+) -> bool {
+    system_replacement_targets.contains(&entry.id)
+        || entry.model.as_ref().is_some_and(|msgs| {
+            msgs.iter()
+                .any(|m| ParsedMessage::parse(m).role() == MessageRole::System)
         })
-    })
 }
 
 fn find_baseline_system_entry(
@@ -186,46 +177,38 @@ fn find_baseline_system_entry(
             .find(|e| !edits.contains_key(&e.id))
             .map(|e| e.id);
     }
+    let system_replacement_targets = collect_system_replacement_targets(all_range);
     for entry in selected {
         if entry.kind == ENTRY_SYSTEM {
-            if edits.contains_key(&entry.id) {
-                return None;
-            }
-            return Some(entry.id);
+            return (!edits.contains_key(&entry.id)).then_some(entry.id);
         }
-        if entry_ever_carried_system(entry, all_range) {
+        if entry_ever_carried_system(entry, &system_replacement_targets) {
             return None;
         }
     }
     None
 }
 
-fn hoist_baseline_system(messages: &mut Vec<TaggedMessage>, baseline_entry: Option<EntryId>) {
-    let target_idx = if let Some(base_id) = baseline_entry {
-        messages
+fn hoist_baseline_system(messages: &mut [TaggedMessage], baseline_entry: Option<EntryId>) {
+    let target_idx = match baseline_entry {
+        Some(base_id) => messages
             .iter()
-            .position(|item| item.entry_id == base_id && msg_role(&item.message) == Some("system"))
-    } else {
-        let first_sys = messages
+            .position(|item| item.entry_id == base_id && item.parsed.role() == MessageRole::System),
+        None => messages
             .iter()
-            .position(|item| msg_role(&item.message) == Some("system"));
-        match first_sys {
-            Some(idx)
-                if messages.get(..idx).is_some_and(|prefix| {
-                    prefix.iter().all(|m| msg_role(&m.message) == Some("user"))
-                }) =>
-            {
-                Some(idx)
-            }
-            Some(_) | None => None,
-        }
+            .position(|item| item.parsed.role() == MessageRole::System)
+            .filter(|&idx| {
+                messages.get(..idx).is_some_and(|prefix| {
+                    prefix.iter().all(|m| m.parsed.role() == MessageRole::User)
+                })
+            }),
     };
 
     if let Some(idx) = target_idx
         && idx > 0
+        && let Some(prefix) = messages.get_mut(..=idx)
     {
-        let sys_msg = messages.remove(idx);
-        messages.insert(0, sys_msg);
+        prefix.rotate_right(1);
     }
 }
 
@@ -235,11 +218,11 @@ fn build_contributions(messages: &[TaggedMessage]) -> Vec<EntryContribution> {
         if let Some(last) = grouped.last_mut()
             && last.entry_id == item.entry_id
         {
-            last.messages.push(item.message.clone());
+            last.messages.push(item.raw.clone());
         } else {
             grouped.push(EntryContribution {
                 entry_id: item.entry_id,
-                messages: vec![item.message.clone()],
+                messages: vec![item.raw.clone()],
             });
         }
     }
@@ -258,34 +241,30 @@ pub fn derive_context(visible_asc: &[EntryRecord]) -> DerivedContext {
     let edits = collect_edits(&range);
 
     let mut selected: Vec<&EntryRecord> = Vec::with_capacity(range.len());
-    if let Some(head) = head_entry {
-        selected.push(head);
-        for entry in &range {
-            if entry.id != head.id && entry.head.is_none() {
-                selected.push(entry);
+    match head_entry {
+        Some(head) => {
+            selected.push(head);
+            for entry in &range {
+                if entry.id != head.id && entry.head.is_none() {
+                    selected.push(entry);
+                }
             }
         }
-    } else {
-        selected.extend(range.iter().copied());
+        None => selected.extend(range.iter().copied()),
     }
 
     let baseline_entry = find_baseline_system_entry(&selected, &range, head_entry, &edits);
 
     let mut raw_messages = Vec::new();
     for entry in &selected {
-        for message in entry_effective_messages(entry, &edits) {
-            raw_messages.push(TaggedMessage {
-                entry_id: entry.id,
-                message,
-            });
-        }
+        raw_messages.extend(entry_effective_messages(entry, &edits));
     }
 
     let mut ordered = reorder_tool_results(&raw_messages);
     hoist_baseline_system(&mut ordered, baseline_entry);
 
     let contributions = build_contributions(&ordered);
-    let messages = ordered.into_iter().map(|item| item.message).collect();
+    let messages = ordered.into_iter().map(|item| item.raw).collect();
     DerivedContext {
         head: head_entry.map(|h| h.id),
         messages,

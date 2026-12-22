@@ -1,7 +1,18 @@
+use pcode_durable_core::{EntryId, SubmissionId, TaskId};
 use pcode_harness_public::{CompactionReason, RunFailureReason};
-use pcode_harness_session::{EntryId, SubmissionId, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "camelCase")]
+pub enum RunStage {
+    #[default]
+    Active,
+    Yielding {
+        answer: EntryId,
+    },
+    AfterRun,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,10 +24,25 @@ pub struct RunState {
     pub turns: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_entry: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub yield_answer: Option<EntryId>,
     #[serde(default)]
-    pub after_run: bool,
+    pub stage: RunStage,
+}
+
+impl RunState {
+    #[must_use]
+    pub const fn new_active(
+        task_id: TaskId,
+        inputs: Vec<SubmissionId>,
+        first_entry: Option<EntryId>,
+    ) -> Self {
+        Self {
+            task_id,
+            inputs,
+            turns: 0,
+            first_entry,
+            stage: RunStage::Active,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,8 +190,8 @@ pub struct UsageCounters {
     pub calls: u64,
 }
 
-impl UsageCounters {
-    pub const fn add_assign(&mut self, other: Self) {
+impl std::ops::AddAssign for UsageCounters {
+    fn add_assign(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.calls = self.calls.saturating_add(other.calls);

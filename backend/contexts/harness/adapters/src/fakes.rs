@@ -1,9 +1,10 @@
+use crate::upstreams::ModelProvider;
+use pcode_durable_core::BoxFuture;
 use pcode_harness_domain::AssistantStopReason;
 use pcode_harness_features::{
-    DeferredPollOutcome, ModelProvider, ModelProviderError, ModelRequest, ModelResponse,
-    ModelStreamSink, ModelUsage,
+    DeferredPollOutcome, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink,
+    ModelUsage,
 };
-use pcode_harness_session::BoxFuture;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -185,7 +186,10 @@ impl ModelProvider for FakeModelProvider {
         })
     }
 
-    fn cancel_deferred<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn cancel_deferred<'a>(
+        &'a self,
+        handle: &'a str,
+    ) -> BoxFuture<'a, Result<(), ModelProviderError>> {
         if let Ok(mut cancelled) = self.cancelled_handles.lock() {
             cancelled.push(handle.to_owned());
         }

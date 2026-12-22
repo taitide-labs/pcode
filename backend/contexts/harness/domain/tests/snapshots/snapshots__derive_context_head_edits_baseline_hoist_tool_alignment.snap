@@ -1,0 +1,56 @@
+---
+source: backend/contexts/harness/domain/tests/snapshots.rs
+expression: "json!({\n    \"head\": derived.head.map(EntryId::get), \"messages\": derived.messages,\n})"
+---
+{
+  "head": 3,
+  "messages": [
+    {
+      "content": "baseline sys",
+      "role": "system"
+    },
+    {
+      "content": "[summary]",
+      "role": "user"
+    },
+    {
+      "content": "edited kept prompt",
+      "role": "user"
+    },
+    {
+      "content": "",
+      "role": "assistant",
+      "stopReason": "toolUse",
+      "toolCalls": [
+        {
+          "arguments": {
+            "path": "a.rs"
+          },
+          "id": "call-a",
+          "name": "read"
+        },
+        {
+          "arguments": {
+            "q": "foo"
+          },
+          "id": "call-b",
+          "name": "grep"
+        }
+      ]
+    },
+    {
+      "content": "Tool execution interrupted or missing result",
+      "isError": true,
+      "role": "toolResult",
+      "toolCallId": "call-a",
+      "toolName": "read"
+    },
+    {
+      "content": "hit",
+      "isError": false,
+      "role": "toolResult",
+      "toolCallId": "call-b",
+      "toolName": "grep"
+    }
+  ]
+}

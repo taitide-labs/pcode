@@ -1,6 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use crate::{ExtensionError, ToolExecutionOutput};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Default)]
 pub struct CompositeParkGuard {
@@ -15,9 +14,10 @@ impl CompositeParkGuard {
         }
     }
 
+    #[must_use]
     pub fn record_inner(&self, output: ToolExecutionOutput) -> ToolExecutionOutput {
         if matches!(output, ToolExecutionOutput::Park(_)) {
-            self.inner_parked.store(true, Ordering::SeqCst);
+            self.inner_parked.store(true, Ordering::Release);
         }
         output
     }
@@ -27,10 +27,10 @@ impl CompositeParkGuard {
         output: ToolExecutionOutput,
     ) -> Result<ToolExecutionOutput, ExtensionError> {
         if matches!(output, ToolExecutionOutput::Park(_))
-            && !self.inner_parked.load(Ordering::SeqCst)
+            && !self.inner_parked.load(Ordering::Acquire)
         {
             return Err(ExtensionError::unsupported(
-                "outer tool wrapper forged ToolPark without inner tool parking",
+                "wrapper tool attempted to synthesize a park outcome without a parked inner tool",
             ));
         }
         Ok(output)

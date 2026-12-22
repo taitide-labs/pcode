@@ -1,22 +1,57 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 
 use crate::DeltaError;
 
 pub const RESERVED_SEGMENTS: [&str; 3] = ["__proto__", "constructor", "prototype"];
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct PathKey(String);
+
+impl PathKey {
+    pub fn try_new(name: impl Into<String>) -> Result<Self, DeltaError> {
+        let key = name.into();
+        if RESERVED_SEGMENTS.contains(&key.as_str()) {
+            return Err(DeltaError::UnsafePathSegment { segment: key });
+        }
+        Ok(Self(key))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for PathKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PathKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PathKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Segment {
-    Key(String),
+    Key(PathKey),
     Index(usize),
 }
 
 impl Segment {
     pub fn key(name: impl Into<String>) -> Result<Self, DeltaError> {
-        let key = name.into();
-        if RESERVED_SEGMENTS.contains(&key.as_str()) {
-            return Err(DeltaError::UnsafePathSegment { segment: key });
-        }
-        Ok(Self::Key(key))
+        Ok(Self::Key(PathKey::try_new(name)?))
     }
 
     #[must_use]
@@ -28,8 +63,11 @@ impl Segment {
 impl Serialize for Segment {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Key(key) => serializer.serialize_str(key),
-            Self::Index(index) => serializer.serialize_u64(*index as u64),
+            Self::Key(key) => serializer.serialize_str(key.as_str()),
+            Self::Index(index) => {
+                let idx = u64::try_from(*index).map_err(serde::ser::Error::custom)?;
+                serializer.serialize_u64(idx)
+            }
         }
     }
 }

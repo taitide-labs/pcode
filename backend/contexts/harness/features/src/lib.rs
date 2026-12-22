@@ -1,18 +1,16 @@
-pub mod cleanup;
+pub mod automations;
 pub mod commands;
-pub mod doc_ops;
-pub mod ports;
 pub mod queries;
-pub mod registry;
-pub mod scheduler;
-pub mod task_runtime;
-pub mod tasks;
+pub mod shared;
+pub mod streams;
 
-pub use ports::{
-    DeferredPollOutcome, ModelProvider, ModelProviderError, ModelRequest, ModelResponse,
-    ModelStreamSink, ModelUsage,
+pub use automations::{
+    CompactionExtensionPort, CompactionModelPort, CompactionTaskHandler, GenerationExtensionPort,
+    GenerationModelPort, GenerationTaskHandler, ToolExtensionPort, ToolTaskHandler,
 };
-pub use registry::{ExtensionRegistry, ResolvedAgent};
-pub use scheduler::{AbortTaskResult, OnWakeFn, SchedulerOptions, TaskScheduler};
-pub use task_runtime::{TaskHandler, TaskRegistry, TaskRuntime};
-pub use tasks::{CompactionTaskHandler, GenerationTaskHandler, ToolTaskHandler};
+pub use shared::cleanup::{cleanup_scheduler_terminal, is_tool_abandon_exempt};
+pub use shared::doc_ops;
+pub use shared::model_types::{
+    DeferredPollOutcome, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink,
+    ModelUsage, ResolvedAgent, ToolContextOptions,
+};

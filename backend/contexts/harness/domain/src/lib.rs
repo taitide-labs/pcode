@@ -6,12 +6,12 @@ mod error;
 mod inbox;
 mod live;
 mod messages;
+mod primitives;
 mod prompt;
-mod task_graph;
 
 pub use checkpoints::{
     CompactionCheckpoint, CompactionTaskInput, GenerationCheckpoint, GenerationTaskResult,
-    ToolCheckpoint, ToolTaskInput, ToolTaskResult,
+    PrepareTrigger, ToolCheckpoint, ToolTaskInput, ToolTaskResult,
 };
 pub use compaction::{
     CompactionSelection, estimate_context_tokens, estimate_message_tokens, messages_before_cut,
@@ -27,18 +27,21 @@ pub use docs::{
 };
 pub use error::HarnessError;
 pub use inbox::{
-    BoundaryKind, BoundarySelection, InboxState, decode_entry_draft, encode_entry_draft,
-    has_queued_reset, is_display_only_write, is_stale_head_write, select_boundary,
-    withdraw_on_abort,
+    BoundaryKind, BoundarySelection, ConversationActivity, InboxState, InputAdmissionDecision,
+    QueuedInputMode, WriteAdmissionDecision, decide_input_admission, decide_write_admission,
+    decode_entry_draft, encode_entry_draft, has_queued_reset, is_display_only_write,
+    is_stale_head_write, select_boundary, withdraw_on_abort,
 };
 pub use live::{
     CompactionFailure, CompactionRetry, CompactionStatus, LiveGenerationMessage, LiveState,
-    ProviderState, RunFailure, RunState, ToolSlot, ToolSlotStatus, UsageCounters, UsageState,
+    ProviderState, RunFailure, RunStage, RunState, ToolSlot, ToolSlotStatus, UsageCounters,
+    UsageState,
 };
-pub use messages::{AssistantStopReason, ModelMessage, ModelToolCall};
+pub use messages::{
+    AssistantStopReason, MessageRole, ModelMessage, ModelToolCall, ParsedMessage, ToolCallRef,
+};
+pub use primitives::{
+    BuiltinTaskKind, EntryKind, RequestId, SubmissionKind, UnansweredReason, ValidatedWindow,
+    WriteKind,
+};
 pub use prompt::{PromptDiff, compute_system_prompt_diff};
-pub use task_graph::{
-    SleepWakeup, compute_wake, derive_cascade_marks, derive_fail_fast_marks, detect_wait_cycle,
-    evaluate_sleep_wakeup, evaluate_wait_wakeup, has_live_ordinary_owned_work,
-    ordinary_conversation_live_tasks, ordinary_owned_live_tasks,
-};

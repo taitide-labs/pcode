@@ -13,15 +13,17 @@ members = [
   "client/ui/pages",
   "backend/platform/core",
   "backend/platform/infra",
-  "backend/contexts/harness/session",
+  "backend/platform/durable/core",
+  "backend/platform/durable/engine",
+  "backend/platform/durable/sqlite",
   "backend/contexts/harness/public",
   "backend/contexts/harness/domain",
   "backend/contexts/harness/features",
   "backend/contexts/harness/adapters",
-  "backend/contexts/harness/verify",
   "backend/runtime",
   "backend/transports",
   "apps/app",
+  "benches",
   "e2e/extension-contract",
 ]
 
@@ -52,7 +54,9 @@ pcode-harness-adapters = { path = "backend/contexts/harness/adapters", default-f
 pcode-harness-domain = { path = "backend/contexts/harness/domain", default-features = false }
 pcode-harness-features = { path = "backend/contexts/harness/features", default-features = false }
 pcode-harness-public = { path = "backend/contexts/harness/public", default-features = false }
-pcode-harness-session = { path = "backend/contexts/harness/session", default-features = false }
+pcode-durable-core = { path = "backend/platform/durable/core", default-features = false }
+pcode-durable-engine = { path = "backend/platform/durable/engine", default-features = false }
+pcode-durable-sqlite = { path = "backend/platform/durable/sqlite", default-features = false }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 stateright = { version = "0.31.0", default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
@@ -132,3 +136,8 @@ debug = false
 [profile.release]
 lto = "thin"
 strip = true
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

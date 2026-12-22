@@ -1,14 +1,14 @@
 use pcode_backend_core::{Clock, SimClock};
 use pcode_delta::JsonValue;
+use pcode_durable_core::{
+    ConversationOwnership, SignalSpec, Storage, SubmissionStatus, TaskStatus,
+};
 use pcode_extension_contract_e2e::{
     ApprovalGateExtension, CodingToolsExtension, CompositeMcpExtension, SubagentExtension,
 };
-use pcode_harness_adapters::{FakeModelProvider, Harness};
+use pcode_harness_adapters::{FakeModelProvider, Harness, SqliteStorage};
 use pcode_harness_features::{ModelResponse, ModelUsage};
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle};
-use pcode_harness_session::{
-    ConversationOwnership, MemoryStorage, SignalSpec, Storage, SubmissionStatus, TaskStatus,
-};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -58,7 +58,8 @@ fn tool_turn(call_id: &str, name: &str, args: &JsonValue) -> ModelResponse {
 
 #[tokio::test]
 async fn coding_tools_and_approval_gate_work_end_to_end() {
-    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let storage: Arc<dyn Storage> =
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_000));
     let provider = Arc::new(FakeModelProvider::new());
     let harness = Harness::open(
@@ -139,7 +140,8 @@ async fn coding_tools_and_approval_gate_work_end_to_end() {
 
 #[tokio::test]
 async fn zero_process_subagent_inherits_agent_and_completes_durably() {
-    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let storage: Arc<dyn Storage> =
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(2_000));
     let provider = Arc::new(FakeModelProvider::new());
     let harness = Harness::open(
@@ -187,13 +189,14 @@ async fn zero_process_subagent_inherits_agent_and_completes_durably() {
     assert_eq!(
         reqs.get(1).expect("child request").model,
         "inherited-model",
-        "task-owned child conversation must inherit parent pcode.agent.model"
+        "task-owned child conversation must inherit parent sys.agent.model"
     );
 }
 
 #[tokio::test]
 async fn composite_mcp_hidden_nested_tools_wrap_tool_and_deferred_tool_search_work() {
-    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let storage: Arc<dyn Storage> =
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(3_000));
     let provider = Arc::new(FakeModelProvider::new());
     let harness = Harness::open(
@@ -256,11 +259,11 @@ async fn composite_mcp_hidden_nested_tools_wrap_tool_and_deferred_tool_search_wo
     let entries = harness
         .session()
         .scan_entries(
-            &pcode_harness_session::EntryQuery {
+            &pcode_durable_core::EntryQuery {
                 conversation_id: cid,
                 min_entry_id: None,
                 max_entry_id: None,
-                order: pcode_harness_session::ScanOrder::Ascending,
+                order: pcode_durable_core::ScanOrder::Ascending,
             },
             200,
             None,
