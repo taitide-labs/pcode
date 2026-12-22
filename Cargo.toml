@@ -23,6 +23,7 @@ members = [
   "backend/runtime",
   "backend/transports",
   "apps/app",
+  "benches",
   "e2e/extension-contract",
 ]
 
@@ -135,3 +136,8 @@ debug = false
 [profile.release]
 lto = "thin"
 strip = true
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

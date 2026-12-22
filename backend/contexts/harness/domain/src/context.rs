@@ -1,6 +1,6 @@
 use pcode_delta::JsonValue;
 use pcode_durable_core::{ContextEdit, EntryId, EntryRecord};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::docs::ENTRY_SYSTEM;
 use crate::messages::{MessageRole, ModelMessage, ParsedMessage};
@@ -137,21 +137,31 @@ fn reorder_tool_results(raw: &[TaggedMessage]) -> Vec<TaggedMessage> {
     out
 }
 
-fn entry_ever_carried_system(entry: &EntryRecord, all_range: &[&EntryRecord]) -> bool {
-    if entry.model.as_ref().is_some_and(|msgs| {
-        msgs.iter()
-            .any(|m| ParsedMessage::parse(m).role() == MessageRole::System)
-    }) {
-        return true;
+fn collect_system_replacement_targets(all_range: &[&EntryRecord]) -> BTreeSet<EntryId> {
+    let mut targets = BTreeSet::new();
+    for other in all_range {
+        for edit in &other.edits {
+            if let ContextEdit::Replace { target, messages } = edit
+                && messages
+                    .iter()
+                    .any(|m| ParsedMessage::parse(m).role() == MessageRole::System)
+            {
+                targets.insert(*target);
+            }
+        }
     }
-    all_range.iter().any(|other| {
-        other.edits.iter().any(|edit| match edit {
-            ContextEdit::Replace { target, messages } if *target == entry.id => messages
-                .iter()
-                .any(|m| ParsedMessage::parse(m).role() == MessageRole::System),
-            ContextEdit::Omit { .. } | ContextEdit::Replace { .. } => false,
+    targets
+}
+
+fn entry_ever_carried_system(
+    entry: &EntryRecord,
+    system_replacement_targets: &BTreeSet<EntryId>,
+) -> bool {
+    system_replacement_targets.contains(&entry.id)
+        || entry.model.as_ref().is_some_and(|msgs| {
+            msgs.iter()
+                .any(|m| ParsedMessage::parse(m).role() == MessageRole::System)
         })
-    })
 }
 
 fn find_baseline_system_entry(
@@ -167,11 +177,12 @@ fn find_baseline_system_entry(
             .find(|e| !edits.contains_key(&e.id))
             .map(|e| e.id);
     }
+    let system_replacement_targets = collect_system_replacement_targets(all_range);
     for entry in selected {
         if entry.kind == ENTRY_SYSTEM {
             return (!edits.contains_key(&entry.id)).then_some(entry.id);
         }
-        if entry_ever_carried_system(entry, all_range) {
+        if entry_ever_carried_system(entry, &system_replacement_targets) {
             return None;
         }
     }

@@ -62,74 +62,7 @@ async fn conversation_view_wire_snapshot_matches_sys_protocol() {
             .await
             .expect("build single-turn view");
 
-        assert_json_snapshot!(
-            view_json,
-            @r###"
-    {
-      "before": null,
-      "conversation": {
-        "id": 1,
-        "owner": null,
-        "parent": null
-      },
-      "docs": {
-        "sys.agent": {},
-        "sys.inbox": {
-          "items": []
-        },
-        "sys.live": {
-          "compactions": [],
-          "tools": []
-        },
-        "sys.provider": {
-          "sessionId": "<redacted-uuidv7>"
-        },
-        "sys.usage": {
-          "models": {
-            "default/model": {
-              "calls": 1,
-              "inputTokens": 12,
-              "outputTokens": 6
-            }
-          }
-        }
-      },
-      "entries": [
-        {
-          "byTaskId": null,
-          "conversationId": 1,
-          "data": null,
-          "edits": [],
-          "head": null,
-          "id": 8,
-          "kind": "sys.user",
-          "model": [
-            {
-              "content": "ping",
-              "role": "user"
-            }
-          ]
-        },
-        {
-          "byTaskId": 9,
-          "conversationId": 1,
-          "data": null,
-          "edits": [],
-          "head": null,
-          "id": 10,
-          "kind": "sys.assistant",
-          "model": [
-            {
-              "content": "Hello from durable harness.",
-              "role": "assistant",
-              "stopReason": "stop"
-            }
-          ]
-        }
-      ]
-    }
-    "###
-        );
+        assert_json_snapshot!("conversation_view_single_turn_wire", view_json);
         (env, cid)
     })
     .await;
@@ -170,33 +103,11 @@ async fn task_graph_wire_snapshot_exposes_blocked_reason_and_state() {
             .expect("serialize task graph");
 
         assert_json_snapshot!(
+            "task_graph_blocked_missing_task_wire",
             json!({
                 "blockedTaskId": blocked_tid.get(),
                 "taskGraph": graph_json,
-            }),
-            @r###"
-    {
-      "blockedTaskId": 7,
-      "taskGraph": {
-        "tasks": {
-          "7": {
-            "abortRequested": false,
-            "background": true,
-            "blocked": "missing_task",
-            "conversationId": 1,
-            "conversations": [],
-            "id": 7,
-            "kind": "ext.uninstalled",
-            "owner": null,
-            "state": {
-              "phase": "init",
-              "status": "pending"
-            }
-          }
-        }
-      }
-    }
-    "###
+            })
         );
         (env, cid)
     })

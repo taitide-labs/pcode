@@ -43,6 +43,10 @@ run = "hk check --all -q -n"
 description = "Run tests via nextest; supports -p <crate>, <filter>, or -E <expr> (full suite is also in check)"
 run = "cargo nextest run --locked --no-tests=pass --cargo-quiet --status-level=slow --final-status-level=slow --show-progress=none"
 
+[tasks.bench]
+description = "Run workspace performance benchmarks via divan"
+run = "cargo bench -p pcode-benches --locked"
+
 [tasks.mutants]
 description = "Run mutation testing (pass e.g. -p <crate>, -f <file>, or --in-diff <file>)"
 tools = { "cargo:cargo-mutants" = "27.1.0" }
