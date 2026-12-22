@@ -47,6 +47,15 @@ run = "cargo nextest run --locked --no-tests=pass --cargo-quiet --status-level=s
 description = "Run workspace performance benchmarks via divan"
 run = "cargo bench -p pcode-benches --locked"
 
+[tasks.kani]
+description = "Run Kani bounded verification proofs across core crates"
+run = [
+  "cargo kani -p pcode-backend-core --output-format terse",
+  "cargo kani -p pcode-contracts-core --output-format terse",
+  "cargo kani -p pcode-delta --output-format terse",
+  "cargo kani -p pcode-durable-core --output-format terse",
+]
+
 [tasks.mutants]
 description = "Run mutation testing (pass e.g. -p <crate>, -f <file>, or --in-diff <file>)"
 tools = { "cargo:cargo-mutants" = "27.1.0" }

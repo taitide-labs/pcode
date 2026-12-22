@@ -111,6 +111,26 @@ jobs:
             --build-timeout 180 \
             --shard "${SHARD}/10" \
             --no-times
+      - name: Write shard summary
+        if: always()
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          out="target/mutants/mutants.out"
+          if [ -d "$out" ]; then
+            caught=$(wc -l < "$out/caught.txt" 2>/dev/null || echo 0)
+            missed=$(wc -l < "$out/missed.txt" 2>/dev/null || echo 0)
+            timeout=$(wc -l < "$out/timeout.txt" 2>/dev/null || echo 0)
+            unviable=$(wc -l < "$out/unviable.txt" 2>/dev/null || echo 0)
+            {
+              echo "### Mutants Shard ${SHARD}/10"
+              echo "- Caught: ${caught}"
+              echo "- Missed: ${missed}"
+              echo "- Timeout: ${timeout}"
+              echo "- Unviable: ${unviable}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload mutation results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -164,12 +184,7 @@ jobs:
           cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
       - name: Run Kani proofs
-        run: |
-          set -euo pipefail
-          cargo kani -p pcode-backend-core
-          cargo kani -p pcode-contracts-core
-          cargo kani -p pcode-delta
-          cargo kani -p pcode-durable-core
+        run: mise run kani
 
   codeql:
     name: CodeQL Deep Scan

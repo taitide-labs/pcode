@@ -6,9 +6,10 @@ output = "target/mutants"
 minimum_test_timeout = 10
 timeout_multiplier = 3.0
 build_timeout_multiplier = 3.0
-exclude_re = ["<impl .*Debug for .*>::fmt"]
+exclude_re = ["<impl .*Debug for .*>::fmt", "kani_proofs::"]
 exclude_globs = [
-  "backend/contexts/harness/verify/**",
+  "**/kani_proofs.rs",
+  "benches/**",
   "e2e/**",
   "**/tests/**",
   "**/tests.rs",

@@ -39,6 +39,8 @@ mod kani_proofs {
 
     #[kani::proof]
     fn max_pending_ops_is_positive() {
-        const { assert!(MAX_PENDING_OPS > 0) };
+        const {
+            assert!(MAX_PENDING_OPS > 0);
+        }
     }
 }
