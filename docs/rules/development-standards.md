@@ -2,15 +2,16 @@
 
 ## 信任倒金字塔
 
-设计阶段、修复缺陷或发现约束需要反复提醒时，按确定性从高到低依次选用防御层：
+设计阶段、修复缺陷或发现约束需要反复纠偏时，将防御左移，按确定性从高到低依次选用防御层，持续压缩人工审查面积：
 
-1. Codebase：通过 Domain Modeling Made Functional、VSA、CQRS、FSD 与 Cargo crate 边界，把非法状态与依赖方向编码进类型和目录结构，在编译期拦截误用。
-2. Static Analysis：类型与依赖边界之外的约束，下沉到 Clippy 与 ast-grep，并在诊断信息里写明修复方向。
-3. Verification：按 Testing Trophy 编写验收与回归验证，覆盖状态流、契约与跨平台视觉结果。
-4. Prose：仅在前三层都无法确定性拦截时，写入 AGENTS.md、docs/rules/ 或 Skill。
+1. Codebase：通过 Domain Modeling Made Functional、VSA、CQRS、FSD 与 Cargo Crate 边界，把非法状态与依赖方向编码进类型和目录结构，在编译期拦截误用。
+2. Static Analysis：类型与依赖边界之外的约束，下沉到 rustc、Clippy、ast-grep、cargo-shear 与 cargo-deny，并在诊断信息中写明根因修复方向。
+3. Verification：按 Testing Trophy 叠加黑盒契约测试、属性与快照测试、变异测试、确定性仿真与形式化模型检验，覆盖状态流、崩溃边界与跨平台结果。
+4. Prose：仅在前三层都无法确定性拦截、且需要工程判断时，写入精炼的 AGENTS.md、设计文档或 Skill。
+5. Human Review：聚焦设计意图、架构边界与验证产物。
 
-保持仓库中只存在符合上述规范的实现，及时消除临时凑合、反模式与死代码，避免后续 Agent 照抄。
+## 工程守则
 
-## 规则豁免
-
-- 当存在充分理由需要绕过某条 lint 或 ast-grep 规则时，在最小作用域内显式豁免，写明原因并补充对应验证。
+- 优先修复根因；若实现阶段被迫在不同调用点重复打补丁或引入逃生舱，推翻局部抽象重设计。
+- 保持文档、模型与代码单一真相源同步，及时清除反模式、过期文档与死代码。
+- 确有充分理由需要绕过某条 Lint 或静态规则时，在最小作用域内使用带原因的 `#[expect(..., reason = "...")]` 或配置豁免，并补充对应验证。
