@@ -1,8 +1,9 @@
+use crate::upstreams::ModelProvider;
 use pcode_durable_core::BoxFuture;
 use pcode_harness_domain::AssistantStopReason;
 use pcode_harness_features::{
-    DeferredPollOutcome, ModelProvider, ModelProviderError, ModelRequest, ModelResponse,
-    ModelStreamSink, ModelUsage,
+    DeferredPollOutcome, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink,
+    ModelUsage,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

@@ -1,4 +1,7 @@
 mod hooks;
+mod types;
+
+pub use types::{GenerationExtensionPort, GenerationModelPort};
 mod prepare;
 mod request;
 mod settle;
@@ -19,14 +22,13 @@ use pcode_durable_engine::{TaskHandler, TaskRuntime};
 use std::sync::Arc;
 
 use crate::doc_ops::{convert_partial_stream_in_tx, read_candidate_doc_typed, write_doc_diff};
-use crate::{ExtensionHost, ModelProvider};
 
 use self::settle::settle_run_inputs_in_tx;
 
 pub struct GenerationTaskHandler {
     pub(super) session: Session,
-    pub(super) provider: Arc<dyn ModelProvider>,
-    pub(super) extensions: Arc<dyn ExtensionHost>,
+    pub(super) provider: Arc<dyn GenerationModelPort>,
+    pub(super) extensions: Arc<dyn GenerationExtensionPort>,
     pub(super) settings: HarnessSettings,
 }
 
@@ -42,8 +44,8 @@ impl GenerationTaskHandler {
     #[must_use]
     pub fn new(
         session: Session,
-        provider: Arc<dyn ModelProvider>,
-        extensions: Arc<dyn ExtensionHost>,
+        provider: Arc<dyn GenerationModelPort>,
+        extensions: Arc<dyn GenerationExtensionPort>,
         settings: HarnessSettings,
     ) -> Self {
         Self {

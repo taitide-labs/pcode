@@ -1,4 +1,5 @@
 use crate::upstreams::ExtensionRegistry;
+use crate::upstreams::model::{ModelPortAdapter, ModelProvider};
 use pcode_backend_core::Clock;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
@@ -12,7 +13,8 @@ use pcode_harness_domain::{
     BuiltinTaskKind, DerivedContext, HarnessError, ToolCheckpoint, UsageState,
 };
 use pcode_harness_features::{
-    CompactionTaskHandler, ExtensionHost, GenerationTaskHandler, ModelProvider, ToolTaskHandler,
+    CompactionExtensionPort, CompactionModelPort, CompactionTaskHandler, GenerationExtensionPort,
+    GenerationModelPort, GenerationTaskHandler, ToolExtensionPort, ToolTaskHandler,
     cleanup_scheduler_terminal, commands, is_tool_abandon_exempt, queries, streams,
 };
 use pcode_harness_public::{
@@ -97,23 +99,29 @@ impl Harness {
         let task_registry = TaskRegistry::new();
         let extensions =
             ExtensionRegistry::new(session.clone(), task_registry.clone(), settings.clone());
-        let extension_host: Arc<dyn ExtensionHost> = Arc::new(extensions.clone());
+        let model_adapter = Arc::new(ModelPortAdapter::new(provider));
+        let gen_model: Arc<dyn GenerationModelPort> =
+            Arc::<ModelPortAdapter>::clone(&model_adapter);
+        let comp_model: Arc<dyn CompactionModelPort> = model_adapter;
+        let gen_ext: Arc<dyn GenerationExtensionPort> = Arc::new(extensions.clone());
+        let tool_ext: Arc<dyn ToolExtensionPort> = Arc::new(extensions.clone());
+        let comp_ext: Arc<dyn CompactionExtensionPort> = Arc::new(extensions.clone());
 
         task_registry.register(Arc::new(GenerationTaskHandler::new(
             session.clone(),
-            Arc::clone(&provider),
-            Arc::clone(&extension_host),
+            gen_model,
+            gen_ext,
             settings.clone(),
         )));
         task_registry.register(Arc::new(ToolTaskHandler::new(
             session.clone(),
-            Arc::clone(&extension_host),
+            tool_ext,
             settings.clone(),
         )));
         task_registry.register(Arc::new(CompactionTaskHandler::new(
             session.clone(),
-            provider,
-            extension_host,
+            comp_model,
+            comp_ext,
             settings.clone(),
         )));
 

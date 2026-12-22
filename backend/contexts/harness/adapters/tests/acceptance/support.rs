@@ -6,11 +6,13 @@
 use pcode_backend_core::SimClock;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    ConversationId, Storage, SubmissionStatus, TaskStatus, detect_wait_cycle,
+    ConversationId, DocumentAddress, DocumentScopeKey, EntryQuery, EntryRecord, ScanOrder, Storage,
+    SubmissionStatus, TaskRecord, TaskStatus, detect_wait_cycle,
 };
 use pcode_harness_adapters::{FakeModelProvider, Harness, SqliteStorage};
 use pcode_harness_domain::{
-    AssistantStopReason, DOC_INBOX, DOC_LIVE, InboxState, LiveState, ModelToolCall, ParsedMessage,
+    AssistantStopReason, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, InboxState, LiveState, ModelToolCall,
+    ParsedMessage, ProviderState,
 };
 use pcode_harness_features::{ModelResponse, ModelUsage};
 use pcode_harness_public::{
@@ -36,6 +38,19 @@ impl TestEnv {
         let env = open_sqlite_env(settings);
         let (env, cid) = body(env).await;
         assert_harness_invariants(&env.harness, cid).await;
+    }
+
+    pub(crate) async fn run_multi_scenario<Fut>(
+        settings: HarnessSettings,
+        body: impl FnOnce(Self) -> Fut,
+    ) where
+        Fut: Future<Output = (Self, Vec<ConversationId>)>,
+    {
+        let env = open_sqlite_env(settings);
+        let (env, cids) = body(env).await;
+        for cid in cids {
+            assert_harness_invariants(&env.harness, cid).await;
+        }
     }
 }
 
@@ -264,4 +279,52 @@ pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: Conversati
     assert_global_ids_and_acyclic_graph(harness, &view).await;
     assert_live_and_inbox_consistency(harness, &view).await;
     assert_derived_context_integrity(harness, cid).await;
+}
+
+pub(crate) fn single_tool_turn(call_id: &str, name: &str, args: &JsonValue) -> ModelResponse {
+    tool_response(vec![ModelToolCall {
+        id: call_id.to_owned(),
+        name: name.to_owned(),
+        arguments: args.as_object().cloned().unwrap_or_default(),
+    }])
+}
+
+pub(crate) async fn all_tasks(harness: &Harness) -> Vec<TaskRecord> {
+    harness
+        .session()
+        .scan_all_tasks()
+        .await
+        .expect("scan tasks")
+}
+
+pub(crate) async fn all_entries(harness: &Harness, cid: ConversationId) -> Vec<EntryRecord> {
+    harness
+        .session()
+        .scan_entries(
+            &EntryQuery {
+                conversation_id: cid,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: ScanOrder::Ascending,
+            },
+            500,
+            None,
+        )
+        .await
+        .expect("scan entries")
+        .items
+}
+
+pub(crate) async fn read_provider_state(harness: &Harness, cid: ConversationId) -> ProviderState {
+    let doc = harness
+        .session()
+        .snapshot_doc(&DocumentAddress {
+            kind: DOC_PROVIDER.to_owned(),
+            scope: DocumentScopeKey::Conversation(cid),
+            key: None,
+        })
+        .await
+        .expect("read provider doc")
+        .expect("provider doc exists");
+    serde_json::from_value(JsonValue::Object((*doc).clone())).expect("decode provider state")
 }

@@ -7,7 +7,7 @@ use pcode_durable_core::{
     AbortReason, ConversationId, ConversationOwner, ConversationRecord, JoinPolicy, SignalKey,
     SignalMemoEntry, TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord,
     TaskStatus, WakeReason, compute_wake, derive_cascade_marks, evaluate_sleep_wakeup,
-    has_live_ordinary_owned_work,
+    has_live_ordinary_owned_work, ordinary_conversation_live_tasks, ordinary_owned_live_tasks,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -276,6 +276,190 @@ fn stateright_verifies_production_ownership_tree_cascade_and_completing_hold() {
         .spawn_bfs()
         .join()
         .assert_properties();
+}
+
+#[test]
+fn compute_wake_respects_completing_and_abort_requested_owned_work_barriers() {
+    let convs = vec![ConversationRecord {
+        id: cid(1),
+        parent: None,
+        owner: None,
+    }];
+
+    let parent_completing = make_task(1, 1, None, false, TaskStatus::Completing, AbortMark::None);
+    let bg_child = make_task(2, 1, Some(1), true, TaskStatus::Sleeping, AbortMark::None);
+    assert!(!has_live_ordinary_owned_work(
+        tid(1),
+        &[parent_completing.clone(), bg_child.clone()],
+        &convs
+    ));
+    assert_eq!(
+        ordinary_owned_live_tasks(
+            tid(1),
+            &[parent_completing.clone(), bg_child.clone()],
+            &convs
+        ),
+        Vec::<TaskId>::new()
+    );
+    assert_eq!(
+        ordinary_conversation_live_tasks(
+            cid(1),
+            true,
+            &[parent_completing.clone(), bg_child.clone()],
+            &convs
+        ),
+        vec![tid(1), tid(2)]
+    );
+    let w_bg = compute_wake(
+        &[parent_completing.clone(), bg_child],
+        &convs,
+        &BTreeSet::new(),
+        0,
+        false,
+    );
+    assert!(w_bg.active);
+
+    let ord_child = make_task(3, 1, Some(1), false, TaskStatus::Sleeping, AbortMark::None);
+    assert!(has_live_ordinary_owned_work(
+        tid(1),
+        &[parent_completing.clone(), ord_child.clone()],
+        &convs
+    ));
+    let w_wait = compute_wake(
+        &[parent_completing, ord_child.clone()],
+        &convs,
+        &BTreeSet::new(),
+        0,
+        false,
+    );
+    assert!(!w_wait.active);
+    assert_eq!(w_wait.at, Some(1_000));
+
+    let parent_aborted = make_task(1, 1, None, false, TaskStatus::Sleeping, AbortMark::User);
+    let w_abort_ready = compute_wake(
+        std::slice::from_ref(&parent_aborted),
+        &convs,
+        &BTreeSet::new(),
+        0,
+        false,
+    );
+    assert!(w_abort_ready.active);
+
+    let w_abort_blocked = compute_wake(
+        &[parent_aborted, ord_child],
+        &convs,
+        &BTreeSet::new(),
+        0,
+        false,
+    );
+    assert!(!w_abort_blocked.active);
+}
+
+#[test]
+fn cascade_marks_enforces_nearest_depth_restart_upgrade_and_background_isolation() {
+    let convs = vec![
+        ConversationRecord {
+            id: cid(1),
+            parent: None,
+            owner: None,
+        },
+        ConversationRecord {
+            id: cid(2),
+            parent: None,
+            owner: Some(ConversationOwner {
+                conversation_id: cid(1),
+                task_id: tid(1),
+            }),
+        },
+    ];
+
+    let root_user = make_task(1, 1, None, false, TaskStatus::Running, AbortMark::User);
+    let mid_restart = make_task(
+        2,
+        1,
+        Some(1),
+        false,
+        TaskStatus::Running,
+        AbortMark::Restart,
+    );
+    let leaf_clean = make_task(3, 1, Some(2), false, TaskStatus::Running, AbortMark::None);
+    let direct_bg = make_task(4, 1, Some(1), true, TaskStatus::Running, AbortMark::None);
+    let conv_bg = make_task(5, 2, None, true, TaskStatus::Running, AbortMark::None);
+    let completing_child = make_task(
+        6,
+        1,
+        Some(1),
+        false,
+        TaskStatus::Completing,
+        AbortMark::None,
+    );
+    let conv_ord = make_task(7, 2, None, false, TaskStatus::Running, AbortMark::None);
+
+    let marks_a = derive_cascade_marks(
+        &[
+            root_user.clone(),
+            mid_restart.clone(),
+            leaf_clean.clone(),
+            direct_bg.clone(),
+            conv_bg.clone(),
+            completing_child.clone(),
+            conv_ord.clone(),
+        ],
+        &convs,
+    );
+    assert_eq!(
+        marks_a,
+        vec![
+            (tid(2), None),
+            (tid(3), Some(AbortReason::Restart)),
+            (tid(7), None),
+        ]
+    );
+
+    let marks_b = derive_cascade_marks(
+        &[
+            mid_restart,
+            root_user.clone(),
+            leaf_clean,
+            direct_bg,
+            conv_bg,
+            completing_child,
+            conv_ord,
+        ],
+        &convs,
+    );
+    assert_eq!(
+        marks_b,
+        vec![
+            (tid(2), None),
+            (tid(3), Some(AbortReason::Restart)),
+            (tid(7), None),
+        ]
+    );
+
+    let child_user = make_task(2, 1, Some(1), false, TaskStatus::Running, AbortMark::User);
+    let child_restart = make_task(
+        3,
+        1,
+        Some(1),
+        false,
+        TaskStatus::Running,
+        AbortMark::Restart,
+    );
+    let marks_c = derive_cascade_marks(&[root_user, child_user, child_restart], &convs);
+    assert_eq!(marks_c, vec![(tid(3), None)]);
+
+    let root_restart = make_task(1, 1, None, false, TaskStatus::Running, AbortMark::Restart);
+    let child_already_restart = make_task(
+        2,
+        1,
+        Some(1),
+        false,
+        TaskStatus::Running,
+        AbortMark::Restart,
+    );
+    let marks_d = derive_cascade_marks(&[root_restart, child_already_restart], &convs);
+    assert_eq!(marks_d, Vec::<(TaskId, Option<AbortReason>)>::new());
 }
 
 proptest! {

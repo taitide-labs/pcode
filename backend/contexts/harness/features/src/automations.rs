@@ -1,7 +1,12 @@
-mod compaction;
-mod generation;
-mod tool_call;
+pub mod compaction;
+pub mod generation;
+pub mod model_types;
+pub mod tool_call;
 
-pub use compaction::CompactionTaskHandler;
-pub use generation::GenerationTaskHandler;
-pub use tool_call::ToolTaskHandler;
+pub use compaction::{CompactionExtensionPort, CompactionModelPort, CompactionTaskHandler};
+pub use generation::{GenerationExtensionPort, GenerationModelPort, GenerationTaskHandler};
+pub use model_types::{
+    DeferredPollOutcome, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink,
+    ModelUsage, ResolvedAgent, ToolContextOptions,
+};
+pub use tool_call::{ToolExtensionPort, ToolTaskHandler};

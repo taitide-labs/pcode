@@ -1,3 +1,7 @@
+mod types;
+
+pub use types::{CompactionExtensionPort, CompactionModelPort};
+
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
     BoxFuture, CommitOptions, ConversationId, EntryDraft, EntryHead, EntryId, NextTaskState,
@@ -23,7 +27,7 @@ use crate::doc_ops::{
     load_visible_entries, mutate_doc_in_tx, read_candidate_live_and_inbox, read_doc_typed,
     record_model_usage_in_tx, write_doc_diff,
 };
-use crate::{ExtensionHost, ModelProvider, ModelProviderError, ModelRequest, ToolContextOptions};
+use crate::{ModelProviderError, ModelRequest};
 
 struct CompactionRetryRequest {
     tail: EntryId,
@@ -34,8 +38,8 @@ struct CompactionRetryRequest {
 
 pub struct CompactionTaskHandler {
     session: Session,
-    provider: Arc<dyn ModelProvider>,
-    extensions: Arc<dyn ExtensionHost>,
+    provider: Arc<dyn CompactionModelPort>,
+    extensions: Arc<dyn CompactionExtensionPort>,
     settings: HarnessSettings,
 }
 
@@ -55,8 +59,8 @@ impl CompactionTaskHandler {
     #[must_use]
     pub fn new(
         session: Session,
-        provider: Arc<dyn ModelProvider>,
-        extensions: Arc<dyn ExtensionHost>,
+        provider: Arc<dyn CompactionModelPort>,
+        extensions: Arc<dyn CompactionExtensionPort>,
         settings: HarnessSettings,
     ) -> Self {
         Self {
@@ -265,9 +269,7 @@ impl CompactionTaskHandler {
         };
 
         let resolved = self.extensions.resolve_agent(&agent);
-        let hook_ctx = self
-            .extensions
-            .tool_context(runtime, ToolContextOptions::default());
+        let hook_ctx = self.extensions.hook_context(runtime);
         let hook_in = BeforeCompactInput {
             conversation_id: cid,
             reason: input.reason.as_str().to_owned(),

@@ -344,7 +344,7 @@ pub fn derive_cascade_marks(
             }
             match best.get_mut(&child_id) {
                 Some((best_depth, best_reason)) => {
-                    if depth < *best_depth || (depth == *best_depth && intent_reason.is_none()) {
+                    if depth < *best_depth {
                         *best_depth = depth;
                         *best_reason = intent_reason;
                     }
@@ -544,9 +544,7 @@ pub fn compute_wake(
             TaskEnvelopeState::Sleeping { until, .. } => {
                 if evaluate_sleep_wakeup(&env, now_ms).is_some() {
                     active = true;
-                } else if let Some(deadline) = until
-                    && *deadline > now_ms
-                {
+                } else if let Some(deadline) = until {
                     earliest_at = Some(earliest_at.map_or(*deadline, |cur| cur.min(*deadline)));
                 }
             }

@@ -1,0 +1,8 @@
+id: backend-features-no-central-ports
+language: rust
+severity: error
+message: "禁止在 features 根层定义集中式胖 ports.rs；Outbound Port Trait 必须按消费方最小需求定义在所属切片的 types.rs"
+files:
+  - "backend/contexts/*/features/src/ports.rs"
+rule:
+  kind: trait_item

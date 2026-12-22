@@ -11,8 +11,8 @@ use pcode_harness_domain::{
     AssistantStopReason, BoundaryKind, ConversationActivity, EntryKind, InboxState,
     InputAdmissionDecision, MessageRole, ModelMessage, ModelToolCall, ParsedMessage,
     QueuedInputMode, RequestId, ValidatedWindow, WriteAdmissionDecision, WriteKind,
-    decide_input_admission, decide_write_admission, derive_context, encode_entry_draft,
-    select_boundary, select_compaction_range, withdraw_on_abort,
+    decide_input_admission, decide_write_admission, decode_entry_draft, derive_context,
+    encode_entry_draft, select_boundary, select_compaction_range, withdraw_on_abort,
 };
 use pcode_harness_public::{
     ConversationWindow, InboxItem, OnAbortPolicy, QueueMode, WhenBusy, WhenIdle,
@@ -655,4 +655,39 @@ proptest! {
             );
         }
     }
+}
+
+#[test]
+fn entry_draft_wire_roundtrip_distinguishes_self_entry_id_and_unknown_head() {
+    let self_draft = EntryDraft {
+        kind: "sys.reset".to_owned(),
+        model: None,
+        data: None,
+        head: Some(EntryHead::SelfEntry),
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    let encoded_self = encode_entry_draft(&self_draft);
+    assert_eq!(
+        decode_entry_draft(&encoded_self).and_then(|d| d.head),
+        Some(EntryHead::SelfEntry)
+    );
+
+    let entry_draft = EntryDraft {
+        head: Some(EntryHead::Entry(eid(42))),
+        ..self_draft
+    };
+    let encoded_entry = encode_entry_draft(&entry_draft);
+    assert_eq!(
+        decode_entry_draft(&encoded_entry).and_then(|d| d.head),
+        Some(EntryHead::Entry(eid(42)))
+    );
+
+    let mut invalid_head = encoded_self;
+    invalid_head.insert("head".to_owned(), JsonValue::String("not-self".to_owned()));
+    assert_eq!(
+        decode_entry_draft(&invalid_head).and_then(|d| d.head),
+        None,
+        "non-'self' string head must not decode as SelfEntry"
+    );
 }

@@ -2406,7 +2406,6 @@ dependencies = [
  "pcode-extension",
  "pcode-harness-adapters",
  "pcode-harness-domain",
- "pcode-harness-features",
  "pcode-harness-public",
 ]
 

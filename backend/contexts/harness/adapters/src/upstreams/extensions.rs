@@ -16,7 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use self::hook_ctx::ScopedTaskContext;
-use pcode_harness_features::{ExtensionHost, ResolvedAgent, ToolContextOptions};
+use pcode_extension::HookContext;
+use pcode_harness_features::{
+    CompactionExtensionPort, GenerationExtensionPort, ResolvedAgent, ToolContextOptions,
+    ToolExtensionPort,
+};
 
 struct ExtensionTaskAdapter {
     inner: Arc<dyn ExtensionTaskHandler>,
@@ -387,7 +391,28 @@ fn apply_section_wrappers(
     out
 }
 
-impl ExtensionHost for ExtensionRegistry {
+impl ExtensionRegistry {
+    fn build_tool_context<'a>(
+        &self,
+        runtime: &'a TaskRuntime,
+        options: ToolContextOptions,
+    ) -> ScopedTaskContext<'a> {
+        let mut ctx = ScopedTaskContext::new(
+            self.session.clone(),
+            self.settings.clone(),
+            runtime,
+            options.call_id,
+            options.wake,
+            options.checkpoint,
+        );
+        if options.allow_nested_tools {
+            ctx = ctx.with_extensions(self.clone(), options.caller_is_unsafe);
+        }
+        ctx
+    }
+}
+
+impl GenerationExtensionPort for ExtensionRegistry {
     fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
         Self::resolve_agent(self, agent)
     }
@@ -401,17 +426,30 @@ impl ExtensionHost for ExtensionRegistry {
         runtime: &'a TaskRuntime,
         options: ToolContextOptions,
     ) -> Box<dyn ToolExecutionContext + 'a> {
-        let mut ctx = ScopedTaskContext::new(
-            self.session.clone(),
-            self.settings.clone(),
-            runtime,
-            options.call_id,
-            options.wake,
-            options.checkpoint,
-        );
-        if options.allow_nested_tools {
-            ctx = ctx.with_extensions(self.clone(), options.caller_is_unsafe);
-        }
-        Box::new(ctx)
+        Box::new(self.build_tool_context(runtime, options))
+    }
+}
+
+impl CompactionExtensionPort for ExtensionRegistry {
+    fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
+        Self::resolve_agent(self, agent)
+    }
+
+    fn hook_context<'a>(&self, runtime: &'a TaskRuntime) -> Box<dyn HookContext + 'a> {
+        Box::new(self.build_tool_context(runtime, ToolContextOptions::default()))
+    }
+}
+
+impl ToolExtensionPort for ExtensionRegistry {
+    fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
+        Self::resolve_agent(self, agent)
+    }
+
+    fn tool_context<'a>(
+        &self,
+        runtime: &'a TaskRuntime,
+        options: ToolContextOptions,
+    ) -> Box<dyn ToolExecutionContext + 'a> {
+        Box::new(self.build_tool_context(runtime, options))
     }
 }

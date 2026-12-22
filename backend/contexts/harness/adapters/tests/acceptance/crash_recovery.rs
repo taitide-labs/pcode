@@ -8,8 +8,7 @@ use pcode_durable_engine::{
     TaskOwnership,
 };
 use pcode_harness_adapters::SqliteStorage;
-use pcode_harness_adapters::{FakeModelProvider, Harness};
-use pcode_harness_features::ModelProvider;
+use pcode_harness_adapters::{FakeModelProvider, Harness, ModelProvider};
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, WhenBusy};
 use serde_json::json;
 use std::sync::Arc;

@@ -1,5 +1,8 @@
 mod execute;
 mod gate;
+mod types;
+
+pub use types::ToolExtensionPort;
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
@@ -14,8 +17,8 @@ use pcode_harness_public::{AgentState, HarnessSettings};
 use pcode_durable_engine::{TaskHandler, TaskRuntime};
 use std::sync::Arc;
 
+use crate::ToolContextOptions;
 use crate::doc_ops::read_doc_typed;
-use crate::{ExtensionHost, ToolContextOptions};
 
 use self::execute::{
     CommittedToolIntent, ToolResultPayload, ToolTaskSettlement, commit_tool_result,
@@ -25,7 +28,7 @@ use self::gate::{GateEvaluation, evaluate_before_tool_gates};
 
 pub struct ToolTaskHandler {
     pub(super) session: Session,
-    pub(super) extensions: Arc<dyn ExtensionHost>,
+    pub(super) extensions: Arc<dyn ToolExtensionPort>,
     pub(super) settings: HarnessSettings,
 }
 
@@ -41,7 +44,7 @@ impl ToolTaskHandler {
     #[must_use]
     pub fn new(
         session: Session,
-        extensions: Arc<dyn ExtensionHost>,
+        extensions: Arc<dyn ToolExtensionPort>,
         settings: HarnessSettings,
     ) -> Self {
         Self {
