@@ -15,13 +15,13 @@
 
 ## 同构采纳的语义基线
 
-以下核心持久与并发语义与该基线保持概念同构，对应设计见 [Harness 设计](/backend/contexts/harness/DESIGN.md)、[pcode-delta 设计](/contracts/delta/DESIGN.md) 与 [pcode-extension 设计](/contracts/extension/DESIGN.md)：
+以下核心持久与并发语义与该基线保持概念同构，对应设计见 [Durable 引擎设计](../../backend/platform/durable/DESIGN.md)、[Harness 设计](../../backend/contexts/harness/DESIGN.md)、[pcode-delta 设计](../../contracts/delta/DESIGN.md) 与 [pcode-extension 设计](../../contracts/extension/DESIGN.md)：
 
 | 维度 | `pi-durable` 源码位置 | 本仓对应归属 |
 | --- | --- | --- |
-| 5 类持久记录与单写提交线（Group Commit、`KeyTouchGate`、`Deferred`、前缀落盘与毒化、分叉复制） | `src/session/` | `backend/contexts/harness` 内部 `session` 子层 |
-| 六态结构化并发调度、`Completing` 写分离、最近取消祖先原因继承、非递归深链遗忘重加载 | `src/harness/scheduler.ts` | `backend/contexts/harness` 编排子层 |
-| 落在 `Task.memos` 的结构化信号、`Sleeping`、唤醒优先级与宿主 `Wake` | `src/signals.ts`、`src/harness/scheduler.ts` | `backend/contexts/harness` 编排子层 |
+| 5 类持久记录与单写提交线（Group Commit、`KeyTouchGate`、`Deferred`、前缀落盘与毒化、分叉复制） | `src/session/` | `backend/platform/durable` 平台引擎 |
+| 六态结构化并发调度、`Completing` 写分离、最近取消祖先原因继承、非递归深链遗忘重加载 | `src/harness/scheduler.ts` | `backend/platform/durable` 平台引擎 |
+| 落在 `Task.memos` 的结构化信号、`Sleeping`、唤醒优先级与宿主 `Wake` | `src/signals.ts`、`src/harness/scheduler.ts` | `backend/platform/durable` 平台引擎 |
 | 提交幂等准入、3 个原子落位边界、纯展示写快路径、`onAbort`、`afterFailedRun` | `src/harness/submissions.ts`、`src/harness/inbox.ts` | `backend/contexts/harness` 编排子层 |
 | LLM 上下文 5 步确定性派生、增量系统提示与一次性 `agent` 配置复制 | `src/harness/context.ts`、`src/harness/prompt.ts`、`src/harness/agent.ts` | `backend/contexts/harness` 编排子层 |
 | 三内置任务（`generation` 含 `maxTurns`/`Poll`/`Retry`、`tool` 三阶段双 `Safe` 与嵌套调用、`compaction` 非破坏单事务防 TOCTOU） | `src/harness/{generation,tool,compaction}.ts` | `backend/contexts/harness` 编排子层 |
@@ -35,7 +35,7 @@
 | 扩展接入边界 | 同包内直接传 JS 扩展对象与闭包 | 独立纯协议包 `contracts/extension`，持久化只认 `(name, version)` 与严格 JSON（[ADR-0003](/docs/adr/0003-versioned-extension-contract.md)） | 不回退；上游新增工具/钩子能力时先映射为纯协议类型再落内核 |
 | 保留命名空间 | 品牌前缀 `pi.*` | 单一无品牌中性前缀 `sys.*` | 不回退；上游新增的 `pi.<name>` 统一映射为 `sys.<name>` |
 | 增量操作序列化标签 | 单字母元组码 `r`/`s`/`d`/`a`/`t`/`p`/`m` | 完整小写动词 `replace`/`set`/`delete`/`append`/`truncate`/`splice`/`permute`（[ADR-0001](/docs/adr/0001-shared-json-delta-contract.md)） | 仅当实测证明 SQLite JSON 增量体积构成真实瓶颈或需跨实现线级互通时重估 |
-| 存储后端矩阵 | `Memory`、`SQLite`（含无 Savepoint 适配）、`JSONL`、`IndexedDB`、`Chord Store` | 仅维护 `Memory` 与 `SQLite`（桌面与常驻服务端单二进制宿主） | 仅当本仓明确扩展至浏览器离线存储、无 Savepoint 云端运行时或分布式存储时按需新增适配器 |
+| 存储后端矩阵 | `Memory`、`SQLite`（含无 Savepoint 适配）、`JSONL`、`IndexedDB`、`Chord Store` | 统一维护单一 `SQLite` 后端（生产使用文件数据库，测试与仿真使用 `SQLite :memory:` 叠加故障注入装饰器，见 [ADR-0005](../adr/0005-single-sqlite-storage-backend.md)） | 仅当本仓明确扩展至浏览器离线存储、无 Savepoint 云端运行时或实测大规模仿真出现明确性能瓶颈时按需新增适配器 |
 | 状态订阅机制 | 异步 `Watch` + 提交线同步 `observe_*` 与 `publishing()` 作用域（适配 Chord 信号图） | 仅提供异步 `Watch`，提交线发布期零外部同步回调 | 仅当本地响应式 UI 实测异步 `Watch` 引发不可接受的帧撕裂且能静态保证回调无重入时重估 |
 | 宿主环境与定时器 | 抽象 Node `ExecutionEnv`、支持 Serverless 拒绝后台 `setTimer` | 不内置宿主进程/文件系统抽象，通过统一 `Clock` Port 调度 | 仅当引入短生命周期无状态宿主时重估 |
 | 遥测与外围能力 | 内置遥测词表；同仓附带内置编码工具、`images`、`codemode`、`tool-search`、`ConversationTranscript` | 内核仅留 `on_report` 9 类结构化故障报告；全部外围能力留在外置扩展或客户端层 | 内核永不吸收具体工具与沙箱；遥测词表待真实可观测需求明确后再独立评估 |
