@@ -2,8 +2,6 @@
 
 pub mod composition;
 pub mod fakes;
-#[cfg(test)]
-mod tests;
 
-pub use composition::Harness;
+pub use composition::{AbortSubmissionResult, Harness, HarnessHostOptions, OnReportFn};
 pub use fakes::FakeModelProvider;

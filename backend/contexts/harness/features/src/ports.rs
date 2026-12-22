@@ -7,7 +7,7 @@ use pcode_session::BoxFuture;
 use std::sync::Arc;
 use thiserror::Error;
 
-/// Structured error taxonomy returned by a [`ModelProvider`] (`spec.md §8.3`).
+/// Structured error taxonomy returned by a [`ModelProvider`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ModelProviderError {
     /// Transient failure (rate limit, 5xx, network timeout) eligible for durable backoff retry.
@@ -30,7 +30,7 @@ pub struct ModelUsage {
     pub output_tokens: u64,
 }
 
-/// Request handed to a [`ModelProvider`] during `pi.generation` or `pi.compaction`.
+/// Request handed to a [`ModelProvider`] during `pcode.generation` or `pcode.compaction`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRequest {
     /// Resolved model reference string (e.g., `anthropic/claude-sonnet-4`).
@@ -39,6 +39,19 @@ pub struct ModelRequest {
     pub messages: Vec<JsonValue>,
     /// Offered tool descriptors for this turn.
     pub tools: Vec<ToolDescriptor>,
+    /// Persistent conversation-scoped provider session ID (`pcode.provider.sessionId`) for prompt cache affinity.
+    pub session_id: Option<String>,
+    /// Optional resolved thinking level from `pcode.agent`.
+    pub thinking_level: Option<String>,
+}
+
+/// Poll outcome returned by [`ModelProvider::fetch_deferred`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeferredPollOutcome {
+    /// Remote job is still running; retry after `next_poll_ms`.
+    Pending { next_poll_ms: u64 },
+    /// Remote job finished with a full model response.
+    Ready(ModelResponse),
 }
 
 /// Response returned by a [`ModelProvider`] turn.
@@ -52,6 +65,8 @@ pub struct ModelResponse {
     pub stop_reason: AssistantStopReason,
     /// Token spend for this request.
     pub usage: ModelUsage,
+    /// Optional deferred handle returned by async/batch providers.
+    pub deferred_handle: Option<String>,
 }
 
 /// Async sink receiving incremental assistant text chunks during streaming generation.
@@ -79,5 +94,22 @@ pub trait ModelProvider: Send + Sync {
             }
             Ok(response)
         })
+    }
+
+    /// Polls a deferred provider handle returned during `pcode.generation` `Request`.
+    fn fetch_deferred<'a>(
+        &'a self,
+        _handle: &'a str,
+    ) -> BoxFuture<'a, Result<DeferredPollOutcome, ModelProviderError>> {
+        Box::pin(async {
+            Err(ModelProviderError::Fatal {
+                detail: "provider does not support deferred polling".to_owned(),
+            })
+        })
+    }
+
+    /// Cancels a deferred provider handle when `pcode.generation` is aborted during `Poll`.
+    fn cancel_deferred<'a>(&'a self, _handle: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
 }

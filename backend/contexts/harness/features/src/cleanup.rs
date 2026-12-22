@@ -1,5 +1,5 @@
 //! Harness implementation of [`pcode_session::TaskCleanupHook`] for scheduler-written
-//! `Faulted` and `Orphaned` outcomes (`spec.md §5.4`, `suspendable/spec.md §6`).
+//! `Faulted` and `Orphaned` outcomes.
 
 use pcode_harness_domain::{
     CompactionFailure, CompactionTaskInput, DOC_LIVE, LiveState, RunFailure, TASK_COMPACTION,
@@ -12,7 +12,7 @@ use pcode_session::{
 
 use crate::doc_ops::{read_candidate_doc_typed, settle_submission, write_doc_diff};
 
-/// Cleans up `pi.live` run/tool/compaction control and settles active run submissions when the
+/// Cleans up `pcode.live` run/tool/compaction control and settles active run submissions when the
 /// scheduler faults or orphans a built-in Harness task.
 #[derive(Debug, Default)]
 pub struct HarnessCleanupHook;

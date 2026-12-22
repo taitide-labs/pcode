@@ -1,4 +1,4 @@
-//! Typed durable task state machine envelope and explicit ownership options (`spec.md §5`).
+//! Typed durable task state machine envelope and explicit ownership options.
 
 use pcode_delta::JsonValue;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ pub use pcode_contracts_core::{
     Wake, WakeReason, signal_memo_key,
 };
 
-/// Full six-state task lifecycle envelope (`spec.md §5.1`).
+/// Full six-state task lifecycle envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum TaskEnvelopeState {
@@ -98,7 +98,7 @@ impl TaskEnvelopeState {
         }
     }
 
-    /// Compares two states ignoring `wake`, used to detect durable progress (`spec.md §5.4`).
+    /// Compares two states ignoring `wake`, used to detect durable progress.
     #[must_use]
     pub fn eq_ignoring_wake(&self, other: &Self) -> bool {
         match (self, other) {
@@ -234,7 +234,7 @@ impl TaskEnvelopeData {
     }
 }
 
-/// Required explicit ownership declaration when creating a task (`spec.md §5.5`).
+/// Required explicit ownership declaration when creating a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskOwnership {
     /// Top-level task owned directly by its conversation.
@@ -243,7 +243,7 @@ pub enum TaskOwnership {
     Task(TaskId),
 }
 
-/// Options supplied to `WriteTx::create_task` (`spec.md §5.1`).
+/// Options supplied to `WriteTx::create_task`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCreateOptions {
     /// Owning conversation or owning parent task.
@@ -252,6 +252,6 @@ pub struct TaskCreateOptions {
     pub conversation_id: ConversationId,
     /// Background boundary flag (valid only for conversation-owned tasks).
     pub background: bool,
-    /// Mark task for abandonment on host restart (`spec.md §5.4`).
+    /// Mark task for abandonment on host restart.
     pub abandon_on_restart: bool,
 }

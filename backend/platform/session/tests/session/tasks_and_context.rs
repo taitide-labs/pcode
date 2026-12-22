@@ -1,0 +1,298 @@
+//! Black-box BDD tests for cascade abort nearest-ancestor reason (`P0-1`),
+//! abort restart-count reset, `abandon_on_restart` first-pass & owner-tool exemption,
+//! and baseline system hoisting with omitted prior system messages (`P1-5`).
+
+use pcode_backend_core::{Clock, SimClock};
+use pcode_session::{
+    AbortReason, CommitOptions, ContextEdit, ConversationId, ConversationOwnership, EntryId,
+    EntryRecord, MemoryStorage, SchedulerOptions, Session, SessionOptions, TaskCreateOptions,
+    TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOwnership, TaskRecord, TaskRegistry,
+    TaskScheduler, TaskStatus, derive_cascade_marks, derive_context,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[expect(clippy::expect_used, reason = "test fixture helper")]
+fn make_task(
+    id: u64,
+    owner: Option<u64>,
+    abort_requested: bool,
+    abort_reason: Option<AbortReason>,
+) -> TaskRecord {
+    let mut rec = TaskRecord {
+        id: TaskId::new(id).expect("tid"),
+        conversation_id: ConversationId::new(1).expect("cid"),
+        kind: "ext.demo".to_owned(),
+        version: 1,
+        input: json!({}),
+        status: TaskStatus::Pending,
+        state_data: json!(null),
+        owner_task_id: owner.map(|o| TaskId::new(o).expect("owner")),
+        background: false,
+        abort_requested,
+        restarts: 0,
+        started_at: None,
+        ended_at: None,
+    };
+    let env = TaskEnvelopeData {
+        state: TaskEnvelopeState::Pending {
+            checkpoint: json!({ "phase": "init" }),
+            wake: None,
+        },
+        memos: BTreeMap::new(),
+        abort_reason,
+        abandon_on_restart: false,
+    };
+    env.write_into(&mut rec).expect("encode envelope");
+    rec
+}
+
+#[test]
+fn cascade_abort_inherits_reason_from_nearest_cancelling_ancestor() {
+    let top = make_task(1, None, true, None);
+    let mid = make_task(2, Some(1), true, Some(AbortReason::Restart));
+    let leaf = make_task(3, Some(2), false, None);
+
+    let marks = derive_cascade_marks(&[top, mid, leaf], &[]);
+    assert_eq!(
+        marks,
+        vec![
+            (TaskId::new(2).expect("mid"), None),
+            (TaskId::new(3).expect("leaf"), Some(AbortReason::Restart)),
+        ],
+        "leaf must inherit AbortReason::Restart from nearest cancelling owner (mid), while mid upgrades from top"
+    );
+}
+
+#[test]
+fn baseline_system_hoist_is_blocked_even_when_earlier_system_message_was_omitted() {
+    let cid = ConversationId::new(1).expect("cid");
+    let e1 = EntryRecord {
+        id: EntryId::new(1).expect("e1"),
+        conversation_id: cid,
+        kind: "app.custom".to_owned(),
+        model: Some(vec![
+            json!({ "role": "system", "content": "early custom sys" }),
+        ]),
+        data: None,
+        head: None,
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    let e2 = EntryRecord {
+        id: EntryId::new(2).expect("e2"),
+        conversation_id: cid,
+        kind: "app.edit".to_owned(),
+        model: None,
+        data: None,
+        head: None,
+        edits: vec![ContextEdit::Omit {
+            target: EntryId::new(1).expect("e1"),
+        }],
+        by_task_id: None,
+    };
+    let e3 = EntryRecord {
+        id: EntryId::new(3).expect("e3"),
+        conversation_id: cid,
+        kind: "pcode.user".to_owned(),
+        model: Some(vec![json!({ "role": "user", "content": "hello" })]),
+        data: None,
+        head: None,
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    let e4 = EntryRecord {
+        id: EntryId::new(4).expect("e4"),
+        conversation_id: cid,
+        kind: "pcode.assistant".to_owned(),
+        model: Some(vec![json!({ "role": "assistant", "content": "hi" })]),
+        data: None,
+        head: None,
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    let e5 = EntryRecord {
+        id: EntryId::new(5).expect("e5"),
+        conversation_id: cid,
+        kind: "pcode.system".to_owned(),
+        model: Some(vec![
+            json!({ "role": "system", "content": "later pcode.system" }),
+        ]),
+        data: None,
+        head: None,
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+
+    let ctx = derive_context(&[e1, e2, e3, e4, e5]);
+    assert_eq!(
+        ctx.messages
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(|v| v.as_str()),
+        Some("user"),
+        "later pcode.system must not hoist to front because an earlier entry carried system even though omitted"
+    );
+}
+
+#[tokio::test]
+async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_tool_owner() {
+    let clock = Arc::new(SimClock::new(1_000));
+    let session = Arc::new(
+        Session::open(
+            Arc::new(MemoryStorage::new()),
+            SessionOptions {
+                clock: clock as Arc<dyn Clock>,
+                read_only: false,
+                document_retention_ms: 600_000,
+                default_persist_within_ms: 500,
+            },
+        )
+        .expect("open session"),
+    );
+
+    let (exempt_child, normal_ephemeral) = session
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(|w| {
+                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let tool_owner = w.create_task(
+                    "pcode.tool",
+                    5,
+                    json!({}),
+                    json!({ "phase": "parked" }),
+                    &TaskCreateOptions {
+                        ownership: TaskOwnership::Conversation,
+                        conversation_id: cid,
+                        background: false,
+                        abandon_on_restart: false,
+                    },
+                )?;
+                let exempt = w.create_task(
+                    "ext.nested",
+                    1,
+                    json!({}),
+                    json!({ "phase": "run" }),
+                    &TaskCreateOptions {
+                        ownership: TaskOwnership::Task(tool_owner),
+                        conversation_id: cid,
+                        background: false,
+                        abandon_on_restart: true,
+                    },
+                )?;
+                let ephem = w.create_task(
+                    "ext.ephem",
+                    1,
+                    json!({}),
+                    json!({ "phase": "run" }),
+                    &TaskCreateOptions {
+                        ownership: TaskOwnership::Conversation,
+                        conversation_id: cid,
+                        background: true,
+                        abandon_on_restart: true,
+                    },
+                )?;
+                Ok((exempt, ephem))
+            })
+        })
+        .await
+        .expect("create tasks");
+
+    let scheduler = TaskScheduler::new(
+        Arc::clone(&session),
+        TaskRegistry::new(),
+        SchedulerOptions::default(),
+    );
+    scheduler.reconcile_on_open().await.expect("reconcile");
+
+    let ephem_after_open = session
+        .get_task_published(normal_ephemeral)
+        .await
+        .expect("get ephem")
+        .expect("ephem exists");
+    assert!(
+        !ephem_after_open.abort_requested,
+        "reconcile_on_open must not mark abandon_on_restart before first scheduling pass"
+    );
+
+    let _ = scheduler.step_once().await.expect("first schedule pass");
+
+    let ephem_after_pass = session
+        .get_task_published(normal_ephemeral)
+        .await
+        .expect("get ephem")
+        .expect("ephem exists");
+    assert!(ephem_after_pass.abort_requested);
+    let ephem_env = TaskEnvelopeData::from_record(&ephem_after_pass).expect("decode env");
+    assert_eq!(ephem_env.abort_reason, Some(AbortReason::Restart));
+
+    let exempt_after_pass = session
+        .get_task_published(exempt_child)
+        .await
+        .expect("get exempt")
+        .expect("exempt exists");
+    assert!(
+        !exempt_after_pass.abort_requested,
+        "child owned by pcode.tool in parked phase must be exempt from abandon_on_restart"
+    );
+}
+
+#[tokio::test]
+async fn abort_task_resets_restart_count_so_abort_handler_can_clean_up() {
+    let clock = Arc::new(SimClock::new(1_000));
+    let session = Arc::new(
+        Session::open(
+            Arc::new(MemoryStorage::new()),
+            SessionOptions {
+                clock: clock as Arc<dyn Clock>,
+                read_only: false,
+                document_retention_ms: 600_000,
+                default_persist_within_ms: 500,
+            },
+        )
+        .expect("open session"),
+    );
+
+    let tid = session
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(|w| {
+                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                w.create_task(
+                    "ext.work",
+                    1,
+                    json!({}),
+                    json!({ "phase": "run" }),
+                    &TaskCreateOptions {
+                        ownership: TaskOwnership::Conversation,
+                        conversation_id: cid,
+                        background: false,
+                        abandon_on_restart: false,
+                    },
+                )
+            })
+        })
+        .await
+        .expect("seed task");
+
+    session
+        .commit(CommitOptions::default(), async move |tx| {
+            let mut rec = tx.task(tid).await?.expect("task exists");
+            rec.restarts = 4;
+            tx.write(move |w| w.upsert_task(rec))
+        })
+        .await
+        .expect("bump restarts");
+
+    let scheduler = TaskScheduler::new(
+        Arc::clone(&session),
+        TaskRegistry::new(),
+        SchedulerOptions::default(),
+    );
+    let _ = scheduler.abort_task(tid).await.expect("abort task");
+    let after = session
+        .get_task_published(tid)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert_eq!(after.restarts, 0, "abort_task must reset restarts to 0");
+}

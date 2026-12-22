@@ -24,7 +24,7 @@ pub enum ContractError {
     InvalidSignalPayload { detail: String },
 }
 
-/// Persisted lifecycle state discriminant of a durable task (`spec.md §5`).
+/// Persisted lifecycle state discriminant of a durable task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskStatus {
@@ -52,7 +52,7 @@ pub struct TaskOutcomeError {
     pub detail: Option<JsonValue>,
 }
 
-/// Final outcome recorded when a task enters `Completing` or `Terminal` (`spec.md §5.1`).
+/// Final outcome recorded when a task enters `Completing` or `Terminal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum TaskOutcome {
@@ -85,7 +85,7 @@ impl TaskOutcome {
     }
 }
 
-/// Wait join policy controlling when a `Waiting` task resumes (`spec.md §5.5`).
+/// Wait join policy controlling when a `Waiting` task resumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum JoinPolicy {
@@ -97,7 +97,7 @@ pub enum JoinPolicy {
     Any,
 }
 
-/// Reason a parked task resumed, written by the reservation commit (`spec.md §5.1, §5.6`).
+/// Reason a parked task resumed, written by the reservation commit (§5.6`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "camelCase")]
 pub enum WakeReason {
@@ -111,7 +111,7 @@ pub enum WakeReason {
     Tasks { ended: Vec<TaskId> },
 }
 
-/// Distinction between a normal abort mark and an abandonment after host restart (`spec.md §5.4`).
+/// Distinction between a normal abort mark and an abandonment after host restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AbortReason {
@@ -119,7 +119,7 @@ pub enum AbortReason {
     Restart,
 }
 
-/// Derived runtime reason a live task cannot currently be reserved (`spec.md §5.4`).
+/// Derived runtime reason a live task cannot currently be reserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskBlockedReason {
@@ -183,10 +183,10 @@ impl SignalKey {
     }
 }
 
-/// Computes the reserved task memo key storing a signal key's state (`spec.md §5.7`).
+/// Computes the reserved task memo key storing a signal key's state.
 #[must_use]
 pub fn signal_memo_key(signal: &str, key: &str) -> String {
-    format!("pi.signal.{signal}/{key}")
+    format!("pcode.signal.{signal}/{key}")
 }
 
 /// Schema validator predicate for a [`SignalSpec`].
@@ -196,7 +196,7 @@ pub type SignalValidateFn = Arc<dyn Fn(&JsonValue) -> bool + Send + Sync>;
 pub type SignalMigrateFn =
     Arc<dyn Fn(JsonValue, u32) -> Result<JsonValue, ContractError> + Send + Sync>;
 
-/// Versioned signal definition validating deliveries and migrating reads (`spec.md §5.7`).
+/// Versioned signal definition validating deliveries and migrating reads.
 #[derive(Clone)]
 pub struct SignalSpec {
     name: String,
@@ -303,7 +303,7 @@ impl SignalSpec {
     }
 }
 
-/// Internal memo encoding of one signal key (`spec.md §5.7`).
+/// Internal memo encoding of one signal key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SignalMemoEntry {
@@ -318,7 +318,7 @@ pub enum SignalMemoEntry {
     Expired { expired: bool },
 }
 
-/// Committed signal state returned by `read_signal` (`spec.md §5.7`).
+/// Committed signal state returned by `read_signal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SignalState {
@@ -328,7 +328,7 @@ pub enum SignalState {
     Expired,
 }
 
-/// Deterministic outcome of delivering a signal (`spec.md §5.7`).
+/// Deterministic outcome of delivering a signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignalDeliveryResult {

@@ -6,24 +6,24 @@ responsibility: 基于 Session 引擎编排 Agent 对话运行：提交准入、
 
 glossary:
   Harness: "代理执行编排器; 驱动 Agent 持久化运行、协调内置任务与扩展解析的上下文入口。"
-  Agent: "会话代理配置; 持久化在 pi.agent 文档中的按名配置（模型、思考等级、扩展、工具、指令与目录）。"
+  Agent: "会话代理配置; 持久化在 pcode.agent 文档中的按名配置（模型、思考等级、扩展、工具、指令与目录）。"
   Submission: "提交请求; 向会话投递的 Input、Write 或 Continue 持久记录，支持外部等待结案。"
   RequestId: "幂等请求标识; 会话作用域去重键，重复提交必返回既有 Submission。"
-  Inbox: "会话收件箱; 持久化在 pi.inbox 文档中的有序排队项（Steer、FollowUp、Write）。"
+  Inbox: "会话收件箱; 持久化在 pcode.inbox 文档中的有序排队项（Steer、FollowUp、Write）。"
   Boundary: "落位边界; 空闲准入、工具回合间或运行结束时决定排队项落位转录的原子规则。"
   Run: "代理运行; 从准入输入到最终答复及 afterRun 收尾排空的完整繁忙执行周期。"
   Turn: "推理回合; 单次模型响应及其关联的一轮工具调用。"
-  SystemPrompt: "段落差量系统提示; 以 pi.system 条目记录具名段落与工具增删补丁。"
-  Generation: "内置推理任务（pi.generation）; 派生上下文、请求或轮询模型、分类响应并驱动工具回合。"
-  ToolCall: "内置工具任务（pi.tool）; 执行参数校验、审批门禁、意图落盘、工具调用或挂起及结果写回。"
+  SystemPrompt: "段落差量系统提示; 以 pcode.system 条目记录具名段落与工具增删补丁。"
+  Generation: "内置推理任务（pcode.generation）; 派生上下文、请求或轮询模型、分类响应并驱动工具回合。"
+  ToolCall: "内置工具任务（pcode.tool）; 执行参数校验、审批门禁、意图落盘、工具调用或挂起及结果写回。"
   ToolRound: "工具执行轮次; 单次模型响应发出的一组并行或串行工具调用。"
   ReplayPolicy: "工具重放策略; 显式声明工具为 Safe（崩溃可重跑）或 Unsafe（默认，崩溃报 interrupted）。"
   ToolPark: "工具零进程挂起; 将工具或门禁挂起在 Sleeping 或 Waiting 状态并释放运行句柄。"
   ToolGate: "工具审批门禁; 由 beforeTool 钩子构成的策略拦截点，唤醒或重载后必重入校验。"
-  Compaction: "内置压缩任务（pi.compaction）; 选取旧前缀范围摘要，以带 head 的条目逻辑截断上下文。"
+  Compaction: "内置压缩任务（pcode.compaction）; 选取旧前缀范围摘要，以带 head 的条目逻辑截断上下文。"
   Extension: "扩展包; 按名称注册的工具、系统提示段、钩子与自定义任务集合。"
   ExtensionRegistry: "扩展注册表; 按名称解析扩展的可热重载目录，更新仅作用于新工作。"
-  ConversationView: "会话滑动窗口视图; 零重放 CQRS 只读视图，单次返回可见窗口、pi.live 与 pi.inbox。"
+  ConversationView: "会话滑动窗口视图; 零重放 CQRS 只读视图，单次返回可见窗口、pcode.live 与 pcode.inbox。"
   TaskGraph: "任务图只读视图; 展示所有权树、挂起状态与宿主 Wake 闹钟的只读投影。"
 
 invariants:
@@ -44,7 +44,7 @@ invariants:
     rule: "重置与压缩只能通过追加带 head 的条目逻辑截断，严禁物理删改既有 Entry。"
   - id: INV-06
     name: stable_prompt_cache
-    rule: "系统提示段与工具声明内容未实质变化时不得追加 pi.system 条目。"
+    rule: "系统提示段与工具声明内容未实质变化时不得追加 pcode.system 条目。"
   - id: INV-07
     name: stale_summary_rejection
     rule: "并发压缩摘要落位时若 head 早于当前活跃范围，必须作为陈旧写入安全拒绝。"
@@ -55,3 +55,4 @@ invariants:
 non_goals:
   - "不在内核内置具体编码工具、沙箱实现、权限策略或模型 HTTP 客户端。"
   - "不将全局跨会话应用状态塞入单个会话的持久文档。"
+  - "暂不内置 OpenTelemetry 风格遥测指标词表（优先以 onReport 9 类结构化故障报告与 observe 钩子兜底可观测性）。"

@@ -1,11 +1,12 @@
 //! Durable task scheduler orchestrating Effect Sandwich execution, structured concurrency,
-//! restart reconciliation, cascade abort, signals, and host [`Wake`] notifications (`spec.md §5.4–§5.7`).
+//! restart reconciliation, cascade abort, signals, and host [`Wake`] notifications.
 
 mod invoke;
 mod reconcile;
 
 use pcode_delta::JsonValue;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
@@ -17,7 +18,7 @@ use crate::{
 
 use self::reconcile::{ResolvedHandler, resolve_handler_for_task, write_scheduler_outcome};
 
-/// Callback invoked when the Session's [`Wake`] state changes (`spec.md §5.6`).
+/// Callback invoked when the Session's [`Wake`] state changes.
 pub type OnWakeFn = Arc<dyn Fn(Wake) + Send + Sync>;
 
 /// Configuration for [`TaskScheduler`].
@@ -68,6 +69,7 @@ pub struct TaskScheduler {
     registry: TaskRegistry,
     options: SchedulerOptions,
     last_wake: Mutex<Option<Wake>>,
+    abandon_pass_pending: AtomicBool,
 }
 
 impl std::fmt::Debug for TaskScheduler {
@@ -88,6 +90,7 @@ impl TaskScheduler {
             registry,
             options,
             last_wake: Mutex::new(None),
+            abandon_pass_pending: AtomicBool::new(false),
         }
     }
 
@@ -136,9 +139,10 @@ impl TaskScheduler {
     }
 
     /// Reconciles surviving `Running` tasks (incrementing `restarts`), evaluates `Completing` holds,
-    /// and derives cascade/fail-fast abort marks after reopening storage (`spec.md §5.1, §5.4`).
+    /// and derives cascade/fail-fast abort marks after reopening storage.
     pub async fn reconcile_on_open(&self) -> Result<(), SessionError> {
         reconcile::reconcile_on_open(&self.session, self.options.cleanup_hook.as_ref()).await?;
+        self.abandon_pass_pending.store(true, Ordering::SeqCst);
         let _wake = self.emit_wake_update().await?;
         Ok(())
     }
@@ -146,6 +150,15 @@ impl TaskScheduler {
     /// Performs one deterministic scheduling/reconciliation pass (reconcile + reserve & run ready work).
     /// Returns `true` if any durable state transition or handler step occurred.
     pub async fn step_once(&self) -> Result<bool, SessionError> {
+        if self.abandon_pass_pending.swap(false, Ordering::SeqCst)
+            && reconcile::mark_abandon_on_restart_tasks(&self.session).await?
+        {
+            let _reconciled =
+                reconcile::reconcile_graph(&self.session, self.options.cleanup_hook.as_ref())
+                    .await?;
+            let _wake = self.emit_wake_update().await?;
+            return Ok(true);
+        }
         if reconcile::reconcile_graph(&self.session, self.options.cleanup_hook.as_ref()).await? {
             let _wake = self.emit_wake_update().await?;
             return Ok(true);
@@ -231,7 +244,7 @@ impl TaskScheduler {
         Ok(())
     }
 
-    /// Delivers a typed signal to a live task in its own commit (`spec.md §5.7`).
+    /// Delivers a typed signal to a live task in its own commit.
     pub async fn deliver_signal(
         &self,
         task_id: TaskId,
@@ -243,7 +256,7 @@ impl TaskScheduler {
         let key_owned = key.to_owned();
         let now_ms = self.session.clock().now_ms();
         let result = self
-            .session
+            .session()
             .commit(CommitOptions::default(), async move |tx| {
                 let _prefetched = tx.task(task_id).await?;
                 tx.write(move |w| w.deliver_signal(task_id, &spec_owned, &key_owned, value, now_ms))
@@ -253,14 +266,14 @@ impl TaskScheduler {
         Ok(result)
     }
 
-    /// Durably marks a live task (or directly orphans a blocked leaf task) for cancellation (`spec.md §5.4`).
+    /// Durably marks a live task (or directly orphans a blocked leaf task) for cancellation.
     pub async fn abort_task(&self, task_id: TaskId) -> Result<AbortTaskResult, SessionError> {
         let registry = self.registry.clone();
         let cleanup_hook = self.options.cleanup_hook.clone();
         let now_ms = self.session.clock().now_ms();
 
         let result = self
-            .session
+            .session()
             .commit(CommitOptions::default(), async move |tx| {
                 let Some(record) = tx.task(task_id).await? else {
                     return Ok(tx.read_only(AbortTaskResult::NotFound));
@@ -273,9 +286,14 @@ impl TaskScheduler {
                     let convs = w.collect_candidate_conversations()?;
                     let has_children = has_live_ordinary_owned_work(task_id, &tasks, &convs);
                     let mut target = record;
-                    target.abort_requested = true;
                     let mut env = TaskEnvelopeData::from_record(&target)?;
-                    env.abort_reason = None;
+                    let upgrading_from_restart = target.abort_requested
+                        && env.abort_reason == Some(crate::AbortReason::Restart);
+                    if !target.abort_requested || upgrading_from_restart {
+                        target.abort_requested = true;
+                        target.restarts = 0;
+                        env.abort_reason = None;
+                    }
 
                     if !has_children
                         && target.status != TaskStatus::Completing
@@ -329,7 +347,7 @@ impl TaskScheduler {
         Ok(marked)
     }
 
-    /// Computes current host [`Wake`] (`{ active, at }`) without starting invocations (`spec.md §5.6`).
+    /// Computes current host [`Wake`] (`{ active, at }`) without starting invocations.
     pub async fn wake(&self) -> Result<Wake, SessionError> {
         let tasks = self.session.scan_all_tasks().await?;
         let convs = self.session.scan_all_conversations().await?;
@@ -355,14 +373,14 @@ impl TaskScheduler {
     }
 
     /// Wakes `Sleeping` tasks matching `predicate` back to `Pending` (e.g., on registry reload or reopen,
-    /// `suspendable/spec.md §5.2`). Tasks whose `until` deadline already elapsed follow the expiry path.
+    /// ). Tasks whose `until` deadline already elapsed follow the expiry path.
     pub async fn wake_sleeping_tasks<F>(&self, predicate: F) -> Result<usize, SessionError>
     where
         F: Fn(&TaskRecord, &JsonValue) -> bool + Send + 'static,
     {
         let now_ms = self.session.clock().now_ms();
         let woken = self
-            .session
+            .session()
             .commit(CommitOptions::default(), async move |tx| {
                 tx.write(move |w| {
                     let tasks = w.collect_candidate_tasks()?;
@@ -420,7 +438,7 @@ impl TaskScheduler {
     }
 
     /// Gracefully closes the scheduler, writing stopped running tasks back as `Pending` without
-    /// incrementing `restarts` (`spec.md §5.1, §5.4`).
+    /// incrementing `restarts`.
     pub async fn close(&self) -> Result<(), SessionError> {
         reconcile::close_running_tasks(&self.session).await
     }

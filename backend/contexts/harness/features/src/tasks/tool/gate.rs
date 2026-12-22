@@ -1,4 +1,4 @@
-//! `beforeTool` gate evaluation with deterministic allow/block/sleep resolution (`suspendable/spec.md §5`).
+//! `beforeTool` gate evaluation with deterministic allow/block/sleep resolution.
 
 use pcode_delta::JsonObject;
 use pcode_extension::BeforeToolDecision;
@@ -26,14 +26,14 @@ pub(super) async fn evaluate_before_tool_gates(
     mut args: JsonObject,
     runtime: &TaskRuntime,
 ) -> GateEvaluation {
-    let hook_ctx = ScopedTaskContext {
-        session: Arc::clone(&handler.session),
-        settings: handler.settings.clone(),
+    let hook_ctx = ScopedTaskContext::new(
+        Arc::clone(&handler.session),
+        handler.settings.clone(),
         runtime,
-        call_id: String::new(),
-        wake: None,
-        checkpoint: None,
-    };
+        String::new(),
+        None,
+        None,
+    );
 
     for hook in &resolved.hooks {
         match hook.before_tool(tool_name, &args, &hook_ctx).await {

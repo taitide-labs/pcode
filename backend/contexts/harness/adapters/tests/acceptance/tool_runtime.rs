@@ -1,7 +1,9 @@
-//! Intent tests for `pi.tool` v5: unoffered calls, sequential execution order, replay policy
-//! crash safety, `beforeTool` gate sleep + reload wake, durable park, and streaming `report_output`.
+//! Black-box BDD acceptance tests for `pcode.tool` v5: unoffered calls, sequential execution order,
+//! `beforeTool` gate sleep + reload wake, and streaming `report_output`.
 
-use crate::tests::support::{input_draft, open_memory_env, text_response, tool_response};
+use crate::support::{
+    assert_harness_invariants, input_draft, open_memory_env, text_response, tool_response,
+};
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
     BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionHooks, ExtensionMetadata, HookContext,
@@ -30,6 +32,7 @@ impl ToolHandler for RecordingTool {
             description: "recording tool".to_owned(),
             parameters_schema: json!({ "type": "object" }),
             replay_policy: ReplayPolicy::Safe,
+            ..ToolDescriptor::default()
         }
     }
 
@@ -48,6 +51,7 @@ impl ToolHandler for RecordingTool {
         Box::pin(async move {
             if let Some(c) = chunk {
                 let _ignored = ctx.report_output(c).await;
+                tokio::task::yield_now().await;
             }
             if let Ok(mut g) = order.lock() {
                 g.push(label.clone());
@@ -162,46 +166,53 @@ async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
     ])));
     env.provider.push_response(Ok(text_response("all done")));
 
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    let Ok(mut live_watch) = env.harness.watch_live(cid).await else {
-        return;
-    };
-    assert!(
-        env.harness
-            .submit(
-                cid,
-                input_draft("go", None, WhenBusy::Steer, OnAbortPolicy::Withdraw)
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .expect("create conversation");
+    let mut live_watch = env.harness.watch_live(cid).await.expect("watch live");
+    let watcher = tokio::spawn(async move {
+        let mut saw = false;
+        while let Ok(frame) = live_watch.next_frame().await {
+            if let Some(arr) = frame.value.get("tools").and_then(JsonValue::as_array)
+                && arr
+                    .iter()
+                    .any(|s| s.get("output").and_then(JsonValue::as_str) == Some("progress-chunk"))
+            {
+                saw = true;
+                break;
+            }
+        }
+        saw
+    });
+    tokio::task::yield_now().await;
+
+    let _ = env
+        .harness
+        .submit(
+            cid,
+            input_draft("go", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit go");
+    env.harness.run_until_idle().await.expect("run until idle");
 
     let ran = order.lock().map_or_else(|_| Vec::new(), |g| g.clone());
     assert_eq!(ran, vec!["first".to_owned(), "second".to_owned()]);
     assert_eq!(gate_calls.load(Ordering::SeqCst), 2);
 
-    let mut saw_tool_output = false;
-    while let Some(Ok(frame)) = live_watch.try_next_frame() {
-        if let Some(arr) = frame.value.get("tools").and_then(JsonValue::as_array)
-            && arr
-                .iter()
-                .any(|s| s.get("output").and_then(JsonValue::as_str) == Some("progress-chunk"))
-        {
-            saw_tool_output = true;
-        }
-    }
+    let saw_tool_output = tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
+        .await
+        .expect("watcher completed before timeout")
+        .expect("watcher task joined");
     assert!(saw_tool_output);
 
-    let Ok(ctx) = env.harness.context(cid, None).await else {
-        return;
-    };
+    let ctx = env
+        .harness
+        .context(cid, None)
+        .await
+        .expect("derive context");
     assert!(ctx.messages.iter().any(|m| {
         m.get("toolCallId").and_then(JsonValue::as_str) == Some("c1")
             && m.get("content").and_then(JsonValue::as_str) == Some("ran:first")
@@ -219,6 +230,7 @@ async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
             && m.get("content").and_then(JsonValue::as_str) == Some("ran:second")
             && m.get("isError").and_then(JsonValue::as_bool) == Some(false)
     }));
+    assert_harness_invariants(&env.harness, cid).await;
 }
 
 #[tokio::test]
@@ -242,23 +254,20 @@ async fn reload_extension_wakes_gate_parked_tool_immediately() {
         }])));
     env.provider.push_response(Ok(text_response("finished")));
 
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    assert!(
-        env.harness
-            .submit(
-                cid,
-                input_draft("run gated", None, WhenBusy::Steer, OnAbortPolicy::Withdraw)
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .expect("create conversation");
+    let _ = env
+        .harness
+        .submit(
+            cid,
+            input_draft("run gated", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit gated");
+    env.harness.run_until_idle().await.expect("run to gate");
     assert!(order.lock().is_ok_and(|g| g.is_empty()));
 
     allow.store(true, Ordering::SeqCst);
@@ -270,8 +279,13 @@ async fn reload_extension_wakes_gate_parked_tool_immediately() {
             gate_calls: Arc::clone(&gate_calls),
             stream_chunk: None,
         }))
-        .await;
-    assert_eq!(woken, Ok(1));
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .await
+        .expect("reload extension");
+    assert_eq!(woken, 1);
+    env.harness
+        .run_until_idle()
+        .await
+        .expect("finish after reload");
     assert_eq!(order.lock().map_or(0, |g| g.len()), 1);
+    assert_harness_invariants(&env.harness, cid).await;
 }

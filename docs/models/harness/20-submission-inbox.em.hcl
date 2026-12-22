@@ -80,7 +80,7 @@ state_change "submit_input" {
   }
 
   scenario "input_admitted_and_queued_when_busy" {
-    title = "会话繁忙时输入准入并进入 pi.inbox 队列"
+    title = "会话繁忙时输入准入并进入 pcode.inbox 队列"
     case  = "happy_path"
 
     given {
@@ -249,7 +249,7 @@ state_change "submit_input" {
 
 automation "admit_queued_submissions" {
   title       = "收件箱边界落位与启动运行"
-  description = "在会话空闲或回合边界将 pi.inbox 中的提交写入转录，并启动新 Run 与 pi.generation 任务。"
+  description = "在会话空闲或回合边界将 pcode.inbox 中的提交写入转录，并启动新 Run 与 pcode.generation 任务。"
   status      = "planned"
 
   readmodel "pending_inbox_items" {
@@ -389,7 +389,7 @@ automation "admit_queued_submissions" {
 
       field "entry_kind" {
         type    = "String"
-        example = "pi.user"
+        example = "pcode.user"
       }
     }
 
@@ -407,7 +407,7 @@ automation "admit_queued_submissions" {
 
       field "task_kind" {
         type    = "String"
-        example = "pi.generation"
+        example = "pcode.generation"
       }
     }
 

@@ -3,10 +3,10 @@
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_domain::{
-    DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_USER, GenerationCheckpoint,
-    InboxState, LiveState, ModelMessage, TASK_GENERATION, UsageCounters, UsageState,
-    agent_doc_spec, inbox_doc_spec, live_doc_spec, provider_doc_spec,
-    submission_settled_signal_spec, usage_doc_spec,
+    AssistantStopReason, DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT,
+    ENTRY_USER, GenerationCheckpoint, InboxState, LiveState, ModelMessage, ProviderState,
+    TASK_GENERATION, UsageCounters, UsageState, agent_doc_spec, inbox_doc_spec, live_doc_spec,
+    provider_doc_spec, submission_settled_signal_spec, usage_doc_spec,
 };
 use pcode_harness_public::{AgentState, SubmissionNotify};
 use pcode_session::{
@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Builds the canonical conversation-scoped [`DocumentAddress`].
 #[must_use]
@@ -30,12 +31,64 @@ pub fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> DocumentAdd
     }
 }
 
-/// Creates the 5 built-in documents for a new or forked conversation.
+static SESSION_UUID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a deterministic-structure UUIDv7-formatted provider session identifier.
+fn mint_provider_session_id(now_ms: u64, conversation_id: ConversationId) -> String {
+    let seq = SESSION_UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts_hi = (now_ms >> 16) & 0xffff_ffff;
+    let ts_lo = now_ms & 0xffff;
+    let ver_rand_a = 0x7000 | ((seq ^ conversation_id.get()) & 0x0fff);
+    let var_rand_b = 0x8000 | ((conversation_id.get().wrapping_mul(2654435761) ^ seq) & 0x3fff);
+    let node = (conversation_id.get() << 24)
+        ^ (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0xffff_ffff_ffff);
+    format!(
+        "{ts_hi:08x}-{ts_lo:04x}-{ver_rand_a:04x}-{var_rand_b:04x}-{:012x}",
+        node & 0xffff_ffff_ffff
+    )
+}
+
+/// Converts any persisted partial streaming `pcode.live.generation_message` into an `aborted`
+/// `pcode.assistant` entry and clears the draft so recovery never duplicates it.
+pub(crate) fn convert_partial_stream_in_tx(
+    w: &mut WriteTx<'_>,
+    conversation_id: ConversationId,
+    task_id: TaskId,
+    live: &mut LiveState,
+) -> Result<Option<EntryId>, SessionError> {
+    let Some(partial) = live.generation_message.take() else {
+        return Ok(None);
+    };
+    if partial.content.is_empty() {
+        return Ok(None);
+    }
+    let msg = ModelMessage::Assistant {
+        stop_reason: AssistantStopReason::Aborted,
+        content: partial.content,
+        tool_calls: Vec::new(),
+    };
+    let eid = w.append_entry(
+        conversation_id,
+        EntryDraft {
+            kind: ENTRY_ASSISTANT.to_owned(),
+            model: Some(vec![msg.to_json()]),
+            data: None,
+            head: None,
+            edits: Vec::new(),
+            by_task_id: Some(task_id),
+        },
+    )?;
+    Ok(Some(eid))
+}
+
+/// Creates the 5 built-in documents for a new or forked conversation, seeding a fresh
+/// UUIDv7 `pcode.provider.sessionId` for prompt-cache affinity.
 pub(crate) fn create_builtin_docs_for_new_conversation(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
     agent: Option<&AgentState>,
     create_agent: bool,
+    now_ms: u64,
 ) -> Result<(), SessionError> {
     let latest_initial = DocumentScope::Conversation {
         conversation_id,
@@ -45,7 +98,15 @@ pub(crate) fn create_builtin_docs_for_new_conversation(
     };
     let _live = w.create_doc(&live_doc_spec(), latest_initial.clone(), None)?;
     let _inbox = w.create_doc(&inbox_doc_spec(), latest_initial.clone(), None)?;
-    let _provider = w.create_doc(&provider_doc_spec(), latest_initial.clone(), None)?;
+
+    let mut prov_spec = provider_doc_spec();
+    let prov_state = ProviderState {
+        session_id: Some(mint_provider_session_id(now_ms, conversation_id)),
+    };
+    if let Ok(JsonValue::Object(obj)) = serde_json::to_value(&prov_state) {
+        prov_spec.initial = obj;
+    }
+    let _provider = w.create_doc(&prov_spec, latest_initial.clone(), None)?;
     let _usage = w.create_doc(&usage_doc_spec(), latest_initial, None)?;
 
     if create_agent {
@@ -226,7 +287,7 @@ pub(crate) fn extract_notify(data: &JsonValue) -> Option<SubmissionNotify> {
         .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
-/// Settles one submission record and atomically delivers `pi.submission-settled` if `notify` is set.
+/// Settles one submission record and atomically delivers `pcode.submission-settled` if `notify` is set.
 pub(crate) fn settle_submission(
     w: &mut WriteTx<'_>,
     mut record: SubmissionRecord,
@@ -287,7 +348,7 @@ pub(crate) fn append_user_input_entry(
     )
 }
 
-/// Spawns a new conversation-owned `pi.generation` v3 task starting at `GenerationCheckpoint::Prepare`.
+/// Spawns a new conversation-owned `pcode.generation` v3 task starting at `GenerationCheckpoint::Prepare`.
 pub(crate) fn spawn_generation_task(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
@@ -313,7 +374,7 @@ pub(crate) fn spawn_generation_task(
     )
 }
 
-/// Atomically increments `pi.usage` inside [`WriteTx`] without clobbering concurrent turns.
+/// Atomically increments `pcode.usage` inside [`WriteTx`] without clobbering concurrent turns.
 pub(crate) fn record_model_usage_in_tx(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,

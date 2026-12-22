@@ -4,7 +4,7 @@ Status: accepted
 
 独立设立版本化契约包 `contracts/extension` 定义扩展、工具、钩子与自定义任务的稳定协议及 JSON Schema；持久化状态仅保存 `(name, version)` 与严格 JSON，`ExtensionRegistry` 统一管理进程内独立 Crate 扩展与经 `harness/adapters/` 代理的外置独立升级扩展。
 
-外置扩展需要独立打包、独立发版与热重载，不能依赖 `harness` 内部实现；仅绑定名称、版本号与 JSON 契约既对齐 `pi-durable` 恢复语义（版本升级走 `migrate`，缺失时安全进入 `blocked`/`orphaned`），又使内核对进程内或进程外（IPC/WASM）传输完全无感。
+外置扩展需要独立打包、独立发版与热重载，不能依赖 `harness` 内部实现；仅绑定名称、版本号与 JSON 契约既保证持久化任务的平滑演进（版本升级走 `migrate`，缺失时安全进入 `blocked`/`orphaned`），又使内核对进程内或进程外（IPC/WASM）传输完全无感。
 
 ## 备选方案
 

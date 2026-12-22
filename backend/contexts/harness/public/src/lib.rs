@@ -1,7 +1,6 @@
-//! Published Language (cross-context DTOs and domain events) of the Harness bounded context.
+//! Published Language (cross-context DTOs, settings, and read views) of the Harness bounded context.
 
 pub mod api;
-pub mod events;
 
 pub use api::{
     AfterFailedRunPolicy, AgentState, CompactionReason, CompactionResult, CompactionSettings,
@@ -10,4 +9,3 @@ pub use api::{
     SubmitOutcome, TaskGraph, TaskGraphNode, TaskGraphState, ToolExecutionMode, WhenBusy, WhenIdle,
     WithdrawnInput,
 };
-pub use events::HarnessEvent;

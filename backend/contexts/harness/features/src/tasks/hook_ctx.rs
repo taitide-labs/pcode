@@ -1,28 +1,106 @@
 //! Scoped [`HookContext`], [`ToolExecutionContext`], and [`ExtensionTaskRuntime`] implementations
-//! bridging `contracts/extension` with `Session` and `TaskRuntime`.
+//! bridging `contracts/extension` with `Session`, `ExtensionRegistry`, and `TaskRuntime`.
 
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_extension::{ExtensionTaskRuntime, HookContext, ToolExecutionContext};
-use pcode_harness_domain::{LiveState, live_doc_spec};
+use pcode_extension::{
+    ExtensionTaskRuntime, HookContext, NestedToolExecutionResult, NestedToolOutcome,
+    NestedToolRequest, ReplayPolicy, ToolExecutionContext, ToolExecutionOutput, ToolHandler,
+};
+use pcode_harness_domain::{
+    DOC_AGENT, LiveState, TASK_TOOL, ToolCheckpoint, ToolSlot, ToolSlotStatus, live_doc_spec,
+};
 use pcode_harness_public::{
     AgentState, HarnessSettings, OnAbortPolicy, SubmissionNotify, SubmitDraft, WhenBusy, WhenIdle,
 };
 use pcode_session::{
-    BoxFuture, ConversationId, ConversationOwner, ConversationOwnership, DocumentAddress, Session,
-    SignalSpec, SignalState, SubmissionId, TaskId, TaskRuntime, WakeReason,
+    BoxFuture, CommitOptions, ConversationId, ConversationOwner, ConversationOwnership,
+    DocumentAddress, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, Session,
+    SignalSpec, SignalState, SubmissionId, TaskCreateOptions, TaskId, TaskOwnership, TaskRuntime,
+    WakeReason,
 };
+use serde_json::json;
 use std::sync::Arc;
 
 use crate::commands;
-use crate::doc_ops::mutate_doc_in_tx;
+use crate::doc_ops::{mutate_doc_in_tx, read_doc_typed};
+use crate::registry::ExtensionRegistry;
+
+const DOC_NESTED_CALL: &str = "pcode.tool.nested-call";
+const MAX_SUBJECT_JSON_LEN: usize = 1_024;
+
+fn nested_call_doc_spec() -> DocumentSpec {
+    DocumentSpec {
+        kind: DOC_NESTED_CALL.to_owned(),
+        version: 1,
+        scope_kind: DocumentScopeKind::Task,
+        initial: JsonObject::new(),
+        checkpoint_when: Arc::new(|_, _, info| info.deltas_since_base >= 8),
+    }
+}
 
 pub(crate) struct ScopedTaskContext<'a> {
     pub(crate) session: Arc<Session>,
     pub(crate) settings: HarnessSettings,
+    pub(crate) extensions: Option<ExtensionRegistry>,
     pub(crate) runtime: &'a TaskRuntime,
     pub(crate) call_id: String,
     pub(crate) wake: Option<WakeReason>,
     pub(crate) checkpoint: Option<JsonValue>,
+    pub(crate) caller_is_unsafe: bool,
+}
+
+impl<'a> ScopedTaskContext<'a> {
+    pub(crate) const fn new(
+        session: Arc<Session>,
+        settings: HarnessSettings,
+        runtime: &'a TaskRuntime,
+        call_id: String,
+        wake: Option<WakeReason>,
+        checkpoint: Option<JsonValue>,
+    ) -> Self {
+        Self {
+            session,
+            settings,
+            extensions: None,
+            runtime,
+            call_id,
+            wake,
+            checkpoint,
+            caller_is_unsafe: true,
+        }
+    }
+
+    pub(crate) fn with_extensions(
+        mut self,
+        extensions: ExtensionRegistry,
+        caller_is_unsafe: bool,
+    ) -> Self {
+        self.extensions = Some(extensions);
+        self.caller_is_unsafe = caller_is_unsafe;
+        self
+    }
+}
+
+fn extract_bounded_subject(
+    tool: &Arc<dyn ToolHandler>,
+    args: &JsonObject,
+    content: &str,
+) -> (Option<JsonValue>, Vec<JsonValue>) {
+    let Some(raw) = tool.subject(args, Some(content)) else {
+        return (None, Vec::new());
+    };
+    let encoded = serde_json::to_string(&raw).unwrap_or_default();
+    if encoded.len() > MAX_SUBJECT_JSON_LEN {
+        return (
+            None,
+            vec![json!({
+                "severity": "warn",
+                "code": "subject_dropped",
+                "detail": format!("tool subject exceeded {MAX_SUBJECT_JSON_LEN} chars")
+            })],
+        );
+    }
+    (Some(raw), Vec::new())
 }
 
 impl HookContext for ScopedTaskContext<'_> {
@@ -77,6 +155,255 @@ impl HookContext for ScopedTaskContext<'_> {
     }
 }
 
+impl ScopedTaskContext<'_> {
+    async fn lookup_existing_nested_call(
+        &self,
+        parent_tid: TaskId,
+        req: &NestedToolRequest,
+    ) -> Result<Option<NestedToolOutcome>, String> {
+        let nested_addr = DocumentAddress {
+            kind: DOC_NESTED_CALL.to_owned(),
+            scope: DocumentScopeKey::Task(parent_tid),
+            key: Some(req.key.clone()),
+        };
+        let Some(existing) = self
+            .runtime
+            .snapshot_doc(&nested_addr)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let saved_name = existing
+            .get("tool")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let saved_args = existing.get("arguments").and_then(JsonValue::as_object);
+        if saved_name != req.tool_name || saved_args != Some(&req.arguments) {
+            return Err(format!(
+                "nested call key `{}` reused with mismatched tool or arguments",
+                req.key
+            ));
+        }
+        if let Some(res_val) = existing.get("result")
+            && let Ok(parsed) = serde_json::from_value::<NestedToolExecutionResult>(res_val.clone())
+        {
+            return Ok(Some(NestedToolOutcome::Completed(parsed)));
+        }
+        if let Some(tid_raw) = existing.get("taskId").and_then(JsonValue::as_u64)
+            && let Some(tid) = TaskId::new(tid_raw)
+        {
+            return Ok(Some(NestedToolOutcome::Handle { task_id: tid }));
+        }
+        Ok(None)
+    }
+
+    async fn spawn_async_nested_tool(
+        &self,
+        cid: ConversationId,
+        parent_tid: TaskId,
+        target_name: String,
+        nested_call_id: String,
+        tool: Arc<dyn pcode_extension::ToolHandler>,
+        req: NestedToolRequest,
+    ) -> Result<NestedToolOutcome, String> {
+        let abandon = self.caller_is_unsafe;
+        let req_key = req.key;
+        let req_args = req.arguments;
+        let req_tool = req.tool_name;
+        let nested_id_for_live = nested_call_id.clone();
+        let child_tid = self
+            .session
+            .commit(CommitOptions::default(), async move |tx| {
+                tx.write(move |w| {
+                    let cp = ToolCheckpoint::Execute {
+                        tool: target_name.clone(),
+                        arguments: req_args.clone(),
+                        intent_safe: tool.descriptor().replay_policy == ReplayPolicy::Safe,
+                        wake: None,
+                        checkpoint: None,
+                    }
+                    .to_json()?;
+                    let child_id = w.create_task(
+                        TASK_TOOL,
+                        5,
+                        json!({
+                            "nested": true,
+                            "callId": nested_id_for_live,
+                            "tool": target_name,
+                            "arguments": req_args,
+                            "parentTaskId": parent_tid.get(),
+                            "nestedKey": req_key,
+                        }),
+                        cp,
+                        &TaskCreateOptions {
+                            ownership: TaskOwnership::Task(parent_tid),
+                            conversation_id: cid,
+                            background: false,
+                            abandon_on_restart: abandon,
+                        },
+                    )?;
+                    let mut spec = nested_call_doc_spec();
+                    spec.initial.insert("tool".to_owned(), json!(req_tool));
+                    spec.initial
+                        .insert("arguments".to_owned(), JsonValue::Object(req_args));
+                    spec.initial
+                        .insert("taskId".to_owned(), json!(child_id.get()));
+                    let _doc = w.create_doc(
+                        &spec,
+                        DocumentScope::Task {
+                            task_id: parent_tid,
+                        },
+                        Some(req_key),
+                    )?;
+                    mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                        live.nested_tools.push(ToolSlot {
+                            task_id: Some(child_id),
+                            call_id: nested_call_id,
+                            tool_name: target_name,
+                            status: ToolSlotStatus::Pending,
+                            unoffered: false,
+                            output: String::new(),
+                            result_entry_id: None,
+                            dropped_bytes: 0,
+                            dropped_lines: 0,
+                            duration_ms: None,
+                            diagnostics: Vec::new(),
+                        });
+                        Ok(())
+                    })?;
+                    Ok(child_id)
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(NestedToolOutcome::Handle { task_id: child_tid })
+    }
+
+    async fn run_inline_nested_tool(
+        &self,
+        parent_tid: TaskId,
+        nested_call_id: String,
+        ext_reg: &ExtensionRegistry,
+        tool: Arc<dyn pcode_extension::ToolHandler>,
+        req: NestedToolRequest,
+    ) -> Result<NestedToolOutcome, String> {
+        let started_ms = self.runtime.now_ms();
+        let child_ctx = ScopedTaskContext::new(
+            Arc::clone(&self.session),
+            self.settings.clone(),
+            self.runtime,
+            nested_call_id,
+            None,
+            None,
+        )
+        .with_extensions(
+            ext_reg.clone(),
+            tool.descriptor().replay_policy == ReplayPolicy::Unsafe,
+        );
+
+        let exec_res = tool.execute(&req.arguments, &child_ctx).await;
+        let duration_ms = Some(self.runtime.now_ms().saturating_sub(started_ms));
+        let (content, details, is_error) = match exec_res {
+            Ok(ToolExecutionOutput::Result {
+                content,
+                details,
+                is_error,
+                ..
+            }) => (content, details, is_error),
+            Ok(ToolExecutionOutput::Park(_)) => {
+                return Err(
+                    "nested tool requested park; use execute_tool with wait=false and ToolPark::Wait"
+.to_owned(),
+                );
+            }
+            Err(err) => (err, None, true),
+        };
+
+        let (subject, diagnostics) = extract_bounded_subject(&tool, &req.arguments, &content);
+        let nested_result = NestedToolExecutionResult {
+            task_id: parent_tid,
+            content,
+            is_error,
+            details,
+            subject,
+            duration_ms,
+            diagnostics,
+        };
+        let result_val = serde_json::to_value(&nested_result).map_err(|e| e.to_string())?;
+        let req_key = req.key;
+        let req_tool = req.tool_name;
+        let req_args = req.arguments;
+        self.runtime
+            .commit(CommitOptions::default(), move |w, _cur| {
+                let mut spec = nested_call_doc_spec();
+                spec.initial.insert("tool".to_owned(), json!(req_tool));
+                spec.initial
+                    .insert("arguments".to_owned(), JsonValue::Object(req_args));
+                spec.initial.insert("result".to_owned(), result_val);
+                let _doc = w.create_doc(
+                    &spec,
+                    DocumentScope::Task {
+                        task_id: parent_tid,
+                    },
+                    Some(req_key),
+                )?;
+                Ok(None)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(NestedToolOutcome::Completed(nested_result))
+    }
+
+    async fn execute_nested_tool(
+        &self,
+        req: NestedToolRequest,
+    ) -> Result<NestedToolOutcome, String> {
+        if req.key.is_empty() || req.key.contains('\0') {
+            return Err("nested tool key must be non-empty and valid".to_owned());
+        }
+        let Some(ref ext_reg) = self.extensions else {
+            return Err("nested execute_tool unavailable outside tool context".to_owned());
+        };
+        let cid = self.runtime.conversation_id();
+        let parent_tid = self.runtime.task_id();
+        if let Some(cached) = self.lookup_existing_nested_call(parent_tid, &req).await? {
+            return Ok(cached);
+        }
+
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT)
+            .await
+            .map_err(|e| e.to_string())?;
+        let resolved = ext_reg.resolve_agent(&agent);
+
+        let target_name = match &req.namespace {
+            Some(ns) => {
+                let qualified = format!("{ns}__{}", req.tool_name);
+                if resolved.callable.contains_key(&qualified) {
+                    qualified
+                } else if resolved.namespaces.get(ns).is_some_and(|n| n.pending) {
+                    return Err(format!("namespace `{ns}` is pending connection"));
+                } else {
+                    req.tool_name.clone()
+                }
+            }
+            None => req.tool_name.clone(),
+        };
+        let Some(tool) = resolved.callable.get(&target_name).cloned() else {
+            return Err(format!("callable tool `{target_name}` not found"));
+        };
+        let nested_call_id = format!("{}/{}", self.call_id, req.key);
+
+        if !req.wait {
+            return self
+                .spawn_async_nested_tool(cid, parent_tid, target_name, nested_call_id, tool, req)
+                .await;
+        }
+        self.run_inline_nested_tool(parent_tid, nested_call_id, ext_reg, tool, req)
+            .await
+    }
+}
+
 impl ToolExecutionContext for ScopedTaskContext<'_> {
     fn call_id(&self) -> &str {
         &self.call_id
@@ -103,6 +430,11 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
                 .commit_deferred(within_ms, move |w, _cur| {
                     mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
                         for slot in &mut live.tools {
+                            if slot.task_id == Some(tid) {
+                                slot.output.push_str(&chunk);
+                            }
+                        }
+                        for slot in &mut live.nested_tools {
                             if slot.task_id == Some(tid) {
                                 slot.output.push_str(&chunk);
                             }
@@ -167,6 +499,20 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
             .map_err(|err| err.to_string())?;
             Ok(outcome.submission_id)
         })
+    }
+
+    fn task_outcomes<'a>(
+        &'a self,
+        ids: &'a [TaskId],
+    ) -> BoxFuture<'a, Result<Vec<pcode_session::TaskOutcome>, String>> {
+        Box::pin(async move { self.runtime.outcomes(ids).await.map_err(|e| e.to_string()) })
+    }
+
+    fn execute_tool<'a>(
+        &'a self,
+        req: NestedToolRequest,
+    ) -> BoxFuture<'a, Result<NestedToolOutcome, String>> {
+        Box::pin(async move { self.execute_nested_tool(req).await })
     }
 }
 

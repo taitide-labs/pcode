@@ -1,4 +1,4 @@
-//! Outbound storage contract with prefix-atomic multi-batch commits and cursor scans (`spec.md §10`).
+//! Outbound storage contract with prefix-atomic multi-batch commits and cursor scans.
 
 mod memory;
 
@@ -57,7 +57,7 @@ pub struct EntryQuery {
     pub min_entry_id: Option<EntryId>,
     /// Inclusive upper entry ID bound.
     pub max_entry_id: Option<EntryId>,
-    /// Scan ordering (default descending per `spec.md §10`).
+    /// Scan ordering (default descending).
     pub order: ScanOrder,
 }
 
@@ -100,7 +100,7 @@ pub struct DocumentQuery {
     pub kind: Option<String>,
 }
 
-/// Single atomic write action within a storage commit batch (`spec.md §10`).
+/// Single atomic write action within a storage commit batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum StorageWrite {
@@ -132,7 +132,7 @@ pub enum StorageWrite {
     DocumentRetire { id: DocumentId },
 }
 
-/// Deterministic outcome of [`Storage::commit`] (`group-commit.md §3.1`).
+/// Deterministic outcome of [`Storage::commit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitOutcome {
     /// Every batch in the call was persisted durably.

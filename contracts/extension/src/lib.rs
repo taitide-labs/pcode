@@ -13,7 +13,9 @@ pub use traits::{
 };
 pub use types::{
     AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeCompactDecision,
-    BeforeCompactInput, BeforeToolDecision, ExtensionMetadata, ExtensionTaskStep, HookTaskRequest,
-    PromptInput, ReplayPolicy, ToolControl, ToolDescriptor, ToolExecutionOutput, ToolPark,
+    BeforeCompactInput, BeforeToolDecision, ExtensionMetadata, ExtensionNamespace,
+    ExtensionTaskStep, HarnessReport, HookTaskRequest, NestedToolExecutionResult,
+    NestedToolOutcome, NestedToolRequest, PromptInput, ReplayPolicy, ReportKind, RunEndKind,
+    RunEndSummary, ToolCaller, ToolControl, ToolDescriptor, ToolExecutionOutput, ToolPark,
     YieldHookDecision,
 };

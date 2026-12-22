@@ -1,5 +1,5 @@
 //! Strongly-typed durable task inputs, phase checkpoints, and terminal results for the three
-//! built-in Harness tasks (`pi.generation`, `pi.tool`, `pi.compaction`).
+//! built-in Harness tasks (`pcode.generation`, `pcode.tool`, `pcode.compaction`).
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::ToolControl;
@@ -7,7 +7,7 @@ use pcode_harness_public::CompactionReason;
 use pcode_session::{EntryId, SessionError, TaskId};
 use serde::{Deserialize, Serialize};
 
-/// Strongly-typed phase checkpoint for `pi.generation` v3 (`spec.md §8.3, §8.5`, `suspendable/spec.md §6`).
+/// Strongly-typed phase checkpoint for `pcode.generation` v3.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub enum GenerationCheckpoint {
@@ -43,7 +43,16 @@ pub enum GenerationCheckpoint {
         until: u64,
         error: String,
     },
-    /// Waiting on spawned `pi.tool` child tasks (and remaining sequential call IDs in `pending`).
+    /// Durable polling sleep for a deferred provider response handle.
+    Poll {
+        attempt: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compacted: Option<TaskId>,
+        model: String,
+        handle: String,
+        until: u64,
+    },
+    /// Waiting on spawned `pcode.tool` child tasks (and remaining sequential call IDs in `pending`).
     Tools {
         assistant: EntryId,
         tools: Vec<TaskId>,
@@ -66,7 +75,7 @@ pub enum GenerationCheckpoint {
     },
     /// Answer entry appended; run inputs remain open while `onYield` review tasks run.
     Yield { answer: EntryId, tasks: Vec<TaskId> },
-    /// Answer committed and inputs settled; holding `pi.live.run` while `afterRun` hooks are queried (`spec.md §8.3`).
+    /// Answer committed and inputs settled; holding `pcode.live.run` while `afterRun` hooks are queried.
     Finish { answer: EntryId },
     /// Waiting on `afterRun` child tasks before running the final inbox boundary and closing the run.
     Drain { answer: EntryId, tasks: Vec<TaskId> },
@@ -76,19 +85,19 @@ impl GenerationCheckpoint {
     /// Serializes checkpoint to JSON for `Session` persistence.
     pub fn to_json(&self) -> Result<JsonValue, SessionError> {
         serde_json::to_value(self).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("failed to encode pi.generation checkpoint: {err}"),
+            detail: format!("failed to encode pcode.generation checkpoint: {err}"),
         })
     }
 
     /// Decodes a persisted JSON checkpoint into a typed [`GenerationCheckpoint`].
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pi.generation checkpoint: {err}"),
+            detail: format!("invalid pcode.generation checkpoint: {err}"),
         })
     }
 }
 
-/// Terminal result payload of `pi.generation`.
+/// Terminal result payload of `pcode.generation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationTaskResult {
@@ -96,7 +105,7 @@ pub struct GenerationTaskResult {
     pub entry_id: EntryId,
 }
 
-/// Durable input payload of `pi.tool` v5 (`spec.md §8.5`).
+/// Durable input payload of `pcode.tool` v5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolTaskInput {
@@ -117,17 +126,28 @@ impl ToolTaskInput {
     /// Decodes persisted JSON task input into a typed [`ToolTaskInput`].
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pi.tool input: {err}"),
+            detail: format!("invalid pcode.tool input: {err}"),
         })
     }
 }
 
-/// Strongly-typed phase checkpoint for `pi.tool` v5 (`spec.md §8.5`, `suspendable/spec.md §4–§5`).
+/// Strongly-typed three-phase checkpoint for `pcode.tool` v5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub enum ToolCheckpoint {
-    /// Initial / gate-re-entry phase evaluating `beforeTool` hooks and starting execution.
+    /// Initial / gate-re-entry phase evaluating `beforeTool` hooks before committing execution intent.
     Call,
+    /// Execution intent committed durably prior to running `ToolHandler::execute`.
+    Execute {
+        tool: String,
+        arguments: JsonObject,
+        #[serde(default, rename = "intentSafe")]
+        intent_safe: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<pcode_session::WakeReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<JsonValue>,
+    },
     /// Tool durably parked via `Sleep` or `Wait` and awaiting wake re-entry.
     Parked {
         tool: String,
@@ -140,30 +160,30 @@ impl ToolCheckpoint {
     /// Serializes checkpoint to JSON for `Session` persistence.
     pub fn to_json(&self) -> Result<JsonValue, SessionError> {
         serde_json::to_value(self).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("failed to encode pi.tool checkpoint: {err}"),
+            detail: format!("failed to encode pcode.tool checkpoint: {err}"),
         })
     }
 
     /// Decodes a persisted JSON checkpoint into a typed [`ToolCheckpoint`].
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pi.tool checkpoint: {err}"),
+            detail: format!("invalid pcode.tool checkpoint: {err}"),
         })
     }
 }
 
-/// Terminal result payload of `pi.tool`.
+/// Terminal result payload of `pcode.tool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolTaskResult {
-    /// Committed `pi.toolResult` entry ID.
+    /// Committed `pcode.tool-result` entry ID.
     pub entry_id: EntryId,
-    /// Post-execution control directives consumed by `pi.generation`.
+    /// Post-execution control directives consumed by `pcode.generation`.
     #[serde(default)]
     pub control: ToolControl,
 }
 
-/// Durable input payload of `pi.compaction` v1 (`spec.md §8.7`).
+/// Durable input payload of `pcode.compaction` v1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionTaskInput {
@@ -178,12 +198,12 @@ impl CompactionTaskInput {
     /// Decodes persisted JSON task input into a typed [`CompactionTaskInput`].
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pi.compaction input: {err}"),
+            detail: format!("invalid pcode.compaction input: {err}"),
         })
     }
 }
 
-/// Strongly-typed O(1) phase checkpoint for `pi.compaction` v1 (`spec.md §8.7`).
+/// Strongly-typed O(1) three-phase checkpoint for `pcode.compaction` v1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub enum CompactionCheckpoint {
@@ -197,20 +217,29 @@ pub enum CompactionCheckpoint {
         #[serde(default)]
         attempt: u32,
     },
+    /// Backoff sleep after a retryable summarization failure before retrying `Summarize`.
+    Retry {
+        tail: EntryId,
+        #[serde(rename = "firstKept")]
+        first_kept: EntryId,
+        attempt: u32,
+        until: u64,
+        error: String,
+    },
 }
 
 impl CompactionCheckpoint {
     /// Serializes checkpoint to JSON for `Session` persistence.
     pub fn to_json(&self) -> Result<JsonValue, SessionError> {
         serde_json::to_value(self).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("failed to encode pi.compaction checkpoint: {err}"),
+            detail: format!("failed to encode pcode.compaction checkpoint: {err}"),
         })
     }
 
     /// Decodes a persisted JSON checkpoint into a typed [`CompactionCheckpoint`].
     pub fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         serde_json::from_value(value.clone()).map_err(|err| SessionError::InvalidTaskState {
-            detail: format!("invalid pi.compaction checkpoint: {err}"),
+            detail: format!("invalid pcode.compaction checkpoint: {err}"),
         })
     }
 }

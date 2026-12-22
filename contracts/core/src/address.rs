@@ -19,7 +19,7 @@ pub enum DocumentScopeKey {
 /// Unique live address of a document (`kind + scope + optional family key`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DocumentAddress {
-    /// Stable document definition kind name (e.g., `pi.live`, `pi.inbox`).
+    /// Stable document definition kind name (e.g., `pcode.live`, `pcode.inbox`).
     pub kind: String,
     /// Owning scope key.
     pub scope: DocumentScopeKey,

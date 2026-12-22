@@ -1,5 +1,5 @@
-//! `Tools` and `AfterTools` phases of `pi.generation`: Parallel & Sequential tool execution,
-//! `unoffered` marking, `afterTools` hook tasks, and atomic in-transaction round completion (`spec.md §8.5`).
+//! `Tools` and `AfterTools` phases of `pcode.generation`: Parallel & Sequential tool execution,
+//! `unoffered` marking, `afterTools` hook tasks, and atomic in-transaction round completion.
 
 use pcode_extension::ToolControl;
 use pcode_harness_domain::{
@@ -28,7 +28,10 @@ use crate::tasks::hook_ctx::ScopedTaskContext;
 
 use super::GenerationTaskHandler;
 use super::hooks::{create_hook_child_tasks, has_after_tools_terminate};
-use super::settle::{apply_final_boundary, settle_run_inputs_in_tx, start_successor_if_needed};
+use super::settle::{
+    apply_after_failed_run_policy, apply_final_boundary, settle_run_inputs_in_tx,
+    start_successor_if_needed,
+};
 
 fn spawn_one_tool_task(
     w: &mut WriteTx<'_>,
@@ -70,12 +73,20 @@ fn apply_round_controls_in_tx(
     active_start: &mut Option<EntryId>,
 ) -> Result<AgentState, SessionError> {
     let mut agent: AgentState = read_candidate_doc_typed(w, cid, DOC_AGENT)?;
-    if !add_tools.is_empty()
-        && let Some(ref mut allowed) = agent.tools
-    {
+    if !add_tools.is_empty() {
         for name in add_tools {
-            if !allowed.contains(&name) {
-                allowed.push(name);
+            if !agent.added_tools.contains(&name) {
+                agent.added_tools.push(name.clone());
+            }
+            if let Some(ref mut allowed) = agent.tools
+                && !allowed.contains(&name)
+            {
+                allowed.push(name.clone());
+            }
+            if let Some(ref mut model_allowed) = agent.model_tools
+                && !model_allowed.contains(&name)
+            {
+                model_allowed.push(name);
             }
         }
         write_doc_diff(w, cid, &agent_doc_spec(), &agent)?;
@@ -107,6 +118,45 @@ struct RoundDecision<'a> {
     settings: &'a HarnessSettings,
     active_start: &'a mut Option<EntryId>,
     now_ms: u64,
+}
+
+fn fail_turn_limit_in_tx(
+    w: &mut WriteTx<'_>,
+    live: &mut LiveState,
+    inbox: &mut InboxState,
+    dec: &mut RoundDecision<'_>,
+    turns: u32,
+) -> Result<(), SessionError> {
+    let failed_inputs = live
+        .run
+        .as_ref()
+        .map(|r| r.inputs.clone())
+        .unwrap_or_default();
+    let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
+    settle_run_inputs_in_tx(
+        w,
+        live,
+        SubmissionStatus::Unanswered,
+        None,
+        Some(RunFailureReason::TurnLimit.as_str()),
+        dec.now_ms,
+    )?;
+    live.run_failure = Some(RunFailure {
+        task_id: dec.tid,
+        inputs: failed_inputs,
+        reason: RunFailureReason::TurnLimit,
+        detail: Some(format!("{turns} turns")),
+        first_entry,
+    });
+    apply_after_failed_run_policy(
+        w,
+        dec.cid,
+        live,
+        inbox,
+        dec.settings,
+        dec.active_start,
+        dec.now_ms,
+    )
 }
 
 fn apply_round_decision_in_tx(
@@ -146,28 +196,7 @@ fn apply_round_decision_in_tx(
     }
 
     if turns >= dec.max_turns {
-        let failed_inputs = live
-            .run
-            .as_ref()
-            .map(|r| r.inputs.clone())
-            .unwrap_or_default();
-        let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
-        settle_run_inputs_in_tx(
-            w,
-            live,
-            SubmissionStatus::Unanswered,
-            None,
-            Some(RunFailureReason::TurnLimit.as_str()),
-            dec.now_ms,
-        )?;
-        live.run_failure = Some(RunFailure {
-            task_id: dec.tid,
-            inputs: failed_inputs,
-            reason: RunFailureReason::TurnLimit,
-            detail: Some(format!("{turns} turns")),
-            first_entry,
-        });
-        return Ok(());
+        return fail_turn_limit_in_tx(w, live, inbox, dec, turns);
     }
 
     let applied = apply_boundary_in_tx(
@@ -285,6 +314,10 @@ impl GenerationTaskHandler {
                         unoffered: !offered,
                         output: String::new(),
                         result_entry_id: None,
+                        dropped_bytes: 0,
+                        dropped_lines: 0,
+                        duration_ms: None,
+                        diagnostics: Vec::new(),
                     });
                 }
 
@@ -391,14 +424,14 @@ impl GenerationTaskHandler {
             .iter()
             .filter_map(|s| s.result_entry_id)
             .collect();
-        let hook_ctx = ScopedTaskContext {
-            session: Arc::clone(&self.session),
-            settings: self.settings.clone(),
+        let hook_ctx = ScopedTaskContext::new(
+            Arc::clone(&self.session),
+            self.settings.clone(),
             runtime,
-            call_id: String::new(),
-            wake: None,
-            checkpoint: None,
-        };
+            String::new(),
+            None,
+            None,
+        );
         let mut hook_terminate = false;
         let mut hook_tasks = Vec::new();
         for hook in &resolved.hooks {

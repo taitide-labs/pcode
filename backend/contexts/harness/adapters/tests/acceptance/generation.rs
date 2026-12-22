@@ -1,7 +1,7 @@
-//! Intent tests for `pi.generation` resilience: streaming deferred deltas, retryable backoff,
-//! automatic overflow & threshold blocking compaction, and two-phase `Finish -> Drain` `afterRun`.
+//! Black-box BDD acceptance tests for `pcode.generation` v3: streaming deferred deltas,
+//! retryable backoff, overflow blocking compaction, `onYield` continue, and two-phase `afterRun`.
 
-use crate::tests::support::{input_draft, open_memory_env, text_response};
+use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
 use pcode_delta::JsonValue;
 use pcode_extension::{
     BoxFuture, ExtensionBundle, ExtensionHooks, ExtensionMetadata, ExtensionTaskHandler,
@@ -161,36 +161,41 @@ async fn streaming_generation_publishes_deferred_deltas_on_pi_live() {
         text_response("Hello world"),
     );
 
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    let Ok(mut watch) = env.harness.watch_live(cid).await else {
-        return;
-    };
+        .expect("create conversation");
+    let mut watch = env.harness.watch_live(cid).await.expect("watch pcode.live");
 
-    assert!(
-        env.harness
-            .submit(
-                cid,
-                input_draft("greet", None, WhenBusy::Steer, OnAbortPolicy::Withdraw)
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
-
-    let mut saw_partial = false;
-    while let Some(Ok(frame)) = watch.try_next_frame() {
-        if let Some(gm) = frame.value.get("generationMessage")
-            && gm.get("content").and_then(JsonValue::as_str) == Some("Hello ")
-        {
-            saw_partial = true;
+    let watcher = tokio::spawn(async move {
+        let mut saw_partial = false;
+        while let Ok(frame) = watch.next_frame().await {
+            if let Some(gm) = frame.value.get("generationMessage")
+                && let Some(text) = gm.get("content").and_then(JsonValue::as_str)
+                && !text.is_empty()
+            {
+                saw_partial = true;
+                break;
+            }
         }
-    }
+        saw_partial
+    });
+    tokio::task::yield_now().await;
+
+    let _ = env
+        .harness
+        .submit(
+            cid,
+            input_draft("greet", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit greet");
+    env.harness.run_until_idle().await.expect("run until idle");
+    assert_harness_invariants(&env.harness, cid).await;
+    env.harness.close().await.expect("close harness");
+
+    let saw_partial = watcher.await.expect("watcher task joined");
     assert!(saw_partial);
 }
 
@@ -210,38 +215,43 @@ async fn retryable_model_error_sleeps_with_backoff_and_succeeds_after_clock_adva
         }));
     env.provider.push_response(Ok(text_response("recovered")));
 
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    let Ok(sub) = env
+        .expect("create conversation");
+    let sub = env
         .harness
         .submit(
             cid,
             input_draft("try me", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
         )
         .await
-    else {
-        return;
-    };
+        .expect("submit");
 
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
-    let Ok(wake) = env.harness.wake().await else {
-        return;
-    };
+    env.harness
+        .run_until_idle()
+        .await
+        .expect("run first attempt");
+    let wake = env.harness.wake().await.expect("query wake");
     assert!(!wake.active);
     assert_eq!(wake.at, Some(11_000));
 
     env.clock.advance_ms(1_000);
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+    env.harness
+        .run_until_idle()
+        .await
+        .expect("run retry attempt");
     assert_eq!(env.provider.recorded_requests().len(), 2);
     assert!(matches!(
-        env.harness.session().get_submission(sub.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Done
-    ));
+            env.harness
+    .session()
+    .get_submission(sub.submission_id)
+    .await
+    .expect("get submission"),
+            Some(ref r) if r.status == SubmissionStatus::Done
+        ));
+    assert_harness_invariants(&env.harness, cid).await;
 }
 
 #[tokio::test]
@@ -264,30 +274,27 @@ async fn context_overflow_spawns_blocking_compaction_and_retries_request() {
     env.provider
         .push_response(Ok(text_response("final answer after compaction")));
 
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    assert!(
-        env.harness
-            .submit(
-                cid,
-                input_draft(
-                    &"A".repeat(200),
-                    None,
-                    WhenBusy::FollowUp,
-                    OnAbortPolicy::Withdraw
-                ),
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .expect("create conversation");
+    let _ = env
+        .harness
+        .submit(
+            cid,
+            input_draft(
+                &"A".repeat(200),
+                None,
+                WhenBusy::FollowUp,
+                OnAbortPolicy::Withdraw,
+            ),
+        )
+        .await
+        .expect("submit turn 1");
+    env.harness.run_until_idle().await.expect("run turn 1");
 
-    let Ok(sub2) = env
+    let sub2 = env
         .harness
         .submit(
             cid,
@@ -299,18 +306,19 @@ async fn context_overflow_spawns_blocking_compaction_and_retries_request() {
             ),
         )
         .await
-    else {
-        return;
-    };
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .expect("submit turn 2");
+    env.harness.run_until_idle().await.expect("run turn 2");
     assert!(matches!(
-        env.harness.session().get_submission(sub2.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Done
-    ));
-    let Ok(ctx) = env.harness.context(cid, None).await else {
-        return;
-    };
+            env.harness
+    .session()
+    .get_submission(sub2.submission_id)
+    .await
+    .expect("get sub2"),
+            Some(ref r) if r.status == SubmissionStatus::Done
+        ));
+    let ctx = env.harness.context(cid, None).await.expect("get context");
     assert!(ctx.head.is_some());
+    assert_harness_invariants(&env.harness, cid).await;
 }
 
 #[tokio::test]
@@ -323,36 +331,36 @@ async fn on_yield_continues_run_and_two_phase_after_run_receives_real_answer_ent
     env.provider.push_response(Ok(text_response("DRAFT text")));
     env.provider.push_response(Ok(text_response("FINAL text")));
 
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    let Ok(sub) = env
+        .expect("create conversation");
+    let sub = env
         .harness
         .submit(
             cid,
             input_draft("write", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
         )
         .await
-    else {
-        return;
-    };
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .expect("submit");
+    env.harness.run_until_idle().await.expect("run until idle");
 
-    let Ok(Some(rec)) = env
+    let rec = env
         .harness
         .session()
         .get_submission(sub.submission_id)
         .await
-    else {
-        return;
-    };
+        .expect("get submission")
+        .expect("submission record present");
     assert_eq!(rec.status, SubmissionStatus::Done);
-    let real_answer_id = rec.data.get("answerEntryId").and_then(JsonValue::as_u64);
-    assert!(real_answer_id.is_some_and(|id| id > 1));
+    let real_answer_id = rec
+        .data
+        .get("answerEntryId")
+        .and_then(JsonValue::as_u64)
+        .expect("answerEntryId on done submission");
+    assert!(real_answer_id > 1);
     let seen = audited.lock().map_or_else(|_| Vec::new(), |g| g.clone());
-    assert_eq!(seen, vec![real_answer_id.unwrap_or(0)]);
+    assert_eq!(seen, vec![real_answer_id]);
+    assert_harness_invariants(&env.harness, cid).await;
 }

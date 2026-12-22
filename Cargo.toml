@@ -22,6 +22,7 @@ members = [
   "backend/runtime",
   "backend/transports",
   "apps/app",
+  "e2e/extension-contract",
 ]
 
 [workspace.package]
@@ -90,8 +91,8 @@ needless_pass_by_value = "deny"
 cloned_instead_of_copied = "deny"
 clone_on_ref_ptr = "deny"
 mod_module_files = "forbid"
-tests_outside_test_module = "forbid"
 inline_modules = "deny"
+ignore_without_reason = "deny"
 
 [profile.dev]
 debug = "line-tables-only"

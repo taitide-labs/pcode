@@ -1,4 +1,4 @@
-//! Synchronous command/query DTOs published by the Harness bounded context (`spec.md §2.2, §6, §9`).
+//! Synchronous command/query DTOs published by the Harness bounded context.
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_session::{
@@ -8,7 +8,7 @@ use pcode_session::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Deterministic queue drain mode for steer and follow-up items (`spec.md §6`).
+/// Deterministic queue drain mode for steer and follow-up items.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum QueueMode {
@@ -19,7 +19,7 @@ pub enum QueueMode {
     All,
 }
 
-/// Execution strategy for multiple tool calls returned in one assistant turn (`spec.md §8.5`).
+/// Execution strategy for multiple tool calls returned in one assistant turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolExecutionMode {
@@ -61,15 +61,15 @@ pub enum OnAbortPolicy {
     /// Withdraw the queued input during conversation abort.
     #[default]
     Withdraw,
-    /// Keep the queued input in `pi.inbox` during conversation abort (`spec.md §6`).
+    /// Keep the queued input in `pcode.inbox` during conversation abort.
     Keep,
 }
 
-/// Policy controlling queued inputs when a run fails (`spec.md §6`).
+/// Policy controlling queued inputs when a run fails.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AfterFailedRunPolicy {
-    /// Leave queued inputs in `pi.inbox`.
+    /// Leave queued inputs in `pcode.inbox`.
     #[default]
     Keep,
     /// Immediately run a final boundary to start the next queued input.
@@ -78,7 +78,7 @@ pub enum AfterFailedRunPolicy {
     Withdraw,
 }
 
-/// Closed taxonomy of reasons a run ended without answering (`spec.md §8.2`).
+/// Closed taxonomy of reasons a run ended without answering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunFailureReason {
@@ -123,7 +123,7 @@ impl RunFailureReason {
     }
 }
 
-/// Durable backoff retry policy for transient model provider errors (`spec.md §8.3`).
+/// Durable backoff retry policy for transient model provider errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetrySettings {
@@ -157,13 +157,13 @@ impl RetrySettings {
     }
 }
 
-/// Automatic and manual compaction token thresholds (`spec.md §8.7`).
+/// Automatic and manual compaction token thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionSettings {
     /// Recent token budget preserved verbatim when selecting a compaction cut.
     pub keep_recent_tokens: usize,
-    /// Optional token threshold at which `pi.generation` triggers blocking compaction before a request.
+    /// Optional token threshold at which `pcode.generation` triggers blocking compaction before a request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold_tokens: Option<usize>,
 }
@@ -177,16 +177,16 @@ impl Default for CompactionSettings {
     }
 }
 
-/// Optional notification target delivered `pi.submission-settled` when a submission settles.
+/// Optional notification target delivered `pcode.submission-settled` when a submission settles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionNotify {
-    /// Live task receiving `pi.submission-settled`.
+    /// Live task receiving `pcode.submission-settled`.
     pub task_id: TaskId,
-    /// Single-use signal key under `pi.submission-settled`.
+    /// Single-use signal key under `pcode.submission-settled`.
     pub key: String,
 }
 
-/// Submission request admitted into a conversation (`spec.md §6`).
+/// Submission request admitted into a conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitDraft {
     /// User input that starts or steers an agent run.
@@ -228,7 +228,7 @@ pub struct SubmitOutcome {
     pub run_task_id: Option<TaskId>,
 }
 
-/// Ordered item queued inside `pi.inbox` (`spec.md §6`).
+/// Ordered item queued inside `pcode.inbox`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum InboxItem {
@@ -268,7 +268,7 @@ impl InboxItem {
     }
 }
 
-/// One queued input withdrawn during `Conversation::abort` (`spec.md §6`).
+/// One queued input withdrawn during `Conversation::abort`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WithdrawnInput {
     /// Conversation from which the input was withdrawn.
@@ -277,7 +277,7 @@ pub struct WithdrawnInput {
     pub item: InboxItem,
 }
 
-/// Result returned by `Conversation::abort` (`spec.md §5.4, §6`).
+/// Result returned by `Conversation::abort`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationAbortResult {
     /// Queued inputs withdrawn atomically in the abort commit (excluding `on_abort: Keep`).
@@ -286,7 +286,7 @@ pub struct ConversationAbortResult {
     pub aborted_tasks: Vec<TaskId>,
 }
 
-/// Conversation-level agent configuration persisted in `pi.agent` (`spec.md §2.2, §7.1`).
+/// Conversation-level agent configuration persisted in `pcode.agent`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentState {
@@ -308,6 +308,18 @@ pub struct AgentState {
     /// Optional working directory hint for execution environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Optional model thinking level passed through to the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    /// Optional model-visible tool filter separate from `tools` (supports deferred tool discovery).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_tools: Option<Vec<String>>,
+    /// Deferred tools explicitly activated during this conversation via `ToolControl.add_tools`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_tools: Vec<String>,
+    /// Optional conversation-specific compaction policy override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionSettings>,
 }
 
 /// Runtime Harness settings controlling queue drainage, retries, streaming, and compaction defaults.
@@ -322,18 +334,45 @@ pub struct HarnessSettings {
     pub tool_execution_mode: ToolExecutionMode,
     /// Handling of queued inputs after a failed run.
     pub after_failed_run: AfterFailedRunPolicy,
-    /// Default model when `pi.agent.model` is unset.
+    /// Default model when `pcode.agent.model` is unset.
     pub default_model: String,
-    /// Default max turns per run when `pi.agent.max_turns` is unset.
+    /// Default max turns per run when `pcode.agent.max_turns` is unset.
     pub default_max_turns: u32,
     /// Retry backoff policy for transient model failures.
     pub retry: RetrySettings,
     /// Automatic and manual compaction settings.
     pub compaction: CompactionSettings,
-    /// Flush window in milliseconds for deferred streaming progress commits to `pi.live`.
+    /// Flush window in milliseconds for deferred streaming progress commits to `pcode.live`.
     pub stream_persist_within_ms: u64,
     /// Consecutive host-crash restart limit.
     pub restart_limit: Option<u32>,
+    /// Per-model compaction threshold overrides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_compaction_overrides: BTreeMap<String, CompactionSettings>,
+    /// Open underlying Session in read-only inspection mode.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Idle cache retention window in milliseconds for unobserved documents.
+    #[serde(default = "default_retention_ms")]
+    pub document_retention_ms: u64,
+}
+
+const fn default_retention_ms() -> u64 {
+    600_000
+}
+
+impl HarnessSettings {
+    /// Resolves effective compaction policy: conversation override -> model override -> global default.
+    #[must_use]
+    pub fn resolve_compaction(&self, agent: &AgentState, model: &str) -> CompactionSettings {
+        if let Some(conv_override) = agent.compaction {
+            return conv_override;
+        }
+        if let Some(model_override) = self.model_compaction_overrides.get(model) {
+            return *model_override;
+        }
+        self.compaction
+    }
 }
 
 impl Default for HarnessSettings {
@@ -349,11 +388,14 @@ impl Default for HarnessSettings {
             compaction: CompactionSettings::default(),
             stream_persist_within_ms: 500,
             restart_limit: Some(5),
+            model_compaction_overrides: BTreeMap::new(),
+            read_only: false,
+            document_retention_ms: default_retention_ms(),
         }
     }
 }
 
-/// Reason a compaction task was triggered (`spec.md §8.7`).
+/// Reason a compaction task was triggered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CompactionReason {
@@ -377,7 +419,7 @@ impl CompactionReason {
     }
 }
 
-/// Result receipt of a `pi.compaction` task (`spec.md §8.7`).
+/// Result receipt of a `pcode.compaction` task.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionResult {
@@ -392,7 +434,7 @@ pub struct CompactionResult {
     pub skipped: bool,
 }
 
-/// Sliding window parameters for [`ConversationView`] (`spec.md §9.3`).
+/// Sliding window parameters for [`ConversationView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationWindow {
     /// Optional inclusive starting entry ID for initial window attachment.
@@ -413,7 +455,7 @@ impl Default for ConversationWindow {
     }
 }
 
-/// Zero-replay CQRS read view of one conversation (`spec.md §9.3`).
+/// Zero-replay CQRS read view of one conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationView {
     /// Conversation metadata record.
@@ -422,11 +464,11 @@ pub struct ConversationView {
     pub entries: Vec<pcode_session::EntryRecord>,
     /// Entry ID immediately preceding `entries`, if older history exists.
     pub before: Option<EntryId>,
-    /// Mounted built-in documents (`pi.agent`, `pi.live`, `pi.inbox`, `pi.provider`, `pi.usage`).
+    /// Mounted built-in documents (`pcode.agent`, `pcode.live`, `pcode.inbox`, `pcode.provider`, `pcode.usage`).
     pub docs: BTreeMap<String, JsonObject>,
 }
 
-/// Live task state summary projected into [`TaskGraph`] (`spec.md §9.4`).
+/// Live task state summary projected into [`TaskGraph`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum TaskGraphState {
@@ -450,7 +492,7 @@ pub enum TaskGraphState {
     Completing { outcome_status: String },
 }
 
-/// One live task node in [`TaskGraph`] (`spec.md §9.4`).
+/// One live task node in [`TaskGraph`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskGraphNode {
@@ -474,7 +516,7 @@ pub struct TaskGraphNode {
     pub blocked: Option<TaskBlockedReason>,
 }
 
-/// Read-only live task graph projection across the entire Session (`spec.md §9.4`).
+/// Read-only live task graph projection across the entire Session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskGraph {
     /// Every live task keyed by its decimal string ID.

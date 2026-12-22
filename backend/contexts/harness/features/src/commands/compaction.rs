@@ -1,4 +1,4 @@
-//! Compaction task admission registering live status in `pi.live.compactions` (`spec.md §8.7`).
+//! Compaction task admission registering live status in `pcode.live.compactions`.
 
 use pcode_harness_domain::{
     CompactionCheckpoint, CompactionStatus, CompactionTaskInput, HarnessError, LiveState,
@@ -12,7 +12,7 @@ use pcode_session::{
 
 use crate::doc_ops::mutate_doc_in_tx;
 
-/// Creates a `pi.compaction` v1 task inside `w` and atomically registers it in `pi.live.compactions`.
+/// Creates a `pcode.compaction` v1 task inside `w` and atomically registers it in `pcode.live.compactions`.
 pub fn spawn_compaction_in_tx(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
@@ -54,7 +54,7 @@ pub fn spawn_compaction_in_tx(
     Ok(task_id)
 }
 
-/// Starts a conversation-owned (non-blocking) `pi.compaction` task (`spec.md §8.7`).
+/// Starts a conversation-owned (non-blocking) `pcode.compaction` task.
 pub async fn start_compaction(
     session: &Session,
     conversation_id: ConversationId,

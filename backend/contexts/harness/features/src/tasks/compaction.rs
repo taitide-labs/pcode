@@ -1,19 +1,15 @@
-//! Built-in `pi.compaction` v1 task handler (`spec.md §8.7`, `harness:INV-05, INV-07`).
-//!
-//! Uses an O(1) `(tail, firstKept)` checkpoint, honors `beforeCompact` hooks, places blocking
-//! summaries directly while routing conversation-owned summaries through Write Submissions, and
-//! keeps `pi.live.compactions` accurate across completion, failure, and abort.
+//! Built-in `pcode.compaction` v1 three-phase task handler (`Select -> Summarize -> Retry`,
+//! , `harness:INV-05, INV-07`).
 
 use pcode_delta::JsonValue;
 use pcode_extension::{BeforeCompactDecision, BeforeCompactInput};
 use pcode_harness_domain::{
-    CompactionCheckpoint, CompactionFailure, CompactionTaskInput, DOC_AGENT, ENTRY_COMPACTION,
-    LiveState, ModelMessage, TASK_COMPACTION, is_stale_head_write, live_doc_spec,
-    messages_before_cut, select_compaction_range,
+    AssistantStopReason, CompactionCheckpoint, CompactionFailure, CompactionRetry,
+    CompactionTaskInput, DOC_AGENT, DOC_PROVIDER, ENTRY_COMPACTION, LiveState, ModelMessage,
+    ProviderState, TASK_COMPACTION, is_stale_head_write, live_doc_spec, messages_before_cut,
+    select_compaction_range,
 };
-use pcode_harness_public::{
-    AgentState, CompactionReason, CompactionResult, HarnessSettings, SubmitDraft,
-};
+use pcode_harness_public::{AgentState, CompactionReason, CompactionResult, HarnessSettings};
 use pcode_session::{
     BoxFuture, CommitOptions, ConversationId, EntryDraft, EntryHead, EntryId, NextTaskState,
     Session, SessionError, TaskHandler, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord,
@@ -23,16 +19,16 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::commands;
+use crate::commands::{AdmitContext, admit_write_in_tx};
 use crate::doc_ops::{
-    active_range_start_from_visible, load_visible_entries, mutate_doc_in_tx, read_doc_typed,
-    record_model_usage_in_tx,
+    load_visible_entries, mutate_doc_in_tx, read_candidate_live_and_inbox, read_doc_typed,
+    record_model_usage_in_tx, write_doc_diff,
 };
-use crate::{ExtensionRegistry, ModelProvider, ModelRequest};
+use crate::{ExtensionRegistry, ModelProvider, ModelProviderError, ModelRequest};
 
 use super::hook_ctx::ScopedTaskContext;
 
-/// Built-in `pi.compaction` v1 task handler (`spec.md §8.7`).
+/// Built-in `pcode.compaction` v1 task handler.
 pub struct CompactionTaskHandler {
     session: Arc<Session>,
     provider: Arc<dyn ModelProvider>,
@@ -53,7 +49,7 @@ fn encode_result(res: &CompactionResult) -> JsonValue {
 }
 
 impl CompactionTaskHandler {
-    /// Creates a `pi.compaction` handler wired to `session`, `provider`, `extensions`, and `settings`.
+    /// Creates a `pcode.compaction` handler wired to `session`, `provider`, `extensions`, and `settings`.
     #[must_use]
     pub fn new(
         session: Arc<Session>,
@@ -81,7 +77,7 @@ impl CompactionTaskHandler {
             .commit(CommitOptions::default(), move |w, _cur| {
                 mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
                     let _removed = live.remove_compaction(tid);
-                    if result.entry_id.is_some() || result.submission_id.is_some() {
+                    if result.entry_id.is_some() {
                         live.compaction_failure = None;
                     }
                     Ok(())
@@ -99,10 +95,14 @@ impl CompactionTaskHandler {
         tid: TaskId,
         trigger: CompactionReason,
         message: String,
+        usage_model: Option<(String, u64, u64)>,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
+                if let Some((ref model_key, inp, out)) = usage_model {
+                    record_model_usage_in_tx(w, cid, model_key, inp, out)?;
+                }
                 mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
                     let _removed = live.remove_compaction(tid);
                     live.compaction_failure = Some(CompactionFailure {
@@ -125,6 +125,8 @@ impl CompactionTaskHandler {
             .await
     }
 
+    /// Atomically places the compaction summary, records usage, clears `pcode.live.compactions`, and
+    /// finalizes the task in one single Session transaction (eliminating TOCTOU and split commits).
     async fn place_summary(
         &self,
         task: &TaskRecord,
@@ -136,6 +138,8 @@ impl CompactionTaskHandler {
         let cid = task.conversation_id;
         let tid = task.id;
         let blocking = task.owner_task_id.is_some();
+        let settings = self.settings.clone();
+        let now_ms = runtime.now_ms();
 
         let summary_draft = EntryDraft {
             kind: ENTRY_COMPACTION.to_owned(),
@@ -151,74 +155,70 @@ impl CompactionTaskHandler {
             by_task_id: Some(tid),
         };
 
-        if !blocking {
-            let sub_res = commands::submit(
-                &self.session,
-                &self.settings,
-                cid,
-                SubmitDraft::Write {
-                    draft: summary_draft,
-                    request_id: Some(format!("pi.compaction/{}", tid.get())),
-                    notify: None,
-                },
-            )
-            .await
-            .map_err(|err| SessionError::InvalidTaskState {
-                detail: err.to_string(),
-            })?;
-            let result = CompactionResult {
-                entry_id: sub_res.entry_id,
-                submission_id: Some(sub_res.submission_id),
-                skipped: false,
-            };
-            let payload = encode_result(&result);
-            return runtime
-                .commit(CommitOptions::default(), move |w, _cur| {
-                    if let Some((ref model_key, inp, out)) = usage_model {
-                        record_model_usage_in_tx(w, cid, model_key, inp, out)?;
-                    }
-                    mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
-                        let _removed = live.remove_compaction(tid);
-                        live.compaction_failure = None;
-                        Ok(())
-                    })?;
-                    Ok(Some(NextTaskState::Terminal {
-                        outcome: TaskOutcome::Completed { result: payload },
-                    }))
-                })
-                .await;
-        }
-
-        let visible_now = load_visible_entries(&self.session, cid, None).await?;
-        let active_start = active_range_start_from_visible(&visible_now);
-        let stale = is_stale_head_write(Some(EntryHead::Entry(first_kept)), active_start);
-
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
                 if let Some((ref model_key, inp, out)) = usage_model {
                     record_model_usage_in_tx(w, cid, model_key, inp, out)?;
                 }
-                let result = if stale {
-                    CompactionResult {
-                        entry_id: None,
-                        submission_id: None,
-                        skipped: true,
-                    }
-                } else {
-                    let eid = w.append_entry(cid, summary_draft)?;
-                    CompactionResult {
-                        entry_id: Some(eid),
-                        submission_id: None,
-                        skipped: false,
-                    }
-                };
-                mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                let mut active_start = w.latest_active_head(cid)?;
+
+                let result = if !blocking {
+                    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
+                    let mut ctx = AdmitContext {
+                        conversation_id: cid,
+                        live: &mut live,
+                        inbox: &mut inbox,
+                        settings: &settings,
+                        active_start: &mut active_start,
+                        now_ms,
+                    };
+                    let outcome = admit_write_in_tx(
+                        w,
+                        &mut ctx,
+                        summary_draft,
+                        Some(format!("compaction:{}", tid.get())),
+                        None,
+                    )?
+                    .map_err(|err| SessionError::InvalidTaskState {
+                        detail: err.to_string(),
+                    })?;
                     let _removed = live.remove_compaction(tid);
-                    if result.entry_id.is_some() {
+                    if outcome.entry_id.is_some() {
                         live.compaction_failure = None;
                     }
-                    Ok(())
-                })?;
+                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                    CompactionResult {
+                        entry_id: outcome.entry_id,
+                        submission_id: Some(outcome.submission_id),
+                        skipped: outcome.status == pcode_session::SubmissionStatus::Unanswered,
+                    }
+                } else {
+                    let stale =
+                        is_stale_head_write(Some(EntryHead::Entry(first_kept)), active_start);
+                    let res = if stale {
+                        CompactionResult {
+                            entry_id: None,
+                            submission_id: None,
+                            skipped: true,
+                        }
+                    } else {
+                        let eid = w.append_entry(cid, summary_draft)?;
+                        CompactionResult {
+                            entry_id: Some(eid),
+                            submission_id: None,
+                            skipped: false,
+                        }
+                    };
+                    mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                        let _removed = live.remove_compaction(tid);
+                        if res.entry_id.is_some() {
+                            live.compaction_failure = None;
+                        }
+                        Ok(())
+                    })?;
+                    res
+                };
+
                 Ok(Some(NextTaskState::Terminal {
                     outcome: TaskOutcome::Completed {
                         result: encode_result(&result),
@@ -239,11 +239,16 @@ impl CompactionTaskHandler {
             reason: CompactionReason::Manual,
             instructions: None,
         });
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let model = agent
+            .model
+            .clone()
+            .unwrap_or_else(|| self.settings.default_model.clone());
+        let policy = self.settings.resolve_compaction(&agent, &model);
+
         let visible = load_visible_entries(&self.session, cid, None).await?;
         let derived = derive_context(&visible);
-        let Some(selection) =
-            select_compaction_range(&derived, self.settings.compaction.keep_recent_tokens)
-        else {
+        let Some(selection) = select_compaction_range(&derived, policy.keep_recent_tokens) else {
             return self
                 .complete_and_cleanup(
                     cid,
@@ -258,16 +263,15 @@ impl CompactionTaskHandler {
                 .await;
         };
 
-        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
-        let hook_ctx = ScopedTaskContext {
-            session: Arc::clone(&self.session),
-            settings: self.settings.clone(),
+        let hook_ctx = ScopedTaskContext::new(
+            Arc::clone(&self.session),
+            self.settings.clone(),
             runtime,
-            call_id: String::new(),
-            wake: None,
-            checkpoint: None,
-        };
+            String::new(),
+            None,
+            None,
+        );
         let hook_in = BeforeCompactInput {
             conversation_id: cid,
             reason: input.reason.as_str().to_owned(),
@@ -319,11 +323,60 @@ impl CompactionTaskHandler {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal retry scheduling helper carrying checkpoint fields"
+    )]
+    async fn schedule_compaction_retry(
+        &self,
+        cid: ConversationId,
+        tid: TaskId,
+        tail: EntryId,
+        first_kept: EntryId,
+        attempt: u32,
+        detail: String,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
+        let from_ms = runtime.now_ms();
+        let delay = self.settings.retry.delay_ms(attempt.saturating_sub(1));
+        let until = from_ms.saturating_add(delay);
+        let next_attempt = attempt.saturating_add(1);
+        let cp = CompactionCheckpoint::Retry {
+            tail,
+            first_kept,
+            attempt: next_attempt,
+            until,
+            error: detail.clone(),
+        }
+        .to_json()?;
+        runtime
+            .commit(CommitOptions::default(), move |w, _cur| {
+                mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                    if let Some(slot) = live.compactions.iter_mut().find(|c| c.task_id == tid) {
+                        slot.attempt = next_attempt;
+                        slot.retry = Some(CompactionRetry {
+                            from: from_ms,
+                            at: until,
+                            error: detail,
+                        });
+                    }
+                    Ok(())
+                })?;
+                Ok(Some(NextTaskState::Sleeping {
+                    checkpoint: cp,
+                    until: Some(until),
+                    signals: Vec::new(),
+                }))
+            })
+            .await
+    }
+
     async fn run_summarize(
         &self,
         task: &TaskRecord,
         tail: EntryId,
         first_kept: EntryId,
+        attempt: u32,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
@@ -351,6 +404,8 @@ impl CompactionTaskHandler {
         }
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let provider_state: ProviderState =
+            read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
         let model = agent
             .model
             .unwrap_or_else(|| self.settings.default_model.clone());
@@ -372,28 +427,87 @@ impl CompactionTaskHandler {
             model: model.clone(),
             messages,
             tools: Vec::new(),
+            session_id: provider_state.session_id,
+            thinking_level: agent.thinking_level,
         };
         let response = match self.provider.complete(&request).await {
             Ok(resp) => resp,
+            Err(ModelProviderError::Retryable { detail })
+                if attempt <= self.settings.retry.max_retries =>
+            {
+                return self
+                    .schedule_compaction_retry(cid, tid, tail, first_kept, attempt, detail, runtime)
+                    .await;
+            }
             Err(err) => {
                 return self
-                    .fail_and_cleanup(cid, tid, input.reason, err.to_string(), runtime)
+                    .fail_and_cleanup(cid, tid, input.reason, err.to_string(), None, runtime)
                     .await;
             }
         };
+
+        let usage_tuple = (
+            model,
+            response.usage.input_tokens,
+            response.usage.output_tokens,
+        );
+        if response.stop_reason != AssistantStopReason::Stop
+            || !response.tool_calls.is_empty()
+            || response.content.trim().is_empty()
+        {
+            return self
+                .fail_and_cleanup(
+                    cid,
+                    tid,
+                    input.reason,
+                    format!(
+                        "compaction summary rejected: stop_reason={:?}, empty={}",
+                        response.stop_reason,
+                        response.content.trim().is_empty()
+                    ),
+                    Some(usage_tuple),
+                    runtime,
+                )
+                .await;
+        }
 
         self.place_summary(
             task,
             first_kept,
             response.content,
-            Some((
-                model,
-                response.usage.input_tokens,
-                response.usage.output_tokens,
-            )),
+            Some(usage_tuple),
             runtime,
         )
         .await
+    }
+
+    async fn run_retry(
+        &self,
+        task: &TaskRecord,
+        tail: EntryId,
+        first_kept: EntryId,
+        attempt: u32,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
+        let cid = task.conversation_id;
+        let tid = task.id;
+        let cp = CompactionCheckpoint::Summarize {
+            tail,
+            first_kept,
+            attempt,
+        }
+        .to_json()?;
+        runtime
+            .commit(CommitOptions::default(), move |w, _cur| {
+                mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                    if let Some(slot) = live.compactions.iter_mut().find(|c| c.task_id == tid) {
+                        slot.retry = None;
+                    }
+                    Ok(())
+                })?;
+                Ok(Some(NextTaskState::Running { checkpoint: cp }))
+            })
+            .await
     }
 }
 
@@ -422,8 +536,22 @@ impl TaskHandler for CompactionTaskHandler {
             match parsed? {
                 CompactionCheckpoint::Select => self.run_select(task, runtime).await,
                 CompactionCheckpoint::Summarize {
-                    tail, first_kept, ..
-                } => self.run_summarize(task, tail, first_kept, runtime).await,
+                    tail,
+                    first_kept,
+                    attempt,
+                } => {
+                    self.run_summarize(task, tail, first_kept, attempt, runtime)
+                        .await
+                }
+                CompactionCheckpoint::Retry {
+                    tail,
+                    first_kept,
+                    attempt,
+                    ..
+                } => {
+                    self.run_retry(task, tail, first_kept, attempt, runtime)
+                        .await
+                }
             }
         })
     }

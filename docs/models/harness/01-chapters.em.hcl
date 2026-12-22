@@ -20,7 +20,7 @@ chapter "ch02_submission_and_inbox" {
 
 chapter "ch03_generation_loop" {
   title       = "推理回合与响应分类"
-  description = "上下文 10 条规约派生、pi.system 差量同步、模型流式推理与结果分类。"
+  description = "上下文 10 条规约派生、pcode.system 差量同步、模型流式推理与结果分类。"
   workflows = [
     workflow.prepare_generation_turn,
     workflow.classify_model_response,

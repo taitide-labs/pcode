@@ -361,7 +361,7 @@ bounded_context "session" {
 
     field "entry_kind" {
       type    = "String"
-      example = "pi.user"
+      example = "pcode.user"
     }
 
     field "head_entry_id" {
@@ -390,7 +390,7 @@ bounded_context "session" {
 
     field "document_kind" {
       type    = "String"
-      example = "pi.live"
+      example = "pcode.live"
     }
 
     field "scope_kind" {
@@ -417,7 +417,7 @@ bounded_context "session" {
 
     field "document_kind" {
       type    = "String"
-      example = "pi.live"
+      example = "pcode.live"
     }
 
     field "content_kind" {
@@ -468,7 +468,7 @@ bounded_context "session" {
 
     field "task_kind" {
       type    = "String"
-      example = "pi.generation"
+      example = "pcode.generation"
     }
 
     field "task_version" {
@@ -726,7 +726,7 @@ bounded_context "harness" {
 
   event "submission_admitted" {
     title       = "提交已准入"
-    description = "按 requestId 幂等接纳输入、写入或续跑请求，决定立即执行或进入 pi.inbox。"
+    description = "按 requestId 幂等接纳输入、写入或续跑请求，决定立即执行或进入 pcode.inbox。"
     aggregate   = aggregate.submission
     fields      = [field_type.submission_id, field_type.request_id]
 
@@ -821,7 +821,7 @@ bounded_context "harness" {
 
   event "run_started" {
     title       = "代理运行已启动"
-    description = "会话进入 busy 状态并创建首轮 pi.generation 任务。"
+    description = "会话进入 busy 状态并创建首轮 pcode.generation 任务。"
     aggregate   = aggregate.run
     fields      = [field_type.run_id]
 
@@ -843,7 +843,7 @@ bounded_context "harness" {
 
   event "system_prompt_synced" {
     title       = "系统提示差量已记录"
-    description = "仅当提示段文本或工具声明真实变化时追加 pi.system 条目以保护 Prompt Cache。"
+    description = "仅当提示段文本或工具声明真实变化时追加 pcode.system 条目以保护 Prompt Cache。"
     aggregate   = aggregate.run
     fields      = [field_type.run_id]
 
@@ -870,7 +870,7 @@ bounded_context "harness" {
 
   event "generation_response_recorded" {
     title       = "推理响应已落盘"
-    description = "将模型应答、错误或中断残片转为 pi.assistant 条目并计入用量。"
+    description = "将模型应答、错误或中断残片转为 pcode.assistant 条目并计入用量。"
     aggregate   = aggregate.run
     fields      = [field_type.run_id]
 
@@ -902,7 +902,7 @@ bounded_context "harness" {
 
   event "tool_round_started" {
     title       = "工具回合已启动"
-    description = "为模型发出的工具调用创建由当前 generation 拥有的 pi.tool 子任务。"
+    description = "为模型发出的工具调用创建由当前 generation 拥有的 pcode.tool 子任务。"
     aggregate   = aggregate.run
     fields      = [field_type.run_id]
 
@@ -989,7 +989,7 @@ bounded_context "harness" {
 
   event "tool_call_completed" {
     title       = "工具结果已落盘"
-    description = "经 afterTool 链与输出限流后写入 pi.tool-result 条目或嵌套结果文档。"
+    description = "经 afterTool 链与输出限流后写入 pcode.tool-result 条目或嵌套结果文档。"
     aggregate   = aggregate.run
     fields      = [field_type.run_id]
 
@@ -1027,7 +1027,7 @@ bounded_context "harness" {
 
   event "compaction_started" {
     title       = "上下文压缩已启动"
-    description = "因手动请求、后台阈值、阻塞阈值或上下文溢出创建 pi.compaction 任务。"
+    description = "因手动请求、后台阈值、阻塞阈值或上下文溢出创建 pcode.compaction 任务。"
     aggregate   = aggregate.run
     fields      = [field_type.run_id]
 
@@ -1054,7 +1054,7 @@ bounded_context "harness" {
 
   event "compaction_summary_placed" {
     title       = "压缩摘要已落位"
-    description = "追加带 head=firstKept 的 pi.compaction 摘要条目，逻辑截断上下文而不删历史。"
+    description = "追加带 head=firstKept 的 pcode.compaction 摘要条目，逻辑截断上下文而不删历史。"
     aggregate   = aggregate.run
     fields      = [field_type.run_id]
 
@@ -1086,7 +1086,7 @@ bounded_context "harness" {
 
   event "run_ended" {
     title       = "代理运行已结束"
-    description = "释放 pi.live.run 繁忙态，结案本轮输入并通知 onRunEnd 观察者。"
+    description = "释放 pcode.live.run 繁忙态，结案本轮输入并通知 onRunEnd 观察者。"
     aggregate   = aggregate.run
     fields      = [field_type.run_id]
 

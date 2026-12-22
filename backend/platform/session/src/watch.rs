@@ -1,54 +1,107 @@
-//! Document watches with `PendingOps` folding and stored-commit observations (`spec.md §9.1`).
+//! Buffered, PendingOps-coalesced document watches and line-order commit observers.
 
-use pcode_delta::{JsonObject, Op};
-use std::sync::Arc;
-use tokio::sync::mpsc;
+use pcode_delta::{JsonObject, JsonValue, Op, PendingOps, PendingTake};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, mpsc};
 
 use crate::{Seq, StorageWrite};
 
-/// Terminal reason a watch or commit observation ended.
+/// Terminal reason closing a [`DocumentWatch`] or [`CommitObservation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEnd {
-    /// Explicitly stopped by caller.
+    /// Consumer explicitly called `stop` / `detach`.
     Stopped,
-    /// Owner ended (session closed or task-scoped document's task terminated).
+    /// Underlying Session closed normally.
     Ended,
-    /// Session failed fatally.
+    /// Underlying Session failed fatally.
     Failed { detail: String },
 }
 
 /// One coalesced delivery frame emitted by a [`DocumentWatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchFrame {
-    /// Latest immutable document revision value.
+    /// Latest immutable document snapshot after all coalesced ops.
     pub value: Arc<JsonObject>,
-    /// Folded delta operations transforming the previous delivered revision into `value`.
+    /// Coalesced leaf ops (or a single `ReplaceRoot` after `MAX_PENDING_OPS` overflow).
     pub ops: Vec<Op>,
-    /// True if the watched incarnation retired since the previous frame.
+    /// True if the watched document incarnation retired since the previous frame.
     pub retired: bool,
 }
 
-/// Buffered incremental subscription to a document address.
+#[derive(Debug)]
+struct WatchShared {
+    latest: Arc<JsonObject>,
+    pending: PendingOps,
+    dirty: bool,
+    retired: bool,
+    ended: Option<WatchEnd>,
+    stopped: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WatchSender {
+    shared: Arc<Mutex<WatchShared>>,
+    notify: Arc<Notify>,
+}
+
+impl WatchSender {
+    pub(crate) fn push_frame(&self, frame: &WatchFrame) -> bool {
+        let Ok(mut guard) = self.shared.lock() else {
+            return false;
+        };
+        if guard.stopped || guard.ended.is_some() {
+            return false;
+        }
+        guard.pending.push(&frame.ops);
+        guard.latest = Arc::clone(&frame.value);
+        guard.retired |= frame.retired;
+        guard.dirty = true;
+        drop(guard);
+        self.notify.notify_one();
+        true
+    }
+
+    pub(crate) fn end(&self, end: &WatchEnd) {
+        if let Ok(mut guard) = self.shared.lock()
+            && guard.ended.is_none()
+        {
+            guard.ended = Some(end.clone());
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+/// Buffered incremental subscription to a document address with `PendingOps` coalescing.
 #[derive(Debug)]
 pub struct DocumentWatch {
     current: Arc<JsonObject>,
-    rx: mpsc::UnboundedReceiver<WatchEvent>,
+    shared: Arc<Mutex<WatchShared>>,
+    notify: Arc<Notify>,
     ended: Option<WatchEnd>,
 }
 
-#[derive(Debug)]
-pub(crate) enum WatchEvent {
-    Frame(WatchFrame),
-    End(WatchEnd),
-}
-
 impl DocumentWatch {
-    pub(crate) fn new(initial: Arc<JsonObject>, rx: mpsc::UnboundedReceiver<WatchEvent>) -> Self {
-        Self {
-            current: initial,
-            rx,
+    pub(crate) fn channel(initial: Arc<JsonObject>) -> (WatchSender, Self) {
+        let shared = Arc::new(Mutex::new(WatchShared {
+            latest: Arc::clone(&initial),
+            pending: PendingOps::new(),
+            dirty: false,
+            retired: false,
             ended: None,
-        }
+            stopped: false,
+        }));
+        let notify = Arc::new(Notify::new());
+        let sender = WatchSender {
+            shared: Arc::clone(&shared),
+            notify: Arc::clone(&notify),
+        };
+        let watch = Self {
+            current: initial,
+            shared,
+            notify,
+            ended: None,
+        };
+        (sender, watch)
     }
 
     /// Returns the immutable revision captured at acquisition or the last delivered frame.
@@ -57,52 +110,69 @@ impl DocumentWatch {
         &self.current
     }
 
-    /// Waits for the next coalesced frame, or returns `Err(WatchEnd)` once terminated.
-    pub async fn next_frame(&mut self) -> Result<WatchFrame, WatchEnd> {
-        if let Some(end) = &self.ended {
-            return Err(end.clone());
-        }
-        match self.rx.recv().await {
-            Some(WatchEvent::Frame(frame)) => {
-                self.current = Arc::clone(&frame.value);
-                Ok(frame)
-            }
-            Some(WatchEvent::End(end)) => {
-                self.ended = Some(end.clone());
-                Err(end)
-            }
-            None => {
-                self.ended = Some(WatchEnd::Ended);
-                Err(WatchEnd::Ended)
-            }
-        }
-    }
-
-    /// Non-blocking poll for the next already-buffered frame without awaiting.
-    pub fn try_next_frame(&mut self) -> Option<Result<WatchFrame, WatchEnd>> {
+    fn drain_one(&mut self) -> Option<Result<WatchFrame, WatchEnd>> {
         if let Some(end) = &self.ended {
             return Some(Err(end.clone()));
         }
-        match self.rx.try_recv() {
-            Ok(WatchEvent::Frame(frame)) => {
-                self.current = Arc::clone(&frame.value);
-                Some(Ok(frame))
-            }
-            Ok(WatchEvent::End(end)) => {
-                self.ended = Some(end.clone());
-                Some(Err(end))
-            }
-            Err(mpsc::error::TryRecvError::Empty) => None,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                self.ended = Some(WatchEnd::Ended);
-                Some(Err(WatchEnd::Ended))
-            }
+        let Ok(mut guard) = self.shared.lock() else {
+            self.ended = Some(WatchEnd::Ended);
+            return Some(Err(WatchEnd::Ended));
+        };
+        if guard.dirty {
+            let value = Arc::clone(&guard.latest);
+            let ops = match guard.pending.take() {
+                PendingTake::Ops(ops) => ops,
+                PendingTake::Replace => {
+                    vec![Op::ReplaceRoot(JsonValue::Object((*value).clone()))]
+                }
+            };
+            let retired = guard.retired;
+            guard.dirty = false;
+            guard.retired = false;
+            drop(guard);
+            self.current = Arc::clone(&value);
+            return Some(Ok(WatchFrame {
+                value,
+                ops,
+                retired,
+            }));
         }
+        if let Some(end) = guard.ended.clone() {
+            drop(guard);
+            self.ended = Some(end.clone());
+            return Some(Err(end));
+        }
+        None
+    }
+
+    /// Waits for the next coalesced frame, or returns `Err(WatchEnd)` once terminated.
+    pub async fn next_frame(&mut self) -> Result<WatchFrame, WatchEnd> {
+        let notify = Arc::clone(&self.notify);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.drain_one() {
+                return item;
+            }
+            notified.await;
+        }
+    }
+
+    /// Non-blocking poll for the next already-buffered coalesced frame without awaiting.
+    pub fn try_next_frame(&mut self) -> Option<Result<WatchFrame, WatchEnd>> {
+        self.drain_one()
     }
 
     /// Idempotently closes this watch receiver.
     pub fn stop(&mut self) -> WatchEnd {
-        self.rx.close();
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.stopped = true;
+            if guard.ended.is_none() {
+                guard.ended = Some(WatchEnd::Stopped);
+            }
+        }
+        self.notify.notify_waiters();
         if let Some(end) = &self.ended {
             return end.clone();
         }
@@ -120,7 +190,7 @@ pub struct CommitPublication {
     pub writes: Vec<StorageWrite>,
 }
 
-/// Subscription to stored commits in line order (`spec.md §4`).
+/// Subscription to stored commits in line order.
 #[derive(Debug)]
 pub struct CommitObservation {
     rx: mpsc::UnboundedReceiver<CommitEvent>,

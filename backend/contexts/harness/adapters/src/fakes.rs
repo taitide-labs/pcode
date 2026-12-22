@@ -3,7 +3,8 @@
 
 use pcode_harness_domain::AssistantStopReason;
 use pcode_harness_features::{
-    ModelProvider, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink, ModelUsage,
+    DeferredPollOutcome, ModelProvider, ModelProviderError, ModelRequest, ModelResponse,
+    ModelStreamSink, ModelUsage,
 };
 use pcode_session::BoxFuture;
 use std::collections::VecDeque;
@@ -23,6 +24,8 @@ struct ScriptedTurn {
 pub struct FakeModelProvider {
     queue: Arc<Mutex<VecDeque<ScriptedTurn>>>,
     requests: Arc<Mutex<Vec<ModelRequest>>>,
+    deferred_polls: Arc<Mutex<VecDeque<Result<DeferredPollOutcome, ModelProviderError>>>>,
+    cancelled_handles: Arc<Mutex<Vec<String>>>,
 }
 
 impl std::fmt::Debug for FakeModelProvider {
@@ -78,6 +81,21 @@ impl FakeModelProvider {
         }
     }
 
+    /// Enqueues one scripted outcome for [`ModelProvider::fetch_deferred`].
+    pub fn push_deferred_poll(&self, outcome: Result<DeferredPollOutcome, ModelProviderError>) {
+        if let Ok(mut q) = self.deferred_polls.lock() {
+            q.push_back(outcome);
+        }
+    }
+
+    /// Returns all deferred handles cancelled via [`ModelProvider::cancel_deferred`].
+    #[must_use]
+    pub fn cancelled_deferred_handles(&self) -> Vec<String> {
+        self.cancelled_handles
+            .lock()
+            .map_or_else(|_| Vec::new(), |c| c.clone())
+    }
+
     /// Returns all recorded [`ModelRequest`]s in call order.
     #[must_use]
     pub fn recorded_requests(&self) -> Vec<ModelRequest> {
@@ -85,6 +103,20 @@ impl FakeModelProvider {
             .lock()
             .map_or_else(|_| Vec::new(), |r| r.clone())
     }
+}
+
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 fn default_ok_response() -> ModelResponse {
@@ -96,6 +128,7 @@ fn default_ok_response() -> ModelResponse {
             input_tokens: 10,
             output_tokens: 5,
         },
+        deferred_handle: None,
     }
 }
 
@@ -140,6 +173,7 @@ impl ModelProvider for FakeModelProvider {
                     }
                     for chunk in t.chunks {
                         on_chunk(chunk).await;
+                        yield_once().await;
                     }
                     t.outcome
                 }
@@ -150,5 +184,26 @@ impl ModelProvider for FakeModelProvider {
                 }
             }
         })
+    }
+
+    fn fetch_deferred<'a>(
+        &'a self,
+        _handle: &'a str,
+    ) -> BoxFuture<'a, Result<DeferredPollOutcome, ModelProviderError>> {
+        let next = self
+            .deferred_polls
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front());
+        Box::pin(async move {
+            next.unwrap_or_else(|| Ok(DeferredPollOutcome::Ready(default_ok_response())))
+        })
+    }
+
+    fn cancel_deferred<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        if let Ok(mut cancelled) = self.cancelled_handles.lock() {
+            cancelled.push(handle.to_owned());
+        }
+        Box::pin(async { Ok(()) })
     }
 }

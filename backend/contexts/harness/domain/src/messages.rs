@@ -4,7 +4,7 @@ use pcode_delta::{JsonObject, JsonValue};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Model stop reason recorded on assistant messages (`spec.md §8.3`).
+/// Model stop reason recorded on assistant messages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AssistantStopReason {
@@ -15,13 +15,17 @@ pub enum AssistantStopReason {
     ToolUse,
     /// Output stopped at token limit.
     Length,
+    /// Partial streaming turn aborted before completion.
+    Aborted,
+    /// Provider reported a terminal turn error.
+    Error,
 }
 
-/// One tool call issued by an assistant turn (`spec.md §8.5`).
+/// One tool call issued by an assistant turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelToolCall {
-    /// Call identifier matched by the corresponding `pi.toolResult`.
+    /// Call identifier matched by the corresponding `pcode.tool-result`.
     pub id: String,
     /// Invoked tool name.
     pub name: String,
@@ -30,7 +34,7 @@ pub struct ModelToolCall {
     pub arguments: JsonObject,
 }
 
-/// Strongly-typed model message persisted in `EntryDraft.model` (`spec.md §2.1, §8`).
+/// Strongly-typed model message persisted in `EntryDraft.model`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "camelCase")]
 pub enum ModelMessage {

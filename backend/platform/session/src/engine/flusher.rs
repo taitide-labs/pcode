@@ -54,21 +54,29 @@ async fn run_flusher(inner: Arc<SessionInner>) {
 
         match join_res {
             Ok((Ok(outcome), receipts)) => {
-                handle_storage_outcome(&inner, batch_items, &receipts, outcome);
+                if handle_storage_outcome(&inner, batch_items, &receipts, outcome) {
+                    return;
+                }
             }
-            Ok((Err(storage_err), _)) => {
-                handle_fatal_error(&inner, batch_items, &storage_err);
+            Ok((Err(storage_err), receipts)) => {
+                handle_fatal_error(&inner, batch_items, &receipts, &storage_err);
                 return;
             }
             Err(join_err) => {
                 let err = StorageError::Backend {
                     detail: format!("storage commit task panicked: {join_err}"),
                 };
-                handle_fatal_error(&inner, batch_items, &err);
+                handle_fatal_error(&inner, batch_items, &[], &err);
                 return;
             }
         }
     }
+}
+
+fn receipt_for(receipts: &[(usize, Seq)], index: usize) -> Option<Seq> {
+    receipts
+        .iter()
+        .find_map(|(i, seq)| if *i == index { Some(*seq) } else { None })
 }
 
 fn publish_single(state: &mut EngineState, item: QueuedCommit, seq: Seq) {
@@ -82,77 +90,102 @@ fn publish_single(state: &mut EngineState, item: QueuedCommit, seq: Seq) {
 
 fn fail_remaining_queue(state: &mut EngineState, detail: String) {
     state.failed = true;
+    state.flusher_running = false;
     state.in_flight_keys.clear();
+    state.doc_cache.clear();
     state.deferred_docs.clear();
     state.deferred_by_addr.clear();
     while let Some(queued) = state.pending_batches.pop_front() {
         let _sent = queued.done_tx.send(Err(SessionError::SessionFailed));
     }
     state.end_all_watchers(&WatchEnd::Failed { detail });
+    state.fire_close_listeners();
 }
 
+/// Processes a storage outcome and returns `true` when the Session has been fatally poisoned.
 fn handle_storage_outcome(
     inner: &SessionInner,
     items: Vec<QueuedCommit>,
     receipts: &[(usize, Seq)],
     outcome: CommitOutcome,
-) {
+) -> bool {
     let Ok(mut guard) = inner.state.lock() else {
-        return;
+        return true;
     };
 
-    let receipt_for = |index: usize| -> Option<Seq> {
-        receipts
-            .iter()
-            .find_map(|(i, seq)| if *i == index { Some(*seq) } else { None })
-    };
-
-    match outcome {
+    let poisoned = match outcome {
         CommitOutcome::Stored { stored } => {
+            let mut prefix_ok = true;
+            let mut poison_detail = None;
             for (idx, item) in items.into_iter().enumerate() {
-                if idx < stored
-                    && let Some(seq) = receipt_for(idx)
+                if prefix_ok
+                    && idx < stored
+                    && let Some(seq) = receipt_for(receipts, idx)
                 {
                     publish_single(&mut guard, item, seq);
                 } else {
+                    prefix_ok = false;
+                    if poison_detail.is_none() {
+                        poison_detail = Some(format!(
+                            "storage reported stored={stored} but batch {idx} lacked a receipt"
+                        ));
+                    }
                     let _sent = item.done_tx.send(Err(SessionError::SessionFailed));
                 }
             }
+            if let Some(detail) = poison_detail {
+                fail_remaining_queue(&mut guard, detail);
+                true
+            } else {
+                false
+            }
         }
         CommitOutcome::Refused { stored, refused } => {
-            let mut requeue = Vec::new();
+            let mut prefix_ok = true;
             for (idx, item) in items.into_iter().enumerate() {
-                if idx < stored
-                    && let Some(seq) = receipt_for(idx)
+                if prefix_ok
+                    && idx < stored
+                    && let Some(seq) = receipt_for(receipts, idx)
                 {
                     publish_single(&mut guard, item, seq);
                 } else if idx == stored {
-                    let _removed = guard.in_flight_keys.remove(&item.batch_id);
-                    guard.doc_cache.clear();
+                    prefix_ok = false;
                     let _sent = item
                         .done_tx
                         .send(Err(SessionError::Refused(refused.clone())));
                 } else {
-                    requeue.push(item);
+                    prefix_ok = false;
+                    let _sent = item.done_tx.send(Err(SessionError::SessionFailed));
                 }
             }
-            for item in requeue.into_iter().rev() {
-                guard.pending_batches.push_front(item);
-            }
+            fail_remaining_queue(&mut guard, format!("storage refused commit: {refused}"));
+            true
         }
-    }
+    };
 
     guard.gate_notify.notify_waiters();
+    poisoned
 }
 
-fn handle_fatal_error(inner: &SessionInner, items: Vec<QueuedCommit>, storage_err: &StorageError) {
+fn handle_fatal_error(
+    inner: &SessionInner,
+    items: Vec<QueuedCommit>,
+    receipts: &[(usize, Seq)],
+    storage_err: &StorageError,
+) {
     let Ok(mut guard) = inner.state.lock() else {
         return;
     };
-    for item in items {
-        let _sent = item
-            .done_tx
-            .send(Err(SessionError::Storage(storage_err.clone())));
+    let mut prefix_ok = true;
+    for (idx, item) in items.into_iter().enumerate() {
+        if prefix_ok && let Some(seq) = receipt_for(receipts, idx) {
+            publish_single(&mut guard, item, seq);
+        } else {
+            prefix_ok = false;
+            let _sent = item
+                .done_tx
+                .send(Err(SessionError::Storage(storage_err.clone())));
+        }
     }
     fail_remaining_queue(&mut guard, storage_err.to_string());
     guard.gate_notify.notify_waiters();

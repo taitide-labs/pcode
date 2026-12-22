@@ -1,5 +1,5 @@
 //! Pure structured-concurrency ownership traversal, wait-for cycle detection, cascade abort,
-//! and wakeup evaluation algorithms (`spec.md §5.4–§5.7`).
+//! and wakeup evaluation algorithms.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -238,50 +238,115 @@ fn task_cancellation_intent(task: &TaskRecord) -> Option<Option<AbortReason>> {
     None
 }
 
-/// Derives live non-background tasks that must receive an abort mark from cancelled live owners (`spec.md §5.4`).
+impl OwnershipIndex<'_> {
+    fn traverse_from_task_with_depth(
+        &self,
+        root_task_id: TaskId,
+        include_background: bool,
+    ) -> Vec<(TaskId, usize)> {
+        let mut visited_tasks = BTreeSet::new();
+        let mut visited_convs = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let mut live: BTreeMap<TaskId, usize> = BTreeMap::new();
+
+        visited_tasks.insert(root_task_id);
+        queue.push_back((root_task_id, 0usize));
+
+        while let Some((cur_id, depth)) = queue.pop_front() {
+            let next_depth = depth.saturating_add(1);
+            if let Some(children) = self.children_by_task.get(&cur_id) {
+                for child in children {
+                    if !include_background && child.background {
+                        continue;
+                    }
+                    if visited_tasks.insert(child.id) {
+                        if child.status != TaskStatus::Terminal {
+                            live.insert(child.id, next_depth);
+                        }
+                        queue.push_back((child.id, next_depth));
+                    }
+                }
+            }
+            if let Some(owned_convs) = self.convs_by_owner_task.get(&cur_id) {
+                for conv_id in owned_convs {
+                    if !visited_convs.insert(*conv_id) {
+                        continue;
+                    }
+                    if let Some(top_tasks) = self.top_tasks_by_conv.get(conv_id) {
+                        for task in top_tasks {
+                            if !include_background && task.background {
+                                continue;
+                            }
+                            if visited_tasks.insert(task.id) {
+                                if task.status != TaskStatus::Terminal {
+                                    live.insert(task.id, next_depth);
+                                }
+                                queue.push_back((task.id, next_depth));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        live.into_iter().collect()
+    }
+}
+
+/// Derives live non-background tasks that must receive an abort mark from cancelled live owners.
+///
+/// When multiple ancestors carry cancellation intent, each descendant inherits the reason from its
+/// nearest cancelling ancestor (ties favor user abort `None` over `AbortReason::Restart`).
 #[must_use]
 pub fn derive_cascade_marks(
     tasks: &[TaskRecord],
     conversations: &[ConversationRecord],
 ) -> Vec<(TaskId, Option<AbortReason>)> {
     let index = OwnershipIndex::build(tasks, conversations);
-    let mut pending_marks: BTreeMap<TaskId, Option<AbortReason>> = BTreeMap::new();
+    let mut best: BTreeMap<TaskId, (usize, Option<AbortReason>)> = BTreeMap::new();
 
     for task in tasks {
         let Some(intent_reason) = task_cancellation_intent(task) else {
             continue;
         };
-        for child_id in index.traverse_from_task(task.id, false) {
+        for (child_id, depth) in index.traverse_from_task_with_depth(task.id, false) {
             let Some(child) = index.by_id.get(&child_id) else {
                 continue;
             };
             if child.status == TaskStatus::Completing || child.status == TaskStatus::Terminal {
                 continue;
             }
-            let existing_reason = TaskEnvelopeData::from_record(child)
-                .ok()
-                .and_then(|e| e.abort_reason);
-            let needs_mark = !child.abort_requested
-                || (existing_reason == Some(AbortReason::Restart) && intent_reason.is_none());
-            if !needs_mark {
-                continue;
-            }
-            match pending_marks.get_mut(&child_id) {
-                Some(slot) => {
-                    if intent_reason.is_none() {
-                        *slot = None;
+            match best.get_mut(&child_id) {
+                Some((best_depth, best_reason)) => {
+                    if depth < *best_depth || (depth == *best_depth && intent_reason.is_none()) {
+                        *best_depth = depth;
+                        *best_reason = intent_reason;
                     }
                 }
                 None => {
-                    pending_marks.insert(child_id, intent_reason);
+                    best.insert(child_id, (depth, intent_reason));
                 }
             }
         }
     }
-    pending_marks.into_iter().collect()
+
+    best.into_iter()
+        .filter_map(|(child_id, (_, reason))| {
+            let child = index.by_id.get(&child_id)?;
+            let existing_reason = TaskEnvelopeData::from_record(child)
+                .ok()
+                .and_then(|e| e.abort_reason);
+            let needs_mark = !child.abort_requested
+                || (existing_reason == Some(AbortReason::Restart) && reason.is_none());
+            if needs_mark {
+                Some((child_id, reason))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
-/// Derives live sibling tasks in `Waiting(FailFast)` groups that must be abort-marked (`spec.md §5.5`).
+/// Derives live sibling tasks in `Waiting(FailFast)` groups that must be abort-marked.
 #[must_use]
 pub fn derive_fail_fast_marks(tasks: &[TaskRecord]) -> Vec<TaskId> {
     let by_id: BTreeMap<TaskId, &TaskRecord> = tasks.iter().map(|t| (t.id, t)).collect();
@@ -327,7 +392,7 @@ pub fn derive_fail_fast_marks(tasks: &[TaskRecord]) -> Vec<TaskId> {
     to_mark.into_iter().collect()
 }
 
-/// Evaluates whether a `Sleeping` task envelope can wake at `now_ms` (`spec.md §5.6–§5.7`).
+/// Evaluates whether a `Sleeping` task envelope can wake at `now_ms`.
 #[must_use]
 pub fn evaluate_sleep_wakeup(envelope: &TaskEnvelopeData, now_ms: u64) -> Option<SleepWakeup> {
     let TaskEnvelopeState::Sleeping { until, signals, .. } = &envelope.state else {
@@ -409,7 +474,7 @@ pub fn evaluate_wait_wakeup(
     }
 }
 
-/// Computes host [`Wake`] (`{ active, at }`) from current durable task states (`spec.md §5.6`).
+/// Computes host [`Wake`] (`{ active, at }`) from current durable task states.
 #[must_use]
 pub fn compute_wake(
     tasks: &[TaskRecord],

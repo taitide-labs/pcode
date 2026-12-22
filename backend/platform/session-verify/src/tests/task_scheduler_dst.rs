@@ -1,5 +1,5 @@
 //! End-to-end TaskScheduler, Effect Sandwich, Memo, Structured Concurrency, Signals,
-//! and Deterministic Crash Simulation (DST) tests (`spec.md §5`).
+//! and Deterministic Crash Simulation (DST) tests.
 
 use pcode_backend_core::SimClock;
 use pcode_backend_infra::SqliteStorage;
@@ -371,7 +371,7 @@ impl TaskHandler for CheckoutHandler {
             match phase.as_str() {
                 "spawn" => {
                     runtime
-                        .commit(CommitOptions::default(), move |tx, _cur| {
+.commit(CommitOptions::default(), move |tx, _cur| {
                             let c1 = tx.create_task(
                                 "app.payment",
                                 1,
@@ -402,29 +402,29 @@ impl TaskHandler for CheckoutHandler {
                                 policy: JoinPolicy::FailFast,
                             }))
                         })
-                        .await
+.await
                 }
                 "collect" => {
                     let outcomes = runtime.outcomes(&join_ids).await?;
                     let statuses: Vec<&str> = outcomes
-                        .iter()
-                        .map(|o| match o {
-                            TaskOutcome::Completed { .. } => "completed",
-                            TaskOutcome::Failed { .. } => "failed",
-                            TaskOutcome::Aborted { .. } => "aborted",
-                            TaskOutcome::Orphaned { .. } => "orphaned",
-                            TaskOutcome::Faulted { .. } => "faulted",
+.iter()
+.map(|o| match o {
+                            TaskOutcome::Completed {.. } => "completed",
+                            TaskOutcome::Failed {.. } => "failed",
+                            TaskOutcome::Aborted {.. } => "aborted",
+                            TaskOutcome::Orphaned {.. } => "orphaned",
+                            TaskOutcome::Faulted {.. } => "faulted",
                         })
-                        .collect();
+.collect();
                     runtime
-                        .commit(CommitOptions::default(), move |_tx, _cur| {
+.commit(CommitOptions::default(), move |_tx, _cur| {
                             Ok(Some(NextTaskState::Terminal {
                                 outcome: TaskOutcome::Completed {
                                     result: json!({"statuses": statuses}),
                                 },
                             }))
                         })
-                        .await
+.await
                 }
                 _ => Ok(()),
             }
@@ -676,29 +676,22 @@ async fn spawn_ask_tasks(session: &Session) -> Result<(TaskId, TaskId, TaskId), 
 async fn signals_early_delivery_expiry_migration_and_wake_liveness() {
     let storage = Arc::new(MemoryStorage::new());
     let clock = Arc::new(SimClock::new(1_000));
-    let Ok(opened) = Session::open(storage, session_opts(Arc::clone(&clock))) else {
-        panic!("open failed");
-    };
-    let session = Arc::new(opened);
+    let session =
+        Arc::new(Session::open(storage, session_opts(Arc::clone(&clock))).expect("open session"));
     let registry = TaskRegistry::new();
     registry.register(Arc::new(AskPersonHandler { sig_version: 2 }));
     let scheduler = TaskScheduler::new(Arc::clone(&session), registry, SchedulerOptions::default());
 
-    let Ok(spec_v1) = SignalSpec::new(
+    let spec_v1 = SignalSpec::new(
         "app.answer",
         1,
         Arc::new(|v| v.get("msg").and_then(JsonValue::as_str).is_some()),
         None,
-    ) else {
-        return;
-    };
+    )
+    .expect("valid v1 signal spec");
     let spec_v2 = answer_signal_spec(2);
 
-    let setup = spawn_ask_tasks(&session).await;
-    assert!(setup.is_ok());
-    let Ok((t_normal, t_early, t_expire)) = setup else {
-        return;
-    };
+    let (t_normal, t_early, t_expire) = spawn_ask_tasks(&session).await.expect("spawn ask tasks");
 
     assert_eq!(
         scheduler
@@ -890,9 +883,7 @@ async fn simulate_one_crash_round(
 
 #[tokio::test]
 async fn dst_crash_restarts_hit_limit_and_blocked_abort_orphans_with_cleanup() {
-    let Ok(db) = SqliteStorage::open_in_memory() else {
-        return;
-    };
+    let db = SqliteStorage::open_in_memory().expect("open in-memory sqlite");
     let storage: Arc<dyn Storage> = Arc::new(db);
     let clock = Arc::new(SimClock::new(50_000));
     let cleaned = Arc::new(Mutex::new(Vec::new()));
@@ -900,11 +891,11 @@ async fn dst_crash_restarts_hit_limit_and_blocked_abort_orphans_with_cleanup() {
         cleaned: Arc::clone(&cleaned),
     });
 
-    let Ok(s1) = Session::open(Arc::clone(&storage), session_opts(Arc::clone(&clock))) else {
-        return;
-    };
-    let s1 = Arc::new(s1);
-    let created = s1
+    let s1 = Arc::new(
+        Session::open(Arc::clone(&storage), session_opts(Arc::clone(&clock)))
+            .expect("open session"),
+    );
+    let (t_crash, t_missing) = s1
         .commit(CommitOptions::default(), async move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
@@ -926,11 +917,8 @@ async fn dst_crash_restarts_hit_limit_and_blocked_abort_orphans_with_cleanup() {
                 Ok((t_crash, t_missing))
             })
         })
-        .await;
-    assert!(created.is_ok());
-    let Ok((t_crash, t_missing)) = created else {
-        return;
-    };
+        .await
+        .expect("create tasks");
 
     let sched0 = TaskScheduler::new(
         Arc::clone(&s1),

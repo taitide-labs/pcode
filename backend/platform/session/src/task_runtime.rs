@@ -14,9 +14,9 @@ use crate::{
 
 pub use pcode_contracts_core::BoxFuture;
 
-/// Business-agnostic durable task state-machine definition (`spec.md §5.1`).
+/// Business-agnostic durable task state-machine definition.
 pub trait TaskHandler: Send + Sync {
-    /// Stable persisted task kind name (e.g., `pi.generation`, `app.ask-person`).
+    /// Stable persisted task kind name (e.g., `pcode.generation`, `app.ask-person`).
     fn kind(&self) -> &str;
 
     /// Positive definition schema version.
@@ -61,7 +61,7 @@ pub trait TaskHandler: Send + Sync {
 }
 
 /// Optional domain cleanup hook invoked inside the final terminal commit for scheduler-written
-/// `Faulted` or `Orphaned` outcomes (`spec.md §5.4`).
+/// `Faulted` or `Orphaned` outcomes.
 pub trait TaskCleanupHook: Send + Sync {
     /// Runs synchronously inside [`WriteTx`] when the scheduler finalizes a faulted/orphaned task.
     fn on_scheduler_terminal(
@@ -100,7 +100,7 @@ impl TaskRegistry {
         Self::default()
     }
 
-    /// Registers or replaces a handler by `handler.kind()`, advancing the registry generation.
+    /// Registers or replaces a handler by `handler.kind`, advancing the registry generation.
     pub fn register(&self, handler: Arc<dyn TaskHandler>) {
         if let Ok(mut guard) = self.inner.write() {
             guard.generation = guard.generation.saturating_add(1);
@@ -136,7 +136,7 @@ impl TaskRegistry {
     }
 }
 
-/// Scoped Effect-Sandwich runtime passed to a running or aborting [`TaskHandler`] (`spec.md §5.1–§5.2`).
+/// Scoped Effect-Sandwich runtime passed to a running or aborting [`TaskHandler`].
 pub struct TaskRuntime {
     session: Arc<Session>,
     task_id: TaskId,
@@ -356,7 +356,7 @@ impl TaskRuntime {
         self.cancelled.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst)
     }
 
-    /// Executes a gated atomic commit for this task (`spec.md §5.1`).
+    /// Executes a gated atomic commit for this task.
     pub async fn commit<F>(&self, options: CommitOptions, change: F) -> Result<(), SessionError>
     where
         F: FnOnce(&mut WriteTx<'_>, &TaskRecord) -> Result<Option<NextTaskState>, SessionError>
@@ -414,7 +414,7 @@ impl TaskRuntime {
         Ok(env.memos.get(name).cloned())
     }
 
-    /// Atomically inserts `candidate` under `name` if absent and returns the durable winner (`spec.md §5.2`).
+    /// Atomically inserts `candidate` under `name` if absent and returns the durable winner.
     pub async fn memo_put(
         &self,
         name: &str,
@@ -453,7 +453,7 @@ impl TaskRuntime {
             .await
     }
 
-    /// Reads and migrates the committed state of signal `(spec, key)` in this task (`spec.md §5.7`).
+    /// Reads and migrates the committed state of signal `(spec, key)` in this task.
     pub async fn read_signal(
         &self,
         spec: &SignalSpec,
@@ -474,7 +474,7 @@ impl TaskRuntime {
         }
     }
 
-    /// Executes a deferred progress commit eligible for memory-buffered group commit (`spec.md §4.1`).
+    /// Executes a deferred progress commit eligible for memory-buffered group commit.
     pub async fn commit_deferred<F>(&self, within_ms: u64, change: F) -> Result<(), SessionError>
     where
         F: FnOnce(&mut WriteTx<'_>, &TaskRecord) -> Result<(), SessionError> + Send + 'static,
@@ -491,7 +491,7 @@ impl TaskRuntime {
         .await
     }
 
-    /// Commits a durable time-only sleep until `until` epoch ms (`spec.md §5.6`).
+    /// Commits a durable time-only sleep until `until` epoch ms.
     pub async fn sleep_until(&self, until: u64, checkpoint: JsonValue) -> Result<(), SessionError> {
         self.commit(CommitOptions::default(), move |_tx, _cur| {
             Ok(Some(NextTaskState::Sleeping {

@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "acceptance"
+path = "tests/acceptance/root.rs"
+
 [dependencies]
 pcode-backend-core.workspace = true
 pcode-delta.workspace = true

@@ -1,10 +1,10 @@
-//! Built-in `pi.tool` v5 task handler (`spec.md §8.5`, `suspendable/spec.md §4–§5`).
+//! Built-in `pcode.tool` v5 three-phase task handler (`Call -> Execute -> Parked`).
 
 mod execute;
 mod gate;
 
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_extension::ToolControl;
+use pcode_extension::{ReplayPolicy, ToolControl};
 use pcode_harness_domain::{
     DOC_AGENT, ModelMessage, TASK_TOOL, ToolCheckpoint, ToolSlotStatus, ToolTaskInput,
 };
@@ -17,11 +17,15 @@ use std::sync::Arc;
 
 use crate::ExtensionRegistry;
 use crate::doc_ops::read_doc_typed;
+use crate::tasks::hook_ctx::ScopedTaskContext;
 
-use self::execute::{commit_tool_result, execute_and_handle_output, update_slot_status_in_tx};
+use self::execute::{
+    ToolResultPayload, commit_tool_result, execute_committed_intent, update_slot_status_in_tx,
+    validate_arguments_against_schema,
+};
 use self::gate::{GateEvaluation, evaluate_before_tool_gates};
 
-/// Built-in `pi.tool` v5 task handler (`spec.md §8.5`, `suspendable/spec.md §4–§5`).
+/// Built-in `pcode.tool` v5 task handler.
 pub struct ToolTaskHandler {
     pub(super) session: Arc<Session>,
     pub(super) extensions: ExtensionRegistry,
@@ -37,7 +41,7 @@ impl std::fmt::Debug for ToolTaskHandler {
 }
 
 impl ToolTaskHandler {
-    /// Creates a `pi.tool` handler wired to `session`, `extensions`, and `settings`.
+    /// Creates a `pcode.tool` handler wired to `session`, `extensions`, and `settings`.
     #[must_use]
     pub fn new(
         session: Arc<Session>,
@@ -78,86 +82,155 @@ impl ToolTaskHandler {
         })
     }
 
+    async fn resolve_and_validate_call(
+        &self,
+        task: &TaskRecord,
+        input: &ToolTaskInput,
+        resolved: &crate::ResolvedAgent,
+        tool_name: &str,
+        raw_args: &JsonObject,
+        runtime: &TaskRuntime,
+    ) -> Result<Option<Arc<dyn pcode_extension::ToolHandler>>, SessionError> {
+        if !input.offered {
+            commit_tool_result(
+                self,
+                task,
+                resolved,
+                ToolResultPayload::error(
+                    input.call_id.clone(),
+                    tool_name.to_owned(),
+                    format!("Tool `{tool_name}` was not offered in this turn (tool_unavailable)"),
+                ),
+                runtime,
+            )
+            .await?;
+            return Ok(None);
+        }
+        let Some(tool) = resolved.tools.get(tool_name).cloned() else {
+            commit_tool_result(
+                self,
+                task,
+                resolved,
+                ToolResultPayload::error(
+                    input.call_id.clone(),
+                    tool_name.to_owned(),
+                    format!("Tool `{tool_name}` is not available"),
+                ),
+                runtime,
+            )
+            .await?;
+            return Ok(None);
+        };
+        let schema = tool.descriptor().parameters_schema;
+        if let Err(reason) = validate_arguments_against_schema(raw_args, &schema) {
+            commit_tool_result(
+                self,
+                task,
+                resolved,
+                ToolResultPayload::error(input.call_id.clone(), tool_name.to_owned(), reason),
+                runtime,
+            )
+            .await?;
+            return Ok(None);
+        }
+        Ok(Some(tool))
+    }
+
+    async fn resolve_abort_identity(
+        &self,
+        task: &TaskRecord,
+        input: Option<&ToolTaskInput>,
+    ) -> (String, String) {
+        match input {
+            Some(inp) => {
+                let name = self
+                    .extract_model_call(inp)
+                    .await
+                    .map_or_else(|_| "unknown".to_owned(), |(n, _)| n);
+                (inp.call_id.clone(), name)
+            }
+            None => (
+                task.input
+                    .get("callId")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                task.input
+                    .get("tool")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+            ),
+        }
+    }
+
     async fn run_call_phase(
         &self,
         task: &TaskRecord,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
+        let tid = task.id;
         let input = ToolTaskInput::from_json(&task.input)?;
         let (tool_name, raw_args) = self.extract_model_call(&input).await?;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
 
-        if !input.offered {
-            return commit_tool_result(
-                self,
-                task,
-                &resolved,
-                &input.call_id,
-                &tool_name,
-                format!("Tool `{tool_name}` was not offered in this turn (tool_unavailable)"),
-                None,
-                true,
-                ToolControl::default(),
-                false,
-                runtime,
-            )
-            .await;
-        }
-
-        let Some(tool) = resolved.tools.get(&tool_name).cloned() else {
-            return commit_tool_result(
-                self,
-                task,
-                &resolved,
-                &input.call_id,
-                &tool_name,
-                format!("Tool `{tool_name}` is not available"),
-                None,
-                true,
-                ToolControl::default(),
-                false,
-                runtime,
-            )
-            .await;
+        let Some(tool) = self
+            .resolve_and_validate_call(task, &input, &resolved, &tool_name, &raw_args, runtime)
+            .await?
+        else {
+            return Ok(());
         };
+        let schema = tool.descriptor().parameters_schema;
 
         let gate = evaluate_before_tool_gates(self, &resolved, &tool_name, raw_args, runtime).await;
         match gate {
             GateEvaluation::Allow(args) => {
-                execute_and_handle_output(
-                    self,
-                    task,
-                    &resolved,
-                    &tool,
-                    &input.call_id,
-                    &tool_name,
-                    args,
-                    None,
-                    None,
-                    runtime,
-                )
-                .await
+                if let Err(reason) = validate_arguments_against_schema(&args, &schema) {
+                    return commit_tool_result(
+                        self,
+                        task,
+                        &resolved,
+                        ToolResultPayload::error(input.call_id, tool_name, reason),
+                        runtime,
+                    )
+                    .await;
+                }
+                let intent_safe = tool.descriptor().replay_policy == ReplayPolicy::Safe;
+                let cp = ToolCheckpoint::Execute {
+                    tool: tool_name,
+                    arguments: args,
+                    intent_safe,
+                    wake: None,
+                    checkpoint: None,
+                }
+                .to_json()?;
+                runtime
+                    .commit(CommitOptions::default(), move |w, _cur| {
+                        update_slot_status_in_tx(
+                            w,
+                            cid,
+                            tid,
+                            ToolSlotStatus::Running,
+                            None,
+                            false,
+                        )?;
+                        Ok(Some(NextTaskState::Running { checkpoint: cp }))
+                    })
+                    .await
             }
             GateEvaluation::Block(reason) => {
                 commit_tool_result(
                     self,
                     task,
                     &resolved,
-                    &input.call_id,
-                    &tool_name,
-                    reason,
-                    None,
-                    true,
-                    ToolControl::default(),
-                    false,
+                    ToolResultPayload::error(input.call_id, tool_name, reason),
                     runtime,
                 )
                 .await
             }
             GateEvaluation::Sleep { until, signals } => {
-                let tid = task.id;
                 let cp = ToolCheckpoint::Call.to_json()?;
                 runtime
                     .commit(CommitOptions::default(), move |w, _cur| {
@@ -190,39 +263,28 @@ impl ToolTaskHandler {
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
-        let input = ToolTaskInput::from_json(&task.input)?;
+        let tid = task.id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
-        let Some(tool) = resolved.tools.get(&tool_name).cloned() else {
-            return commit_tool_result(
-                self,
-                task,
-                &resolved,
-                &input.call_id,
-                &tool_name,
-                format!("Tool `{tool_name}` is no longer available after park"),
-                None,
-                true,
-                ToolControl::default(),
-                false,
-                runtime,
-            )
-            .await;
-        };
-
-        execute_and_handle_output(
-            self,
-            task,
-            &resolved,
-            &tool,
-            &input.call_id,
-            &tool_name,
-            args,
-            wake,
-            Some(tool_cp),
-            runtime,
-        )
-        .await
+        let intent_safe = resolved
+            .tools
+            .get(&tool_name)
+            .or_else(|| resolved.callable.get(&tool_name))
+            .is_some_and(|t| t.descriptor().replay_policy == ReplayPolicy::Safe);
+        let cp = ToolCheckpoint::Execute {
+            tool: tool_name,
+            arguments: args,
+            intent_safe,
+            wake: wake.cloned(),
+            checkpoint: Some(tool_cp),
+        }
+        .to_json()?;
+        runtime
+            .commit(CommitOptions::default(), move |w, _cur| {
+                update_slot_status_in_tx(w, cid, tid, ToolSlotStatus::Running, None, false)?;
+                Ok(Some(NextTaskState::Running { checkpoint: cp }))
+            })
+            .await
     }
 }
 
@@ -250,6 +312,25 @@ impl TaskHandler for ToolTaskHandler {
         Box::pin(async move {
             match parsed? {
                 ToolCheckpoint::Call => self.run_call_phase(task, runtime).await,
+                ToolCheckpoint::Execute {
+                    tool,
+                    arguments,
+                    intent_safe,
+                    wake: saved_wake,
+                    checkpoint: inner_cp,
+                } => {
+                    execute_committed_intent(
+                        self,
+                        task,
+                        tool,
+                        arguments,
+                        intent_safe,
+                        saved_wake.or_else(|| wake.cloned()),
+                        inner_cp,
+                        runtime,
+                    )
+                    .await
+                }
                 ToolCheckpoint::Parked {
                     tool,
                     arguments,
@@ -265,35 +346,89 @@ impl TaskHandler for ToolTaskHandler {
     fn run_abort<'a>(
         &'a self,
         task: &'a TaskRecord,
-        _checkpoint: &'a JsonValue,
+        checkpoint: &'a JsonValue,
         runtime: &'a TaskRuntime,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
+        let parsed_cp = ToolCheckpoint::from_json(checkpoint).ok();
         Box::pin(async move {
+            let nested = task
+                .input
+                .get("nested")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
             let input = ToolTaskInput::from_json(&task.input).ok();
-            let (call_id, tool_name) = match input {
-                Some(ref inp) => {
-                    let name = self
-                        .extract_model_call(inp)
-                        .await
-                        .map_or_else(|_| "unknown".to_owned(), |(n, _)| n);
-                    (inp.call_id.clone(), name)
-                }
-                None => ("unknown".to_owned(), "unknown".to_owned()),
-            };
+            let (call_id, tool_name) = self.resolve_abort_identity(task, input.as_ref()).await;
             let agent: AgentState =
                 read_doc_typed(&self.session, task.conversation_id, DOC_AGENT).await?;
             let resolved = self.extensions.resolve_agent(&agent);
+
+            if let Some(
+                ToolCheckpoint::Parked {
+                    tool: ref tname,
+                    arguments: ref args,
+                    checkpoint: ref inner_cp,
+                }
+                | ToolCheckpoint::Execute {
+                    tool: ref tname,
+                    arguments: ref args,
+                    wake: Some(_),
+                    checkpoint: Some(ref inner_cp),
+                    ..
+                },
+            ) = parsed_cp
+                && let Some(handler) = resolved
+                    .tools
+                    .get(tname)
+                    .or_else(|| resolved.callable.get(tname))
+            {
+                let ctx = ScopedTaskContext::new(
+                    Arc::clone(&self.session),
+                    self.settings.clone(),
+                    runtime,
+                    call_id.clone(),
+                    None,
+                    Some(inner_cp.clone()),
+                )
+                .with_extensions(
+                    self.extensions.clone(),
+                    handler.descriptor().replay_policy == ReplayPolicy::Unsafe,
+                );
+                let _ignored = handler.cancel(args, &ctx).await;
+            }
+
+            if nested {
+                let cid = task.conversation_id;
+                let tid = task.id;
+                return runtime
+                    .commit(CommitOptions::default(), move |w, _cur| {
+                        update_slot_status_in_tx(w, cid, tid, ToolSlotStatus::Done, None, false)?;
+                        Ok(Some(NextTaskState::Terminal {
+                            outcome: pcode_session::TaskOutcome::Aborted {
+                                reason: Some("aborted".to_owned()),
+                                result: None,
+                            },
+                        }))
+                    })
+                    .await;
+            }
+
             commit_tool_result(
                 self,
                 task,
                 &resolved,
-                &call_id,
-                &tool_name,
-                "Tool execution aborted".to_owned(),
-                None,
-                true,
-                ToolControl::default(),
-                true,
+                ToolResultPayload {
+                    call_id,
+                    tool_name,
+                    content: "Tool execution aborted".to_owned(),
+                    details: None,
+                    is_error: true,
+                    control: ToolControl::default(),
+                    aborted: true,
+                    task_failed: false,
+                    diagnostics: Vec::new(),
+                    dropped_bytes: 0,
+                    dropped_lines: 0,
+                },
                 runtime,
             )
             .await

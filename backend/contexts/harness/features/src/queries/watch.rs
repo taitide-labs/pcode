@@ -1,4 +1,4 @@
-//! Incremental document watch entrypoints exposing `Session::watch_doc` for Harness views (`spec.md §9`).
+//! Incremental document watch entrypoints exposing `Session::watch_doc` for Harness views.
 
 use pcode_harness_domain::{DOC_LIVE, HarnessError};
 use pcode_session::{ConversationId, DocumentWatch, Session, SessionError};
@@ -19,7 +19,7 @@ pub async fn watch_conversation_doc(
     })
 }
 
-/// Subscribes to live streaming generation & tool slot deltas on `pi.live` (`spec.md §8.2, §9`).
+/// Subscribes to live streaming generation & tool slot deltas on `pcode.live` (§9`).
 pub async fn watch_live(
     session: &Session,
     conversation_id: ConversationId,

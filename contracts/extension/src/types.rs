@@ -1,4 +1,4 @@
-//! Versioned value objects for external Harness extensions (`ADR-0004`, `spec.md §7`, `suspendable/spec.md`).
+//! Versioned value objects for external Harness extensions (`ADR-0004`, ).
 
 use pcode_contracts_core::{ConversationId, EntryId, JoinPolicy, SignalKey, TaskId, TaskOutcome};
 use pcode_delta::{JsonObject, JsonValue};
@@ -14,7 +14,7 @@ pub struct ExtensionMetadata {
     pub version: u32,
 }
 
-/// Replay policy controlling crash recovery behavior for a tool (`spec.md §8.5`).
+/// Replay policy controlling crash recovery behavior for a tool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReplayPolicy {
@@ -25,7 +25,21 @@ pub enum ReplayPolicy {
     Unsafe,
 }
 
-/// Model-facing tool schema descriptor (`spec.md §7.3`).
+/// Who may invoke a registered tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolCaller {
+    /// Directly callable by the LLM model turn.
+    Model,
+    /// Callable by other tools via nested `execute_tool`.
+    Tools,
+}
+
+fn default_callers() -> Vec<ToolCaller> {
+    vec![ToolCaller::Model, ToolCaller::Tools]
+}
+
+/// Model-facing tool schema descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDescriptor {
@@ -38,24 +52,183 @@ pub struct ToolDescriptor {
     /// Crash recovery replay policy (defaults to [`ReplayPolicy::Unsafe`]).
     #[serde(default)]
     pub replay_policy: ReplayPolicy,
+    /// Allowed callers (defaults to both `Model` and `Tools`).
+    #[serde(default = "default_callers")]
+    pub callers: Vec<ToolCaller>,
+    /// When true, omitted from initial model tool declarations until activated via `control.add_tools`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
+    /// Optional namespace owning this tool (e.g., an MCP server namespace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Optional JSON Schema validating structured output produced by this tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output_schema: Option<JsonValue>,
 }
 
-/// Post-execution control directives returned alongside a tool result (`spec.md §8.5`).
+impl Default for ToolDescriptor {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            replay_policy: ReplayPolicy::Unsafe,
+            callers: default_callers(),
+            deferred: false,
+            namespace: None,
+            structured_output_schema: None,
+        }
+    }
+}
+
+/// Tool namespace metadata declared by extensions (e.g., pending MCP server connections).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionNamespace {
+    /// Unique namespace name (prefix before `__`).
+    pub name: String,
+    /// Optional human/model-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional instructions injected when tools in this namespace are active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// True while external transport/MCP tools for this namespace are still connecting.
+    #[serde(default)]
+    pub pending: bool,
+}
+
+/// Request parameters for invoking a nested child tool via `ToolExecutionContext::execute_tool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NestedToolRequest {
+    /// Stable idempotency key within the calling tool task.
+    pub key: String,
+    /// Target tool name (or suffix when `namespace` is specified).
+    pub tool_name: String,
+    /// Tool arguments object.
+    pub arguments: JsonObject,
+    /// Optional namespace for pending-namespace resolution (`<ns>__<tool>`).
+    pub namespace: Option<String>,
+    /// When `true`, await completion; when `false`, return immediately with `task_id` for `ToolPark::Wait`.
+    pub wait: bool,
+}
+
+/// Result returned by a completed nested tool execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NestedToolExecutionResult {
+    /// Child `pcode.tool` task ID.
+    pub task_id: TaskId,
+    /// Model-facing content produced by the nested tool.
+    pub content: String,
+    /// True when the nested tool produced an error result.
+    pub is_error: bool,
+    /// Optional structured display details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<JsonValue>,
+    /// Optional compact subject summary (`<= 1024` JSON chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<JsonValue>,
+    /// Total duration in ms from child start to settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Structured diagnostics produced by the nested call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<JsonValue>,
+}
+
+/// Outcome returned by `ToolExecutionContext::execute_tool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NestedToolOutcome {
+    /// Nested tool finished synchronously (when `wait: true` or cached replay hit).
+    Completed(NestedToolExecutionResult),
+    /// Nested tool spawned asynchronously (`wait: false`); caller may pass `task_id` to `ToolPark::Wait`.
+    Handle { task_id: TaskId },
+}
+
+/// Classification of how a run ended, passed to pure observation hook `on_run_end`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RunEndKind {
+    /// Run produced a final answer entry.
+    Answered { answer_entry_id: EntryId },
+    /// Run ended without answering (failed, aborted, turn_limit, etc.).
+    Unanswered { reason: String },
+    /// Run was cut short by a context reset.
+    Cut,
+}
+
+/// Pure post-publish observation summary emitted once per run end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEndSummary {
+    /// Conversation whose run ended.
+    pub conversation_id: ConversationId,
+    /// Generation task that ended the run.
+    pub task_id: TaskId,
+    /// How the run ended.
+    pub end: RunEndKind,
+}
+
+/// Nine-category structured report taxonomy emitted via `on_report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    /// Fatal storage failure that poisoned the Session.
+    StorageFailed,
+    /// Scheduler faulted a task (e.g., restart limit or unrecoverable error).
+    TaskFaulted,
+    /// Unsafe tool or task was interrupted across a host restart.
+    TaskInterrupted,
+    /// Task or document schema migration failed.
+    MigrationFailed,
+    /// Registered task handler version is older than stored record.
+    TaskOutdated,
+    /// Task handler returned a non-fatal error.
+    TaskError,
+    /// Extension hook, tool wrapper, or section renderer threw an error.
+    ExtensionError,
+    /// Host callback (clock, wake, timer) failed.
+    HostError,
+    /// Synchronous observer/listener failed.
+    ListenerError,
+}
+
+/// Structured diagnostic report delivered to the host `on_report` callback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessReport {
+    /// Canonical report category.
+    pub kind: ReportKind,
+    /// Human-readable error message.
+    pub message: String,
+    /// Optional conversation attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<ConversationId>,
+    /// Optional task attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    /// Optional extension attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
+}
+
+/// Post-execution control directives returned alongside a tool result.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolControl {
     /// If every tool in the round sets `terminate: true`, the run settles after this round without another model call.
     #[serde(default)]
     pub terminate: bool,
-    /// Appends a `pi.reset` (`head: "self"`) handoff entry carrying this text before the next turn.
+    /// Appends a `pcode.reset` (`head: "self"`) handoff entry carrying this text before the next turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<String>,
-    /// Tool names to append to the conversation's `pi.agent.tools` allowlist before the next turn.
+    /// Tool names to append to the conversation's `pcode.agent.tools` allowlist before the next turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_tools: Vec<String>,
 }
 
-/// Durable suspension instruction returned by a suspendable tool (`suspendable/spec.md §4`).
+/// Durable suspension instruction returned by a suspendable tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ToolPark {
@@ -79,7 +252,7 @@ pub enum ToolPark {
     },
 }
 
-/// Result returned by one invocation of a tool handler (`spec.md §8.5`, `suspendable/spec.md §4`).
+/// Result returned by one invocation of a tool handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolExecutionOutput {
     /// Tool finished and produced its model-facing result.
@@ -93,7 +266,7 @@ pub enum ToolExecutionOutput {
         /// Optional control directives (`terminate`, `handoff`, `add_tools`).
         control: ToolControl,
     },
-    /// Tool parked durably and will be re-entered on wake (`suspendable/spec.md §4`).
+    /// Tool parked durably and will be re-entered on wake.
     Park(ToolPark),
 }
 
@@ -118,21 +291,21 @@ pub enum ExtensionTaskStep {
     Terminal { outcome: TaskOutcome },
 }
 
-/// Decision returned by a `beforeTool` lifecycle hook (`spec.md §7.2`, `suspendable/spec.md §5`).
+/// Decision returned by a `beforeTool` lifecycle hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeforeToolDecision {
     /// Allow tool execution, optionally substituting normalized arguments.
     Allow { arguments: Option<JsonObject> },
-    /// Block tool execution and write an error `pi.toolResult` with `reason`.
+    /// Block tool execution and write an error `pcode.tool-result` with `reason`.
     Block { reason: String },
-    /// Park `pi.tool` in `Sleeping` (`phase: "call"`) before execution; gates re-run on wake (`suspendable/spec.md §5`).
+    /// Park `pcode.tool` in `Sleeping` (`phase: "call"`) before execution; gates re-run on wake.
     Sleep {
         until: Option<u64>,
         signals: Vec<SignalKey>,
     },
 }
 
-/// Input handed to an `afterTool` hook (`spec.md §7.2`).
+/// Input handed to an `afterTool` hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AfterToolInput {
     /// Tool call identifier.
@@ -158,16 +331,16 @@ pub struct AfterToolDecision {
     pub is_error: Option<bool>,
 }
 
-/// Hook request to spawn a durable child task owned by `pi.generation` (`suspendable/spec.md §6`).
+/// Hook request to spawn a durable child task owned by `pcode.generation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookTaskRequest {
-    /// Registered task kind name (non-`pi.*`).
+    /// Registered task kind name (non-`pcode.*`).
     pub kind: String,
     /// Durable JSON task input.
     pub input: JsonValue,
 }
 
-/// Decision returned by an `afterTools` hook (`suspendable/spec.md §6`).
+/// Decision returned by an `afterTools` hook.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AfterToolsDecision {
     /// Optional child tasks to wait for before continuing the round.
@@ -176,7 +349,7 @@ pub struct AfterToolsDecision {
     pub terminate: bool,
 }
 
-/// Decision returned by an `onYield` hook (`spec.md §7.2`, `suspendable/spec.md §6`).
+/// Decision returned by an `onYield` hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YieldHookDecision {
     /// Keep the run open and append a continuation input entry for another generation turn.
@@ -185,7 +358,7 @@ pub enum YieldHookDecision {
     Tasks { tasks: Vec<HookTaskRequest> },
 }
 
-/// Input handed to a `beforeCompact` hook (`spec.md §8.7`).
+/// Input handed to a `beforeCompact` hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeforeCompactInput {
     /// Conversation being compacted.
@@ -200,7 +373,7 @@ pub struct BeforeCompactInput {
     pub instructions: Option<String>,
 }
 
-/// Decision returned by a `beforeCompact` hook (`spec.md §8.7`).
+/// Decision returned by a `beforeCompact` hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeforeCompactDecision {
     /// Decline compaction cleanly (completes without writing a summary entry).
@@ -209,7 +382,7 @@ pub enum BeforeCompactDecision {
     Summary { summary: String },
 }
 
-/// Read-only context handed to a [`crate::PromptSectionHandler`] during `pi.generation` `prepare`.
+/// Read-only context handed to a [`crate::PromptSectionHandler`] during `pcode.generation` `prepare`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptInput {
     /// Target conversation ID.

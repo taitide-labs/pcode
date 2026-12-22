@@ -10,19 +10,20 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::watch::{CommitEvent, WatchEvent};
+use crate::watch::CommitEvent;
 use crate::{
     CheckpointInfo, CommitObservation, DocumentAddress, DocumentContent, DocumentPoint,
     DocumentWatch, SessionError, Storage, StorageWrite, WatchEnd, WatchFrame,
 };
 
+pub use self::state::CloseListenerFn;
 use self::state::{
     CachedDoc, DeferredDoc, DocWatchUpdate, EngineState, QueuedCommit, SessionInner, StagedAction,
     StagedDocChange,
 };
 pub use self::tx::{CommitDecision, ReadTx, WriteTx};
 
-/// Durability timing requested for one [`Session::commit`] call (`spec.md §4.1`).
+/// Durability timing requested for one [`Session::commit`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Persistence {
     /// Wait until Storage durably stores and publishes the commit before resolving.
@@ -132,7 +133,12 @@ fn content_from_pending(
     }
 }
 
-fn apply_deferred_change(state: &mut EngineState, change: StagedDocChange, deadline_ms: u64) {
+fn apply_deferred_change(
+    state: &mut EngineState,
+    change: StagedDocChange,
+    now_ms: u64,
+    deadline_ms: u64,
+) {
     let next_arc = Arc::clone(&change.next_value);
     let address = change.address.clone();
     let frame_ops = change.ops.clone();
@@ -169,6 +175,7 @@ fn apply_deferred_change(state: &mut EngineState, change: StagedDocChange, deadl
             value: Arc::clone(&next_arc),
             deltas_since_base: change.deltas_since_base,
             retired: false,
+            last_accessed_ms: now_ms,
         },
     );
 
@@ -185,6 +192,7 @@ fn apply_deferred_change(state: &mut EngineState, change: StagedDocChange, deadl
 fn materialize_immediate_actions(
     state: &mut EngineState,
     actions: Vec<StagedAction>,
+    now_ms: u64,
 ) -> (Vec<StorageWrite>, Vec<DocWatchUpdate>) {
     let mut writes = Vec::with_capacity(actions.len());
     let mut watch_updates = Vec::new();
@@ -253,6 +261,7 @@ fn materialize_immediate_actions(
                         value: Arc::clone(&change.next_value),
                         deltas_since_base: next_deltas,
                         retired: false,
+                        last_accessed_ms: now_ms,
                     },
                 );
                 watch_updates.push(DocWatchUpdate {
@@ -302,34 +311,37 @@ impl Session {
             return Err(SessionError::ReadOnlySession);
         }
 
+        let now_ms = self.inner.options.clock.now_ms();
         if let Persistence::Deferred { within_ms } = options.persistence
             && decision.is_deferred_eligible()
         {
             for key in &decision.touched_keys {
                 self.inner.wait_for_key(key).await?;
             }
-            let now_ms = self.inner.options.clock.now_ms();
             let deadline_ms = now_ms.saturating_add(within_ms);
             {
                 let mut guard = self.inner.lock_state()?;
                 guard.check_open()?;
                 for action in decision.actions {
                     if let StagedAction::DocChange(change) = action {
-                        apply_deferred_change(&mut guard, change, deadline_ms);
+                        apply_deferred_change(&mut guard, change, now_ms, deadline_ms);
                     }
                 }
+                let _ = guard.evict_idle_docs(now_ms, self.inner.options.document_retention_ms);
             }
             drop(line_guard);
             return Ok(decision.output);
         }
 
+        self.inner.wait_for_capacity().await?;
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut guard = self.inner.lock_state()?;
             guard.check_open()?;
             let (writes, watch_updates) =
-                materialize_immediate_actions(&mut guard, decision.actions);
+                materialize_immediate_actions(&mut guard, decision.actions, now_ms);
             guard.counters = decision.next_counters;
+            let _ = guard.evict_idle_docs(now_ms, self.inner.options.document_retention_ms);
             let batch_id = guard.alloc_batch_id();
             guard
                 .in_flight_keys
@@ -379,22 +391,42 @@ impl Session {
         Ok(stored.map(|doc| Arc::new(doc.value)))
     }
 
-    /// Acquires a buffered incremental [`DocumentWatch`] on `address` if present.
+    /// Acquires a buffered PendingOps-coalesced [`DocumentWatch`] on `address` atomically on the mutation line.
     pub async fn watch_doc(
         &self,
         address: &DocumentAddress,
     ) -> Result<Option<DocumentWatch>, SessionError> {
+        let line_guard = self.inner.line_lock.lock().await;
         self.inner.check_open()?;
         self.inner
             .wait_for_key(&TouchKey::DocumentAddress(address.clone()))
             .await?;
 
-        let initial = self.snapshot_doc(address).await?;
-        let Some(initial_arc) = initial else {
-            return Ok(None);
+        let from_deferred = {
+            let guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            guard
+                .deferred_by_addr
+                .get(address)
+                .and_then(|id| guard.deferred_docs.get(id))
+                .map(|d| Arc::clone(&d.current_value))
         };
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let initial_arc = if let Some(val) = from_deferred {
+            val
+        } else {
+            let Some(stored) = self
+                .inner
+                .storage
+                .find_document_by_address(address, DocumentPoint::Current)?
+            else {
+                drop(line_guard);
+                return Ok(None);
+            };
+            Arc::new(stored.value)
+        };
+
+        let (tx, watch) = DocumentWatch::channel(initial_arc);
         {
             let mut guard = self.inner.lock_state()?;
             guard.check_open()?;
@@ -404,7 +436,47 @@ impl Session {
                 .or_default()
                 .push(tx);
         }
-        Ok(Some(DocumentWatch::new(initial_arc, rx)))
+        drop(line_guard);
+        Ok(Some(watch))
+    }
+
+    /// Registers a listener invoked synchronously once when the Session begins closing or fatally fails.
+    pub fn subscribe_close(&self, listener: CloseListenerFn) -> Result<u64, SessionError> {
+        let mut guard = self.inner.lock_state()?;
+        if guard.close_fired {
+            drop(guard);
+            let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener();
+            }));
+            return Ok(0);
+        }
+        let id = guard.next_close_listener_id;
+        guard.next_close_listener_id = guard.next_close_listener_id.saturating_add(1);
+        guard.close_listeners.insert(id, listener);
+        Ok(id)
+    }
+
+    /// Idempotently removes a previously registered close listener.
+    pub fn unsubscribe_close(&self, id: u64) {
+        if let Ok(mut guard) = self.inner.state.lock() {
+            drop(guard.close_listeners.remove(&id));
+        }
+    }
+
+    /// Evicts unobserved, non-deferred documents idle for at least `document_retention_ms`.
+    pub fn evict_idle_docs(&self) -> Result<usize, SessionError> {
+        let now_ms = self.inner.options.clock.now_ms();
+        let mut guard = self.inner.lock_state()?;
+        Ok(guard.evict_idle_docs(now_ms, self.inner.options.document_retention_ms))
+    }
+
+    /// Returns the number of currently cached documents in memory.
+    #[must_use]
+    pub fn cached_doc_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .map_or(0, |guard| guard.doc_cache.len())
     }
 
     /// Attaches a stored-commit observer receiving line-ordered [`crate::CommitPublication`]s.
@@ -495,6 +567,7 @@ impl Session {
             return Ok(());
         }
         guard.closed = true;
+        guard.fire_close_listeners();
         guard.end_all_watchers(&WatchEnd::Ended);
         guard.gate_notify.notify_waiters();
         Ok(())
@@ -610,4 +683,4 @@ impl Session {
     }
 }
 
-const _: Option<(Op, WatchEvent, CommitEvent)> = None;
+const _: Option<(Op, CommitEvent)> = None;

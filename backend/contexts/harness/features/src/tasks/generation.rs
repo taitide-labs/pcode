@@ -1,4 +1,4 @@
-//! Built-in `pi.generation` v3 task handler (`spec.md §8.3, §8.5`, `suspendable/spec.md §6`).
+//! Built-in `pcode.generation` v3 task handler.
 
 mod hooks;
 mod prepare;
@@ -17,12 +17,12 @@ use pcode_session::{
 };
 use std::sync::Arc;
 
-use crate::doc_ops::{read_candidate_doc_typed, write_doc_diff};
+use crate::doc_ops::{convert_partial_stream_in_tx, read_candidate_doc_typed, write_doc_diff};
 use crate::{ExtensionRegistry, ModelProvider};
 
 use self::settle::settle_run_inputs_in_tx;
 
-/// Built-in `pi.generation` v3 task handler (`spec.md §8.3, §8.5`).
+/// Built-in `pcode.generation` v3 task handler.
 pub struct GenerationTaskHandler {
     pub(super) session: Arc<Session>,
     pub(super) provider: Arc<dyn ModelProvider>,
@@ -39,7 +39,7 @@ impl std::fmt::Debug for GenerationTaskHandler {
 }
 
 impl GenerationTaskHandler {
-    /// Creates a `pi.generation` handler wired to `session`, `provider`, `extensions`, and `settings`.
+    /// Creates a `pcode.generation` handler wired to `session`, `provider`, `extensions`, and `settings`.
     #[must_use]
     pub fn new(
         session: Arc<Session>,
@@ -106,6 +106,16 @@ impl TaskHandler for GenerationTaskHandler {
                 GenerationCheckpoint::Retry {
                     attempt, compacted, ..
                 } => self.run_retry(attempt, compacted, runtime).await,
+                GenerationCheckpoint::Poll {
+                    attempt,
+                    compacted,
+                    model,
+                    handle,
+                    ..
+                } => {
+                    self.run_poll(task, attempt, compacted, model, handle, runtime)
+                        .await
+                }
                 GenerationCheckpoint::Tools {
                     assistant,
                     tools,
@@ -148,16 +158,24 @@ impl TaskHandler for GenerationTaskHandler {
     fn run_abort<'a>(
         &'a self,
         task: &'a TaskRecord,
-        _checkpoint: &'a JsonValue,
+        checkpoint: &'a JsonValue,
         runtime: &'a TaskRuntime,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         let cid = task.conversation_id;
         let tid = task.id;
+        let deferred_handle = match GenerationCheckpoint::from_json(checkpoint).ok() {
+            Some(GenerationCheckpoint::Poll { handle, .. }) => Some(handle),
+            _ => None,
+        };
         Box::pin(async move {
+            if let Some(handle) = deferred_handle {
+                let _ignored = self.provider.cancel_deferred(&handle).await;
+            }
             let now_ms = runtime.now_ms();
             runtime
                 .commit(CommitOptions::default(), move |w, _cur| {
                     let mut live: LiveState = read_candidate_doc_typed(w, cid, DOC_LIVE)?;
+                    let _partial_eid = convert_partial_stream_in_tx(w, cid, tid, &mut live)?;
                     if let Some(answer_eid) = live.run.as_ref().and_then(|r| r.yield_answer) {
                         settle_run_inputs_in_tx(
                             w,

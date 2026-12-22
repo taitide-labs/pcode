@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS meta (
     value INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO meta (key, value) VALUES ('last_seq', 0);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', 1);
 
 CREATE TABLE IF NOT EXISTS conversations (
     id INTEGER PRIMARY KEY,
@@ -48,6 +49,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     started_at INTEGER,
     ended_at INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_conv_status ON tasks (conversation_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks (owner_task_id);
 
 CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY,

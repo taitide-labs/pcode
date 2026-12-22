@@ -213,7 +213,7 @@ automation "drain_and_abort_tasks" {
 
       field "entry_kind" {
         type    = "String"
-        example = "pi.tool-result"
+        example = "pcode.tool-result"
       }
     }
 
@@ -398,7 +398,7 @@ automation "recover_after_restart" {
 
 state_view "view_conversation" {
   title       = "查询会话实时视图"
-  description = "提供滑动窗口转录、pi.live 实时运行态与 pi.inbox 队列，迟到端零重放直读。"
+  description = "提供滑动窗口转录、pcode.live 实时运行态与 pcode.inbox 队列，迟到端零重放直读。"
   status      = "planned"
 
   readmodel "conversation_window" {
@@ -504,7 +504,7 @@ state_view "view_conversation" {
 
 state_view "view_task_graph" {
   title       = "查询任务图与唤醒状态"
-  description = "暴露结构化并发所有权树、任务挂起详情（until/signals）与宿主 wake() 下次唤醒时间。"
+  description = "暴露结构化并发所有权树、任务挂起详情（until/signals）与宿主 wake 下次唤醒时间。"
   status      = "planned"
 
   readmodel "task_graph_and_wake" {

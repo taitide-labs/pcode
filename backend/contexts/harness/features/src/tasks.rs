@@ -1,4 +1,4 @@
-//! Built-in durable Harness tasks (`pi.generation` v3, `pi.tool` v5, `pi.compaction` v1).
+//! Built-in durable Harness tasks (`pcode.generation` v3, `pcode.tool` v5, `pcode.compaction` v1).
 
 mod compaction;
 mod generation;

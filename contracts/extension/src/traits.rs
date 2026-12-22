@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use crate::{
     AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeCompactDecision,
-    BeforeCompactInput, BeforeToolDecision, ExtensionMetadata, ExtensionTaskStep, HookTaskRequest,
-    PromptInput, ToolDescriptor, ToolExecutionOutput, YieldHookDecision,
+    BeforeCompactInput, BeforeToolDecision, ExtensionMetadata, ExtensionNamespace,
+    ExtensionTaskStep, HookTaskRequest, NestedToolOutcome, NestedToolRequest, PromptInput,
+    RunEndSummary, ToolDescriptor, ToolExecutionOutput, YieldHookDecision,
 };
 
-/// Scoped, runtime-free context exposed to extension lifecycle hooks (`spec.md §7.2`).
+/// Scoped, runtime-free context exposed to extension lifecycle hooks.
 pub trait HookContext: Send + Sync {
     /// Current conversation identifier.
     fn conversation_id(&self) -> ConversationId;
@@ -45,7 +46,7 @@ pub trait HookContext: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, String>>;
 }
 
-/// Scoped context exposed to a running [`ToolHandler`] (`spec.md §8.5`, `suspendable/spec.md §4`).
+/// Scoped context exposed to a running [`ToolHandler`].
 pub trait ToolExecutionContext: HookContext {
     /// Current tool call ID from the assistant entry.
     fn call_id(&self) -> &str;
@@ -61,7 +62,7 @@ pub trait ToolExecutionContext: HookContext {
         false
     }
 
-    /// Streams incremental tool output into `pi.live` via a deferred commit (`spec.md §8.5`).
+    /// Streams incremental tool output into `pcode.live` via a deferred commit.
     fn report_output<'a>(&'a self, chunk: String) -> BoxFuture<'a, Result<(), String>> {
         drop(chunk);
         Box::pin(async { Ok(()) })
@@ -73,7 +74,7 @@ pub trait ToolExecutionContext: HookContext {
         agent_patch: Option<JsonObject>,
     ) -> BoxFuture<'a, Result<ConversationId, String>>;
 
-    /// Submits an input into `target_conversation_id` with optional `pi.submission-settled` notification
+    /// Submits an input into `target_conversation_id` with optional `pcode.submission-settled` notification
     /// targeting the calling tool task under `notify_key`.
     fn submit_input<'a>(
         &'a self,
@@ -81,6 +82,25 @@ pub trait ToolExecutionContext: HookContext {
         content: String,
         notify_key: Option<String>,
     ) -> BoxFuture<'a, Result<SubmissionId, String>>;
+
+    /// Invokes a nested child tool owned by this tool task.
+    /// Results are persisted in a task-scoped `pcode.tool.nested-call` document keyed by `req.key`
+    /// and never appended to the conversation transcript.
+    /// Reads terminal outcomes for awaited child/peer tasks after waking from [`ToolPark::Wait`].
+    fn task_outcomes<'a>(
+        &'a self,
+        _ids: &'a [TaskId],
+    ) -> BoxFuture<'a, Result<Vec<TaskOutcome>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn execute_tool<'a>(
+        &'a self,
+        req: NestedToolRequest,
+    ) -> BoxFuture<'a, Result<NestedToolOutcome, String>> {
+        drop(req);
+        Box::pin(async { Err("nested execute_tool is not supported in this context".to_owned()) })
+    }
 }
 
 /// Scoped runtime exposed to an external [`ExtensionTaskHandler`] without exposing Session internals.
@@ -92,9 +112,9 @@ pub trait ExtensionTaskRuntime: HookContext {
     fn submit_steer<'a>(&'a self, content: String) -> BoxFuture<'a, Result<SubmissionId, String>>;
 }
 
-/// Custom durable task state machine contributed by an external extension (`spec.md §5.1`).
+/// Custom durable task state machine contributed by an external extension.
 pub trait ExtensionTaskHandler: Send + Sync {
-    /// Stable persisted task kind name (must not start with `pi.`).
+    /// Stable persisted task kind name (must not start with `pcode.`).
     fn kind(&self) -> &str;
 
     /// Positive task definition version.
@@ -128,7 +148,7 @@ pub trait ExtensionTaskHandler: Send + Sync {
     }
 }
 
-/// External model-callable tool implementation (`spec.md §7.3, §8.5`).
+/// External model-callable tool implementation.
 pub trait ToolHandler: Send + Sync {
     /// Static descriptor published to the model and prompt diff engine.
     fn descriptor(&self) -> ToolDescriptor;
@@ -139,9 +159,23 @@ pub trait ToolHandler: Send + Sync {
         arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, String>>;
+
+    /// Optional cleanup hook called when a parked or woken tool call is aborted.
+    fn cancel<'a>(
+        &'a self,
+        _arguments: &'a JsonObject,
+        _ctx: &'a dyn ToolExecutionContext,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Optional pure extractor producing a compact JSON summary (`<= 1024` chars) for nested tool calls.
+    fn subject(&self, _arguments: &JsonObject, _outcome: Option<&str>) -> Option<JsonValue> {
+        None
+    }
 }
 
-/// Contributed system prompt section (`spec.md §7.4`).
+/// Contributed system prompt section.
 pub trait PromptSectionHandler: Send + Sync {
     /// Unique section key in the active system prompt map.
     fn key(&self) -> &str;
@@ -155,8 +189,40 @@ pub trait PromptSectionHandler: Send + Sync {
     fn render<'a>(&'a self, input: &'a PromptInput) -> BoxFuture<'a, Option<String>>;
 }
 
-/// Lifecycle hooks implemented by an extension bundle (`spec.md §7.2`, `suspendable/spec.md §5–§6`).
+/// Lifecycle hooks implemented by an extension bundle.
 pub trait ExtensionHooks: Send + Sync {
+    /// Hook invoked before each model request attempt to rewrite the request message array.
+    fn before_request<'a>(
+        &'a self,
+        messages: Vec<JsonValue>,
+        _ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Result<Vec<JsonValue>, String>> {
+        Box::pin(async move { Ok(messages) })
+    }
+
+    /// Hook invoked after building the provider request payload to rewrite it.
+    fn before_provider_request<'a>(
+        &'a self,
+        payload: JsonValue,
+        _ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Result<JsonValue, String>> {
+        Box::pin(async move { Ok(payload) })
+    }
+
+    /// Pure observation hook invoked after a model response arrives and before classification.
+    fn after_response<'a>(
+        &'a self,
+        _stop_reason: &'a str,
+        _content: &'a str,
+        _tool_call_count: usize,
+        _ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Pure post-publish observation hook invoked once when a run ends.
+    fn on_run_end(&self, _summary: &RunEndSummary) {}
+
     /// Gate invoked before a tool executes; may allow, block, or park in `Sleeping`.
     fn before_tool<'a>(
         &'a self,
@@ -167,7 +233,7 @@ pub trait ExtensionHooks: Send + Sync {
         Box::pin(async { Ok(BeforeToolDecision::Allow { arguments: None }) })
     }
 
-    /// Hook invoked after a tool executes and before its `pi.toolResult` entry is committed.
+    /// Hook invoked after a tool executes and before its `pcode.tool-result` entry is committed.
     fn after_tool<'a>(
         &'a self,
         _input: &'a AfterToolInput,
@@ -204,7 +270,7 @@ pub trait ExtensionHooks: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Hook invoked during `pi.compaction` `select` before calling the summarization model (`spec.md §8.7`).
+    /// Hook invoked during `pcode.compaction` `select` before calling the summarization model.
     fn before_compact<'a>(
         &'a self,
         _input: &'a BeforeCompactInput,
@@ -237,5 +303,23 @@ pub trait ExtensionBundle: Send + Sync {
     /// Custom durable task definitions contributed by this extension.
     fn tasks(&self) -> Vec<Arc<dyn ExtensionTaskHandler>> {
         Vec::new()
+    }
+
+    /// Tool namespaces declared by this extension (e.g., pending MCP servers).
+    fn namespaces(&self) -> Vec<ExtensionNamespace> {
+        Vec::new()
+    }
+
+    /// Optional pure decorator wrapping another extension's tool.
+    fn wrap_tool(&self, tool: Arc<dyn ToolHandler>) -> Arc<dyn ToolHandler> {
+        tool
+    }
+
+    /// Optional pure decorator wrapping another extension's prompt section.
+    fn wrap_section(
+        &self,
+        section: Arc<dyn PromptSectionHandler>,
+    ) -> Arc<dyn PromptSectionHandler> {
+        section
     }
 }

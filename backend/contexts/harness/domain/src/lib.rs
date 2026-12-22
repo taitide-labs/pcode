@@ -9,9 +9,6 @@ mod live;
 mod messages;
 mod prompt;
 
-#[cfg(test)]
-mod tests;
-
 pub use checkpoints::{
     CompactionCheckpoint, CompactionTaskInput, GenerationCheckpoint, GenerationTaskResult,
     ToolCheckpoint, ToolTaskInput, ToolTaskResult,

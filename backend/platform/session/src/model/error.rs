@@ -66,6 +66,10 @@ pub enum StorageError {
     /// Persisted data could not be decoded or violated storage integrity.
     #[error("corrupted storage data: {detail}")]
     Corrupted { detail: String },
+
+    /// Read-only query received invalid caller arguments (does not fail the Session).
+    #[error("invalid storage request: {detail}")]
+    InvalidRequest { detail: String },
 }
 
 /// Errors returned by [`crate::Session`] APIs.

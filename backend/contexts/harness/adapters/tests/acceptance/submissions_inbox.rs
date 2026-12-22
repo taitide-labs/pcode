@@ -1,7 +1,7 @@
-//! Intent tests for conversation lifecycle, submission idempotency, display-only writes,
-//! abort keep/withdraw, afterFailedRun policies, reset/fork, and live-owner invariants.
+//! Black-box BDD acceptance tests for conversation lifecycle, submission idempotency,
+//! display-only writes, abort keep/withdraw, afterFailedRun policies, and fork semantics.
 
-use crate::tests::support::{input_draft, open_memory_env, text_response};
+use crate::support::{assert_harness_invariants, input_draft, open_memory_env, text_response};
 use pcode_harness_domain::HarnessError;
 use pcode_harness_features::ModelProviderError;
 use pcode_harness_public::{
@@ -19,7 +19,7 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
     let env = open_memory_env(HarnessSettings::default());
     env.provider.push_response(Ok(text_response("hello back")));
 
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(
             ConversationOwnership::Ownerless,
@@ -30,11 +30,9 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             }),
         )
         .await
-    else {
-        return;
-    };
+        .expect("create conversation");
 
-    let Ok(first) = env
+    let first = env
         .harness
         .submit(
             cid,
@@ -46,13 +44,11 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             ),
         )
         .await
-    else {
-        return;
-    };
+        .expect("submit first");
     assert!(!first.deduplicated);
     assert_eq!(first.status, SubmissionStatus::Placed);
 
-    let Ok(dup) = env
+    let dup = env
         .harness
         .submit(
             cid,
@@ -64,9 +60,7 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             ),
         )
         .await
-    else {
-        return;
-    };
+        .expect("submit duplicate");
     assert!(dup.deduplicated);
     assert_eq!(dup.submission_id, first.submission_id);
 
@@ -85,7 +79,7 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
         Err(HarnessError::RequestIdConflict { .. })
     ));
 
-    let Ok(note) = env
+    let note = env
         .harness
         .submit(
             cid,
@@ -103,81 +97,81 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             },
         )
         .await
-    else {
-        return;
-    };
+        .expect("submit display-only write");
     assert_eq!(note.status, SubmissionStatus::Done);
     assert!(note.entry_id.is_some());
 
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+    env.harness.run_until_idle().await.expect("run until idle");
     assert_eq!(env.provider.recorded_requests().len(), 1);
-    let Ok(usage) = env.harness.usage(cid).await else {
-        return;
-    };
+    let usage = env.harness.usage(cid).await.expect("read usage");
     assert_eq!(usage.models.get("fake/v1").map(|u| u.calls), Some(1));
+    assert_harness_invariants(&env.harness, cid).await;
 }
 
 #[tokio::test]
 async fn abort_withdraws_regular_inputs_but_preserves_keep_and_dead_owner_is_rejected() {
     let env = open_memory_env(HarnessSettings::default());
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
+        .expect("create conversation");
 
-    assert!(
-        env.harness
-            .submit(
-                cid,
-                input_draft("running", None, WhenBusy::Steer, OnAbortPolicy::Withdraw)
-            )
-            .await
-            .is_ok()
-    );
-    let Ok(drop_sub) = env
+    let _running = env
+        .harness
+        .submit(
+            cid,
+            input_draft("running", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit running");
+    let drop_sub = env
         .harness
         .submit(
             cid,
             input_draft("drop", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
         )
         .await
-    else {
-        return;
-    };
-    let Ok(keep_sub) = env
+        .expect("submit drop");
+    let keep_sub = env
         .harness
         .submit(
             cid,
             input_draft("keep", None, WhenBusy::FollowUp, OnAbortPolicy::Keep),
         )
         .await
-    else {
-        return;
-    };
+        .expect("submit keep");
 
-    let Ok(abort_res) = env.harness.abort_conversation(cid, false).await else {
-        return;
-    };
+    let abort_res = env
+        .harness
+        .abort_conversation(cid, false)
+        .await
+        .expect("abort conversation");
     assert_eq!(abort_res.withdrawn.len(), 1);
     assert_eq!(
         abort_res.withdrawn.first().map(|w| w.item.submission_id()),
         Some(drop_sub.submission_id)
     );
 
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+    env.harness.run_until_idle().await.expect("run until idle");
     assert!(matches!(
-        env.harness.session().get_submission(drop_sub.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Unanswered
+        env.harness
+            .session()
+            .get_submission(drop_sub.submission_id)
+            .await
+            .expect("get drop_sub"),
+        Some(ref r) if r.status == SubmissionStatus::Unanswered
     ));
     assert!(matches!(
-        env.harness.session().get_submission(keep_sub.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Queued
+        env.harness
+            .session()
+            .get_submission(keep_sub.submission_id)
+            .await
+            .expect("get keep_sub"),
+        Some(ref r) if r.status == SubmissionStatus::Queued
     ));
 
-    let ghost_tid = TaskId::new(9999).unwrap_or_else(|| unreachable!());
+    let ghost_tid = TaskId::new(9999).expect("valid task id");
     let bad_owner = env
         .harness
         .session()
@@ -191,57 +185,63 @@ async fn abort_withdraws_regular_inputs_but_preserves_keep_and_dead_owner_is_rej
         })
         .await;
     assert!(matches!(bad_owner, Err(SessionError::InvalidOwner { .. })));
+    assert_harness_invariants(&env.harness, cid).await;
 }
 
 #[tokio::test]
-async fn after_failed_run_withdraw_and_continue_policies_work_deterministically() {
-    let settings = HarnessSettings {
+async fn after_failed_run_withdraw_settles_queued_inputs_unanswered() {
+    let env = open_memory_env(HarnessSettings {
         after_failed_run: AfterFailedRunPolicy::Withdraw,
         ..HarnessSettings::default()
-    };
-    let env = open_memory_env(settings);
+    });
     env.provider.push_response(Err(ModelProviderError::Fatal {
         detail: "bad api key".to_owned(),
     }));
 
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    let Ok(s1) = env
+        .expect("create conversation");
+    let s1 = env
         .harness
         .submit(
             cid,
             input_draft("first", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
         )
         .await
-    else {
-        return;
-    };
-    let Ok(s2) = env
+        .expect("submit s1");
+    let s2 = env
         .harness
         .submit(
             cid,
             input_draft("second", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
         )
         .await
-    else {
-        return;
-    };
+        .expect("submit s2");
 
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+    env.harness.run_until_idle().await.expect("run until idle");
     assert!(matches!(
-        env.harness.session().get_submission(s1.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Unanswered
+        env.harness
+            .session()
+            .get_submission(s1.submission_id)
+            .await
+            .expect("get s1"),
+        Some(ref r) if r.status == SubmissionStatus::Unanswered
     ));
     assert!(matches!(
-        env.harness.session().get_submission(s2.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Unanswered
+        env.harness
+            .session()
+            .get_submission(s2.submission_id)
+            .await
+            .expect("get s2"),
+        Some(ref r) if r.status == SubmissionStatus::Unanswered
     ));
+    assert_harness_invariants(&env.harness, cid).await;
+}
 
+#[tokio::test]
+async fn after_failed_run_continue_starts_next_queued_input() {
     let cont_env = open_memory_env(HarnessSettings {
         after_failed_run: AfterFailedRunPolicy::Continue,
         ..HarnessSettings::default()
@@ -255,42 +255,51 @@ async fn after_failed_run_withdraw_and_continue_policies_work_deterministically(
         .provider
         .push_response(Ok(text_response("second succeeded")));
 
-    let Ok(cid2) = cont_env
+    let cid2 = cont_env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    let Ok(c1) = cont_env
+        .expect("create cid2");
+    let c1 = cont_env
         .harness
         .submit(
             cid2,
             input_draft("one", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
         )
         .await
-    else {
-        return;
-    };
-    let Ok(c2) = cont_env
+        .expect("submit c1");
+    let c2 = cont_env
         .harness
         .submit(
             cid2,
             input_draft("two", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
         )
         .await
-    else {
-        return;
-    };
-    assert_eq!(cont_env.harness.run_until_idle().await, Ok(()));
+        .expect("submit c2");
+    cont_env
+        .harness
+        .run_until_idle()
+        .await
+        .expect("run cid2 until idle");
     assert!(matches!(
-        cont_env.harness.session().get_submission(c1.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Unanswered
+        cont_env
+            .harness
+            .session()
+            .get_submission(c1.submission_id)
+            .await
+            .expect("get c1"),
+        Some(ref r) if r.status == SubmissionStatus::Unanswered
     ));
     assert!(matches!(
-        cont_env.harness.session().get_submission(c2.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Done
+        cont_env
+            .harness
+            .session()
+            .get_submission(c2.submission_id)
+            .await
+            .expect("get c2"),
+        Some(ref r) if r.status == SubmissionStatus::Done
     ));
+    assert_harness_invariants(&cont_env.harness, cid2).await;
 }
 
 #[tokio::test]
@@ -300,7 +309,7 @@ async fn fork_inherits_prefix_and_as_of_agent_without_mutating_parent() {
         .push_response(Ok(text_response("parent reply")));
     env.provider.push_response(Ok(text_response("child reply")));
 
-    let Ok(parent) = env
+    let parent = env
         .harness
         .create_conversation(
             ConversationOwnership::Ownerless,
@@ -310,54 +319,54 @@ async fn fork_inherits_prefix_and_as_of_agent_without_mutating_parent() {
             }),
         )
         .await
-    else {
-        return;
-    };
-    assert!(
-        env.harness
-            .submit(
-                parent,
-                input_draft("hello", None, WhenBusy::Steer, OnAbortPolicy::Withdraw)
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .expect("create parent");
+    let _ = env
+        .harness
+        .submit(
+            parent,
+            input_draft("hello", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit parent");
+    env.harness.run_until_idle().await.expect("run parent");
 
-    let Ok(view) = env
+    let view = env
         .harness
         .conversation_view(parent, ConversationWindow::default())
         .await
-    else {
-        return;
-    };
-    let Some(last_eid) = view.entries.last().map(|e| e.id) else {
-        return;
-    };
+        .expect("query parent view");
+    let last_eid = view
+        .entries
+        .last()
+        .map(|e| e.id)
+        .expect("at least one entry in parent");
 
-    let Ok(child) = env
+    let child = env
         .harness
         .fork_conversation(parent, last_eid, ConversationOwnership::Ownerless)
         .await
-    else {
-        return;
-    };
-    assert!(
-        env.harness
-            .submit(
-                child,
-                input_draft("branch q", None, WhenBusy::Steer, OnAbortPolicy::Withdraw)
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .expect("fork child");
+    let _ = env
+        .harness
+        .submit(
+            child,
+            input_draft("branch q", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+        )
+        .await
+        .expect("submit child");
+    env.harness.run_until_idle().await.expect("run child");
 
-    let Ok(parent_ctx) = env.harness.context(parent, None).await else {
-        return;
-    };
-    let Ok(child_ctx) = env.harness.context(child, None).await else {
-        return;
-    };
+    let parent_ctx = env
+        .harness
+        .context(parent, None)
+        .await
+        .expect("parent context");
+    let child_ctx = env
+        .harness
+        .context(child, None)
+        .await
+        .expect("child context");
     assert!(child_ctx.messages.len() > parent_ctx.messages.len());
+    assert_harness_invariants(&env.harness, parent).await;
+    assert_harness_invariants(&env.harness, child).await;
 }

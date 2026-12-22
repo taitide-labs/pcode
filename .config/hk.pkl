@@ -64,12 +64,11 @@ steps {
   }
 
   ["cargo_fmt"] = (Builtins.cargo_fmt) {
-    profiles = List("code")
+    profiles = List("fmt")
   }
 
   ["ast_grep"] {
     profiles = List("code", "!fmt")
-    depends = "cargo_fmt"
     glob = List("**/*.rs")
     check = "ast-grep scan {{files}}"
   }
@@ -82,7 +81,6 @@ steps {
 
   ["cargo_clippy"] {
     profiles = List("code", "!fmt")
-    depends = "cargo_fmt"
     glob = cargo_manifests + List("**/*.rs", "clippy.toml")
     check = "cargo clippy -q --workspace --all-targets --locked -- -D warnings"
     diagnostic_format = "rustc"
@@ -118,6 +116,7 @@ hooks {
 
   ["pre-push"] {
     steps {
+      ["cargo_fmt"] = Builtins.cargo_fmt
       ["cargo_deny"] {
         glob = cargo_manifests + List("deny.toml")
         check = "cargo deny --locked -L error check --hide-inclusion-graph"

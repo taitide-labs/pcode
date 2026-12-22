@@ -1,5 +1,5 @@
 //! Intent-driven unit tests for structured-concurrency ownership traversal, wait-for cycle detection,
-//! cascade abort, fail-fast propagation, and wakeup computation (`spec.md §5.4–§5.7`).
+//! cascade abort, fail-fast propagation, and wakeup computation.
 
 use pcode_session::{
     AbortReason, ConversationId, ConversationOwner, ConversationRecord, JoinPolicy,
@@ -231,12 +231,8 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
 
 #[test]
 fn sleep_wakeup_obeys_signal_priority_and_deadline_expiry() {
-    let Ok(sig1) = SignalKey::new("app.ans", "k1") else {
-        return;
-    };
-    let Ok(sig2) = SignalKey::new("app.ans", "k2") else {
-        return;
-    };
+    let sig1 = SignalKey::new("app.ans", "k1").expect("valid signal key k1");
+    let sig2 = SignalKey::new("app.ans", "k2").expect("valid signal key k2");
     let mut env = TaskEnvelopeData {
         state: TaskEnvelopeState::Sleeping {
             checkpoint: json!({"phase": "after"}),
@@ -289,9 +285,7 @@ fn sleep_wakeup_obeys_signal_priority_and_deadline_expiry() {
 
 #[test]
 fn wait_policy_and_host_wake_reflect_parked_and_blocked_tasks() {
-    let Ok(sig1) = SignalKey::new("app.ans", "k1") else {
-        return;
-    };
+    let sig1 = SignalKey::new("app.ans", "k1").expect("valid signal key k1");
     let convs = vec![ConversationRecord {
         id: cid(1),
         parent: None,

@@ -54,7 +54,7 @@ state_change "request_manual_compaction" {
 
       field "task_kind" {
         type    = "String"
-        example = "pi.compaction"
+        example = "pcode.compaction"
       }
 
       field "background" {
@@ -81,12 +81,12 @@ state_change "request_manual_compaction" {
 
 automation "run_compaction_task" {
   title       = "执行上下文压缩与摘要落位"
-  description = "运行 pi.compaction（select → summarize → retry），追加带 head 的摘要条目而不删除历史。"
+  description = "运行 pcode.compaction（select → summarize → retry），追加带 head 的摘要条目而不删除历史。"
   status      = "planned"
 
   readmodel "active_compaction_tasks" {
     title    = "运行中压缩任务队列"
-    question = "哪些 pi.compaction 任务需要执行切点选择、摘要生成或落位？"
+    question = "哪些 pcode.compaction 任务需要执行切点选择、摘要生成或落位？"
     from = [
       event.harness.compaction_started,
       event.session.task_checkpointed,
@@ -199,7 +199,7 @@ automation "run_compaction_task" {
   }
 
   scenario "blocking_compaction_appends_headed_summary_directly" {
-    title = "阻塞压缩直接追加带 head 的 pi.compaction 摘要"
+    title = "阻塞压缩直接追加带 head 的 pcode.compaction 摘要"
     case  = "happy_path"
 
     given {
@@ -225,7 +225,7 @@ automation "run_compaction_task" {
 
       field "entry_kind" {
         type    = "String"
-        example = "pi.compaction"
+        example = "pcode.compaction"
       }
 
       field "head_entry_id" {

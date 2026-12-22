@@ -1,15 +1,15 @@
-//! Typed state models for `pi.live`, `pi.provider`, and `pi.usage` built-in documents (`spec.md §8.2, §8.6`).
+//! Typed state models for `pcode.live`, `pcode.provider`, and `pcode.usage` built-in documents.
 
 use pcode_harness_public::{CompactionReason, RunFailureReason};
 use pcode_session::{EntryId, SubmissionId, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Active run control record inside `pi.live.run` (`spec.md §8.2`).
+/// Active run control record inside `pcode.live.run`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunState {
-    /// Current `pi.generation` task responsible for settling `inputs`.
+    /// Current `pcode.generation` task responsible for settling `inputs`.
     pub task_id: TaskId,
     /// Placed user submissions that will settle when this run ends.
     #[serde(default)]
@@ -28,7 +28,7 @@ pub struct RunState {
     pub after_run: bool,
 }
 
-/// Live streaming assistant message draft persisted via deferred commits (`spec.md §8.2`).
+/// Live streaming assistant message draft persisted via deferred commits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveGenerationMessage {
@@ -39,7 +39,7 @@ pub struct LiveGenerationMessage {
     pub content: String,
 }
 
-/// Execution status of one tool slot in `pi.live.tools` (`spec.md §8.5`, `suspendable/spec.md §4.2`).
+/// Execution status of one tool slot in `pcode.live.tools`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolSlotStatus {
@@ -52,15 +52,15 @@ pub enum ToolSlotStatus {
     Sleeping,
     /// Parked in `Waiting` on child tasks.
     Waiting,
-    /// Finished and committed its `pi.toolResult` (or faulted/orphaned).
+    /// Finished and committed its `pcode.tool-result` (or faulted/orphaned).
     Done,
 }
 
-/// Presentation slot for one tool call in the current round (`spec.md §8.2`).
+/// Presentation slot for one tool call in the current round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSlot {
-    /// Backing `pi.tool` task ID (`None` if not yet spawned in a sequential round).
+    /// Backing `pcode.tool` task ID (`None` if not yet spawned in a sequential round).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskId>,
     /// Model call ID.
@@ -76,9 +76,25 @@ pub struct ToolSlot {
     /// Retained streaming output text (cleared while parked).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output: String,
-    /// Committed `pi.toolResult` entry ID once finished.
+    /// Committed `pcode.tool-result` entry ID once finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_entry_id: Option<EntryId>,
+    /// Bytes truncated from tool output when exceeding output size limit.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub dropped_bytes: usize,
+    /// Lines truncated from tool output when exceeding output line limit.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub dropped_lines: usize,
+    /// Total duration in ms from `task.started_at` to tool result settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Structured diagnostics emitted alongside tool execution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<pcode_delta::JsonValue>,
+}
+
+const fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Durable retry window recorded on a live compaction status.
@@ -93,15 +109,15 @@ pub struct CompactionRetry {
     pub error: String,
 }
 
-/// Live presentation of one active `pi.compaction` task (`spec.md §8.7`).
+/// Live presentation of one active `pcode.compaction` task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionStatus {
-    /// Backing `pi.compaction` task ID.
+    /// Backing `pcode.compaction` task ID.
     pub task_id: TaskId,
     /// What triggered this compaction.
     pub trigger: CompactionReason,
-    /// True when a `pi.generation` task owns and waits on this compaction.
+    /// True when a `pcode.generation` task owns and waits on this compaction.
     pub blocking: bool,
     /// Current attempt counter (starts at 1).
     pub attempt: u32,
@@ -110,7 +126,7 @@ pub struct CompactionStatus {
     pub retry: Option<CompactionRetry>,
 }
 
-/// Summary of the most recent failed run (`spec.md §8.2`).
+/// Summary of the most recent failed run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunFailure {
@@ -129,7 +145,7 @@ pub struct RunFailure {
     pub first_entry: Option<EntryId>,
 }
 
-/// Summary of the most recent failed compaction (`spec.md §8.7`).
+/// Summary of the most recent failed compaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionFailure {
@@ -141,7 +157,7 @@ pub struct CompactionFailure {
     pub error: String,
 }
 
-/// Strongly-typed `pi.live` document state (`spec.md §8.2`).
+/// Strongly-typed `pcode.live` document state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveState {
@@ -154,6 +170,9 @@ pub struct LiveState {
     /// Active tool round slots.
     #[serde(default)]
     pub tools: Vec<ToolSlot>,
+    /// Active nested tool slots spawned via `execute_tool`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_tools: Vec<ToolSlot>,
     /// Live compaction tasks currently in flight.
     #[serde(default)]
     pub compactions: Vec<CompactionStatus>,
@@ -186,7 +205,7 @@ impl LiveState {
     }
 }
 
-/// Strongly-typed `pi.provider` document state (`spec.md §8.3`).
+/// Strongly-typed `pcode.provider` document state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderState {
@@ -195,7 +214,7 @@ pub struct ProviderState {
     pub session_id: Option<String>,
 }
 
-/// Cumulative token counters for one model (`spec.md §8.6`).
+/// Cumulative token counters for one model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageCounters {
@@ -216,7 +235,7 @@ impl UsageCounters {
     }
 }
 
-/// Strongly-typed `pi.usage` durable spend ledger (`spec.md §8.6`).
+/// Strongly-typed `pcode.usage` durable spend ledger.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageState {

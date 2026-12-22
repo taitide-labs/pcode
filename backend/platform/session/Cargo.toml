@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "session"
+path = "tests/session/root.rs"
+
 [dependencies]
 pcode-backend-core.workspace = true
 pcode-contracts-core.workspace = true

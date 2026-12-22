@@ -103,20 +103,11 @@ pub(super) async fn reconcile_on_open(
                 tx.write(move |w| {
                     for mut rec in live_tasks {
                         let mut env = TaskEnvelopeData::from_record(&rec)?;
-                        let mut dirty = false;
                         if let TaskEnvelopeState::Running { checkpoint, wake } = env.state {
                             env.state = TaskEnvelopeState::Pending { checkpoint, wake };
                             if !env.abandon_on_restart {
                                 rec.restarts = rec.restarts.saturating_add(1);
                             }
-                            dirty = true;
-                        }
-                        if env.abandon_on_restart && !rec.abort_requested {
-                            rec.abort_requested = true;
-                            env.abort_reason = Some(crate::AbortReason::Restart);
-                            dirty = true;
-                        }
-                        if dirty {
                             env.write_into(&mut rec)?;
                             w.upsert_task(rec)?;
                         }
@@ -129,6 +120,63 @@ pub(super) async fn reconcile_on_open(
 
     let _changed = reconcile_graph(session, cleanup_hook).await?;
     Ok(())
+}
+
+fn owner_tool_is_exempt_from_abandon(
+    rec: &TaskRecord,
+    by_id: &BTreeMap<crate::TaskId, TaskRecord>,
+) -> bool {
+    let Some(owner_id) = rec.owner_task_id else {
+        return false;
+    };
+    let Some(owner) = by_id.get(&owner_id) else {
+        return false;
+    };
+    if owner.kind != "pcode.tool" {
+        return false;
+    }
+    let Ok(owner_env) = TaskEnvelopeData::from_record(owner) else {
+        return false;
+    };
+    let phase = owner_env
+        .state
+        .checkpoint()
+        .and_then(|cp| cp.get("phase"))
+        .and_then(JsonValue::as_str);
+    matches!(phase, Some("call" | "parked"))
+}
+
+pub(super) async fn mark_abandon_on_restart_tasks(session: &Session) -> Result<bool, SessionError> {
+    session
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(move |w| {
+                let tasks = w.collect_candidate_tasks()?;
+                let by_id: BTreeMap<_, _> = tasks.iter().map(|t| (t.id, t.clone())).collect();
+                let mut changed = false;
+                for mut rec in tasks {
+                    if matches!(rec.status, TaskStatus::Completing | TaskStatus::Terminal)
+                        || rec.abort_requested
+                    {
+                        continue;
+                    }
+                    let mut env = TaskEnvelopeData::from_record(&rec)?;
+                    if !env.abandon_on_restart {
+                        continue;
+                    }
+                    if owner_tool_is_exempt_from_abandon(&rec, &by_id) {
+                        continue;
+                    }
+                    rec.abort_requested = true;
+                    rec.restarts = 0;
+                    env.abort_reason = Some(crate::AbortReason::Restart);
+                    env.write_into(&mut rec)?;
+                    w.upsert_task(rec)?;
+                    changed = true;
+                }
+                Ok(changed)
+            })
+        })
+        .await
 }
 
 pub(super) async fn close_running_tasks(session: &Session) -> Result<(), SessionError> {

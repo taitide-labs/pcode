@@ -1,5 +1,5 @@
 //! Explicit-state model checking of the `CommitLine + GroupCommit + KeyTouchGate + DeferredCommit`
-//! protocol (`spec.md §1, §4, §4.1, §10.1`, `group-commit.md`) via Stateright.
+//! protocol (§4, §4.1, §10.1`) via Stateright.
 
 use stateright::{Checker, Model, Property};
 

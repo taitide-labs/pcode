@@ -1,6 +1,6 @@
 //! Algebraic and stateful property tests for `pcode-delta`.
 
-use crate::{
+use pcode_delta::{
     Decoder, Encoder, JsonObject, JsonValue, NonEmptyPath, Op, PendingOps, PendingTake,
     RESERVED_SEGMENTS, Segment, WireOp, apply, apply_immutable, diff_revisions, overlap, track,
 };

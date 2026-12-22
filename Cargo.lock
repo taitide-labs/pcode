@@ -2399,6 +2399,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2448,6 +2449,22 @@ dependencies = [
  "pcode-delta",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "pcode-extension-contract-e2e"
+version = "0.1.0"
+dependencies = [
+ "pcode-backend-core",
+ "pcode-delta",
+ "pcode-extension",
+ "pcode-harness-adapters",
+ "pcode-harness-domain",
+ "pcode-harness-features",
+ "pcode-harness-public",
+ "pcode-session",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

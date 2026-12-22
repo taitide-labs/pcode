@@ -11,7 +11,8 @@ mod watch;
 
 pub use context::{DerivedContext, EntryContribution, derive_context, visible_entries};
 pub use engine::{
-    CommitDecision, CommitOptions, Persistence, ReadTx, Session, SessionOptions, TouchKey, WriteTx,
+    CloseListenerFn, CommitDecision, CommitOptions, Persistence, ReadTx, Session, SessionOptions,
+    TouchKey, WriteTx,
 };
 pub use model::{
     AbortReason, CheckpointFn, CheckpointInfo, ContextEdit, ConversationDocPolicy, ConversationId,

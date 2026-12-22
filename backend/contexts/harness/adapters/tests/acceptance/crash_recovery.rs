@@ -1,16 +1,15 @@
-//! Adversarial concurrency & fault-injection tests: mid-generation concurrent `submit()` zero
-//! lost-update proof, [`FaultInjectingStorage`] + `HarnessCleanupHook`, `abandon_on_restart`,
-//! and real SQLite cross-restart recovery.
+//! Black-box BDD acceptance tests for adversarial concurrency, storage faults,
+//! `abandon_on_restart`, and real SQLite cross-restart recovery.
 
-use crate::tests::support::{FaultInjectingStorage, input_draft, open_memory_env, text_response};
-use crate::{FakeModelProvider, Harness};
+use crate::support::{
+    FaultInjectingStorage, assert_harness_invariants, input_draft, open_memory_env,
+    read_live_state, text_response,
+};
 use pcode_backend_core::{Clock, SimClock};
 use pcode_backend_infra::SqliteStorage;
-use pcode_harness_domain::{DOC_LIVE, LiveState};
+use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_features::ModelProvider;
-use pcode_harness_public::{
-    ConversationWindow, HarnessSettings, OnAbortPolicy, RunFailureReason, WhenBusy,
-};
+use pcode_harness_public::{HarnessSettings, OnAbortPolicy, WhenBusy};
 use pcode_session::{
     CommitOptions, ConversationOwnership, MemoryStorage, Storage, SubmissionStatus,
     TaskCreateOptions, TaskOwnership,
@@ -21,13 +20,11 @@ use std::sync::Arc;
 #[tokio::test]
 async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
     let env = open_memory_env(HarnessSettings::default());
-    let Ok(cid) = env
+    let cid = env
         .harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
+        .expect("create conversation");
 
     let session_clone = Arc::clone(env.harness.session());
     let settings_clone = HarnessSettings::default();
@@ -63,68 +60,73 @@ async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
     );
     env.provider.push_response(Ok(text_response("answer 2")));
 
-    let Ok(s1) = env
+    let s1 = env
         .harness
         .submit(
             cid,
             input_draft("initial", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
         )
         .await
-    else {
-        return;
-    };
-    assert_eq!(env.harness.run_until_idle().await, Ok(()));
+        .expect("submit s1");
+    env.harness.run_until_idle().await.expect("run until idle");
 
-    let s2_id = injected_sub.lock().ok().and_then(|g| *g);
-    assert!(s2_id.is_some());
+    let s2_id = injected_sub
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .expect("concurrent submission recorded");
     assert_eq!(env.provider.recorded_requests().len(), 2);
     assert!(matches!(
-        env.harness.session().get_submission(s1.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Done
+        env.harness
+            .session()
+            .get_submission(s1.submission_id)
+            .await
+            .expect("get s1"),
+        Some(ref r) if r.status == SubmissionStatus::Done
     ));
-    if let Some(sid2) = s2_id {
-        assert!(matches!(
-            env.harness.session().get_submission(sid2).await,
-            Ok(Some(ref r)) if r.status == SubmissionStatus::Done
-        ));
-    }
+    assert!(matches!(
+        env.harness
+            .session()
+            .get_submission(s2_id)
+            .await
+            .expect("get s2"),
+        Some(ref r) if r.status == SubmissionStatus::Done
+    ));
+    assert_harness_invariants(&env.harness, cid).await;
 }
 
 #[tokio::test]
-async fn storage_commit_fault_triggers_cleanup_hook_settling_active_run_unanswered() {
+async fn storage_commit_refusal_poisons_session_and_reopen_recovers_active_run() {
     let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(mem));
+    let faulty = Arc::new(FaultInjectingStorage::new(
+        Arc::clone(&mem) as Arc<dyn Storage>
+    ));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(20_000));
     let provider = Arc::new(FakeModelProvider::new());
-    let Ok(harness) = Harness::open(
+    let harness = Harness::open(
         Arc::clone(&faulty) as Arc<dyn Storage>,
-        clock,
+        Arc::clone(&clock),
         Arc::clone(&provider) as Arc<dyn ModelProvider>,
         HarnessSettings::default(),
-    ) else {
-        return;
-    };
+    )
+    .expect("open harness");
 
-    let Ok(cid) = harness
+    let cid = harness
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
-    else {
-        return;
-    };
-    let Ok(sub) = harness
+        .expect("create conversation");
+    let sub = harness
         .submit(
             cid,
             input_draft(
-                "will fault",
+                "will hit refusal",
                 None,
                 WhenBusy::FollowUp,
                 OnAbortPolicy::Withdraw,
             ),
         )
         .await
-    else {
-        return;
-    };
+        .expect("submit");
 
     let faulty_hook = Arc::clone(&faulty);
     provider.push_response_with_hook(
@@ -137,37 +139,9 @@ async fn storage_commit_fault_triggers_cleanup_hook_settling_active_run_unanswer
         }),
     );
 
-    assert_eq!(harness.run_until_idle().await, Ok(()));
-    assert!(matches!(
-        harness.session().get_submission(sub.submission_id).await,
-        Ok(Some(ref r)) if r.status == SubmissionStatus::Unanswered
-    ));
-
-    let Ok(view) = harness
-        .conversation_view(cid, ConversationWindow::default())
-        .await
-    else {
-        return;
-    };
-    let live: LiveState = view
-        .docs
-        .get(DOC_LIVE)
-        .and_then(|o| serde_json::from_value(pcode_delta::JsonValue::Object(o.clone())).ok())
-        .unwrap_or_default();
-    assert!(live.run.is_none());
-    assert!(matches!(
-        live.run_failure.as_ref().map(|f| f.reason),
-        Some(RunFailureReason::Faulted)
-    ));
-
-    faulty.fail_next_commits_fatally(1);
-    let poisoned = harness
-        .submit(
-            cid,
-            input_draft("poison", None, WhenBusy::FollowUp, OnAbortPolicy::Withdraw),
-        )
-        .await;
-    assert!(poisoned.is_err());
+    let err = harness.run_until_idle().await;
+    assert!(err.is_err(), "refused commit must poison the session");
+    assert!(harness.session().is_failed());
     let after_poison = harness
         .submit(
             cid,
@@ -185,6 +159,29 @@ async fn storage_commit_fault_triggers_cleanup_hook_settling_active_run_unanswer
             pcode_session::SessionError::SessionFailed
         ))
     ));
+
+    let recovered_provider = Arc::new(FakeModelProvider::new());
+    recovered_provider.push_response(Ok(text_response("recovered answer")));
+    let reopened = Harness::open(mem, clock, recovered_provider, HarnessSettings::default())
+        .expect("reopen harness on surviving storage");
+    reopened.reconcile_on_open().await.expect("reconcile");
+    reopened
+        .run_until_idle()
+        .await
+        .expect("complete recovered run");
+
+    assert!(matches!(
+        reopened
+            .session()
+            .get_submission(sub.submission_id)
+            .await
+            .expect("get sub"),
+        Some(ref r) if r.status == SubmissionStatus::Done
+    ));
+    let live = read_live_state(&reopened, cid).await;
+    assert!(live.run.is_none());
+    assert!(live.run_failure.is_none());
+    assert_harness_invariants(&reopened, cid).await;
 }
 
 #[tokio::test]
@@ -196,41 +193,33 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
     let _removed = std::fs::remove_file(&db_path);
 
     let (cid, ephemeral_tid) = {
-        let Ok(sqlite) = SqliteStorage::open_file(&db_path) else {
-            return;
-        };
+        let sqlite = SqliteStorage::open_file(&db_path).expect("open sqlite file");
         let storage: Arc<dyn Storage> = Arc::new(sqlite);
         let clock: Arc<dyn Clock> = Arc::new(SimClock::new(30_000));
         let provider = Arc::new(FakeModelProvider::new());
         provider.push_response(Ok(text_response("persisted reply")));
 
-        let Ok(harness) = Harness::open(storage, clock, provider, HarnessSettings::default())
-        else {
-            return;
-        };
-        let Ok(cid) = harness
+        let harness =
+            Harness::open(storage, clock, provider, HarnessSettings::default()).expect("open");
+        let cid = harness
             .create_conversation(ConversationOwnership::Ownerless, None)
             .await
-        else {
-            return;
-        };
-        assert!(
-            harness
-                .submit(
-                    cid,
-                    input_draft(
-                        "survive restart",
-                        None,
-                        WhenBusy::FollowUp,
-                        OnAbortPolicy::Withdraw
-                    ),
-                )
-                .await
-                .is_ok()
-        );
-        assert_eq!(harness.run_until_idle().await, Ok(()));
+            .expect("create conversation");
+        let _ = harness
+            .submit(
+                cid,
+                input_draft(
+                    "survive restart",
+                    None,
+                    WhenBusy::FollowUp,
+                    OnAbortPolicy::Withdraw,
+                ),
+            )
+            .await
+            .expect("submit");
+        harness.run_until_idle().await.expect("run");
 
-        let Ok(ephemeral_tid) = harness
+        let ephemeral_tid = harness
             .session()
             .commit(CommitOptions::default(), async move |tx| {
                 tx.write(move |w| {
@@ -249,39 +238,35 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
                 })
             })
             .await
-        else {
-            return;
-        };
-        assert_eq!(harness.close().await, Ok(()));
+            .expect("create ephemeral task");
+        harness.close().await.expect("close harness");
         (cid, ephemeral_tid)
     };
 
     {
-        let Ok(sqlite) = SqliteStorage::open_file(&db_path) else {
-            return;
-        };
+        let sqlite = SqliteStorage::open_file(&db_path).expect("reopen sqlite file");
         let storage: Arc<dyn Storage> = Arc::new(sqlite);
         let clock: Arc<dyn Clock> = Arc::new(SimClock::new(31_000));
         let provider = Arc::new(FakeModelProvider::new());
-        let Ok(harness) = Harness::open(storage, clock, provider, HarnessSettings::default())
-        else {
-            return;
-        };
-        assert_eq!(harness.reconcile_on_open().await, Ok(()));
-        assert_eq!(harness.run_until_idle().await, Ok(()));
+        let harness =
+            Harness::open(storage, clock, provider, HarnessSettings::default()).expect("reopen");
+        harness.reconcile_on_open().await.expect("reconcile");
+        harness.run_until_idle().await.expect("run after reopen");
 
-        let Ok(ctx) = harness.context(cid, None).await else {
-            return;
-        };
+        let ctx = harness.context(cid, None).await.expect("derive context");
         assert!(ctx.messages.iter().any(|m| {
             m.get("content").and_then(pcode_delta::JsonValue::as_str) == Some("persisted reply")
         }));
 
-        let Ok(Some(ephemeral)) = harness.session().get_task_published(ephemeral_tid).await else {
-            return;
-        };
+        let ephemeral = harness
+            .session()
+            .get_task_published(ephemeral_tid)
+            .await
+            .expect("get ephemeral")
+            .expect("ephemeral record present");
         assert!(ephemeral.abort_requested);
         assert_eq!(ephemeral.status, pcode_session::TaskStatus::Terminal);
+        assert_harness_invariants(&harness, cid).await;
     }
 
     let _cleanup = std::fs::remove_file(&db_path);

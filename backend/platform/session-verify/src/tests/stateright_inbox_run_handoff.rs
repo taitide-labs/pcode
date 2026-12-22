@@ -1,5 +1,5 @@
 //! Exhaustive Stateright BFS model verifying Harness inbox boundary handoff invariants:
-//! - At most one active `pi.generation` run at any reachable state (no dual-generation race).
+//! - At most one active `pcode.generation` run at any reachable state (no dual-generation race).
 //! - No admitted submission is ever lost (conservation: queued + active + settled == admitted).
 //! - `on_abort: Keep` inputs survive conversation abort and are drained by the next submission.
 

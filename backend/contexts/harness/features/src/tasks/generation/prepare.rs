@@ -1,5 +1,5 @@
-//! `Prepare` phase of `pi.generation`: blocking compaction verification, threshold auto-compaction,
-//! and incremental system prompt diff calculation (`spec.md §7.4, §8.3, §8.7`).
+//! `Prepare` phase of `pcode.generation`: blocking compaction verification, threshold auto-compaction,
+//! and incremental system prompt diff calculation.
 
 use pcode_delta::JsonValue;
 use pcode_extension::PromptInput;
@@ -74,6 +74,36 @@ async fn build_prompt_diff(
 }
 
 impl GenerationTaskHandler {
+    async fn verify_post_compaction(
+        &self,
+        task: &TaskRecord,
+        compacted: Option<TaskId>,
+        overflow: Option<String>,
+        threshold: bool,
+        runtime: &TaskRuntime,
+    ) -> Result<bool, SessionError> {
+        if let (Some(comp_id), Some(overflow_msg)) = (compacted, overflow) {
+            let outcomes = runtime.outcomes(&[comp_id]).await?;
+            if !outcomes.first().is_some_and(compaction_produced_summary) {
+                self.fail_run(
+                    task,
+                    runtime,
+                    RunFailureReason::ModelError,
+                    Some(format!(
+                        "context overflow compaction did not reduce context: {overflow_msg}"
+                    )),
+                )
+                .await?;
+                return Ok(false);
+            }
+        } else if let Some(comp_id) = compacted
+            && threshold
+        {
+            let _outcomes = runtime.outcomes(&[comp_id]).await?;
+        }
+        Ok(true)
+    }
+
     pub(super) async fn run_prepare(
         &self,
         task: &TaskRecord,
@@ -86,24 +116,11 @@ impl GenerationTaskHandler {
         let cid = task.conversation_id;
         let tid = task.id;
 
-        if let (Some(comp_id), Some(overflow_msg)) = (compacted, overflow) {
-            let outcomes = runtime.outcomes(&[comp_id]).await?;
-            if !outcomes.first().is_some_and(compaction_produced_summary) {
-                return self
-                    .fail_run(
-                        task,
-                        runtime,
-                        RunFailureReason::ModelError,
-                        Some(format!(
-                            "context overflow compaction did not reduce context: {overflow_msg}"
-                        )),
-                    )
-                    .await;
-            }
-        } else if let Some(comp_id) = compacted
-            && threshold
+        if !self
+            .verify_post_compaction(task, compacted, overflow, threshold, runtime)
+            .await?
         {
-            let _outcomes = runtime.outcomes(&[comp_id]).await?;
+            return Ok(());
         }
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
@@ -111,11 +128,16 @@ impl GenerationTaskHandler {
         let visible = load_visible_entries(&self.session, cid, None).await?;
         let derived = derive_context(&visible);
 
+        let resolved_model = agent
+            .model
+            .clone()
+            .unwrap_or_else(|| self.settings.default_model.clone());
+        let comp_policy = self.settings.resolve_compaction(&agent, &resolved_model);
         if compacted.is_none()
             && should_trigger_threshold_compaction(
                 &derived,
-                self.settings.compaction.keep_recent_tokens,
-                self.settings.compaction.threshold_tokens,
+                comp_policy.keep_recent_tokens,
+                comp_policy.threshold_tokens,
             )
         {
             return runtime
@@ -216,6 +238,14 @@ fn replay_active_system_state(
 }
 
 fn render_system_diff_text(diff: &PromptDiff) -> String {
-    let parts: Vec<&str> = diff.set_sections.values().map(String::as_str).collect();
+    let mut parts: Vec<&str> = Vec::with_capacity(diff.set_sections.len());
+    for (k, v) in &diff.set_sections {
+        if k != "instructions" {
+            parts.push(v.as_str());
+        }
+    }
+    if let Some(instr) = diff.set_sections.get("instructions") {
+        parts.push(instr.as_str());
+    }
     parts.join("\n\n")
 }

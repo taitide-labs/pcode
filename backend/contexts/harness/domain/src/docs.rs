@@ -1,4 +1,4 @@
-//! Built-in Harness document kinds, entry kinds, task kinds, and `pi.submission-settled` signal spec.
+//! Built-in Harness document kinds, entry kinds, task kinds, and `pcode.submission-settled` signal spec.
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_session::{
@@ -9,38 +9,38 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// Built-in conversation document kind for agent configuration (`Rewindable` / `AsOf`).
-pub const DOC_AGENT: &str = "pi.agent";
+pub const DOC_AGENT: &str = "pcode.agent";
 /// Built-in conversation document kind for transient run/tool/compaction live state (`Latest` / `Initial`).
-pub const DOC_LIVE: &str = "pi.live";
+pub const DOC_LIVE: &str = "pcode.live";
 /// Built-in conversation document kind for ordered submission queue (`Latest` / `Initial`).
-pub const DOC_INBOX: &str = "pi.inbox";
+pub const DOC_INBOX: &str = "pcode.inbox";
 /// Built-in conversation document kind for provider session correlation (`Latest` / `Initial`).
-pub const DOC_PROVIDER: &str = "pi.provider";
+pub const DOC_PROVIDER: &str = "pcode.provider";
 /// Built-in conversation document kind for durable model spend ledger (`Latest` / `Initial`).
-pub const DOC_USAGE: &str = "pi.usage";
+pub const DOC_USAGE: &str = "pcode.usage";
 
 /// Built-in task kind for agent generation turns (`version = 3`).
-pub const TASK_GENERATION: &str = "pi.generation";
+pub const TASK_GENERATION: &str = "pcode.generation";
 /// Built-in task kind for tool execution (`version = 5`).
-pub const TASK_TOOL: &str = "pi.tool";
+pub const TASK_TOOL: &str = "pcode.tool";
 /// Built-in task kind for conversation compaction (`version = 1`).
-pub const TASK_COMPACTION: &str = "pi.compaction";
+pub const TASK_COMPACTION: &str = "pcode.compaction";
 
 /// Built-in transcript entry kind for user messages.
-pub const ENTRY_USER: &str = "pi.user";
+pub const ENTRY_USER: &str = "pcode.user";
 /// Built-in transcript entry kind for assistant turns.
-pub const ENTRY_ASSISTANT: &str = "pi.assistant";
+pub const ENTRY_ASSISTANT: &str = "pcode.assistant";
 /// Built-in transcript entry kind for tool results.
-pub const ENTRY_TOOL_RESULT: &str = "pi.toolResult";
+pub const ENTRY_TOOL_RESULT: &str = "pcode.tool-result";
 /// Built-in transcript entry kind for system prompt diffs.
-pub const ENTRY_SYSTEM: &str = "pi.system";
+pub const ENTRY_SYSTEM: &str = "pcode.system";
 /// Built-in transcript entry kind for compaction summaries (`head: Entry(first_kept)`).
-pub const ENTRY_COMPACTION: &str = "pi.compaction";
+pub const ENTRY_COMPACTION: &str = "pcode.compaction";
 /// Built-in transcript entry kind for context resets (`head: SelfEntry`).
-pub const ENTRY_RESET: &str = "pi.reset";
+pub const ENTRY_RESET: &str = "pcode.reset";
 
-/// Built-in signal name delivered when a submission with `notify` settles (`spec.md §6`).
-pub const SIGNAL_SUBMISSION_SETTLED: &str = "pi.submission-settled";
+/// Built-in signal name delivered when a submission with `notify` settles.
+pub const SIGNAL_SUBMISSION_SETTLED: &str = "pcode.submission-settled";
 
 fn json_obj(val: JsonValue) -> JsonObject {
     match val {
@@ -57,7 +57,7 @@ fn checkpoint_every(max_deltas: usize) -> pcode_session::CheckpointFn {
     Arc::new(move |_val, _ops, info| info.deltas_since_base >= max_deltas)
 }
 
-/// Returns the [`DocumentSpec`] for `pi.agent` (`Rewindable` / `AsOf`, version 1).
+/// Returns the [`DocumentSpec`] for `pcode.agent` (`Rewindable` / `AsOf`, version 1).
 #[must_use]
 pub fn agent_doc_spec() -> DocumentSpec {
     DocumentSpec {
@@ -71,7 +71,7 @@ pub fn agent_doc_spec() -> DocumentSpec {
     }
 }
 
-/// Returns the [`DocumentSpec`] for `pi.live` (`Latest` / `Initial`, deferred-eligible, version 1).
+/// Returns the [`DocumentSpec`] for `pcode.live` (`Latest` / `Initial`, deferred-eligible, version 1).
 #[must_use]
 pub fn live_doc_spec() -> DocumentSpec {
     DocumentSpec {
@@ -88,7 +88,7 @@ pub fn live_doc_spec() -> DocumentSpec {
     }
 }
 
-/// Returns the [`DocumentSpec`] for `pi.inbox` (`Latest` / `Initial`, version 1).
+/// Returns the [`DocumentSpec`] for `pcode.inbox` (`Latest` / `Initial`, version 1).
 #[must_use]
 pub fn inbox_doc_spec() -> DocumentSpec {
     DocumentSpec {
@@ -102,7 +102,7 @@ pub fn inbox_doc_spec() -> DocumentSpec {
     }
 }
 
-/// Returns the [`DocumentSpec`] for `pi.provider` (`Latest` / `Initial`, version 1).
+/// Returns the [`DocumentSpec`] for `pcode.provider` (`Latest` / `Initial`, version 1).
 #[must_use]
 pub fn provider_doc_spec() -> DocumentSpec {
     DocumentSpec {
@@ -116,7 +116,7 @@ pub fn provider_doc_spec() -> DocumentSpec {
     }
 }
 
-/// Returns the [`DocumentSpec`] for `pi.usage` (`Latest` / `Initial`, version 1).
+/// Returns the [`DocumentSpec`] for `pcode.usage` (`Latest` / `Initial`, version 1).
 #[must_use]
 pub fn usage_doc_spec() -> DocumentSpec {
     DocumentSpec {
@@ -130,7 +130,7 @@ pub fn usage_doc_spec() -> DocumentSpec {
     }
 }
 
-/// Returns the built-in [`SignalSpec`] for `pi.submission-settled` (version 1).
+/// Returns the built-in [`SignalSpec`] for `pcode.submission-settled` (version 1).
 #[must_use]
 pub fn submission_settled_signal_spec() -> SignalSpec {
     SignalSpec::new(

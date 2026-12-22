@@ -157,6 +157,8 @@ impl<'tx> ReadTx<'tx> {
             staged_submissions: BTreeMap::new(),
             staged_docs: BTreeMap::new(),
             created_docs: BTreeSet::new(),
+            copied_sources: BTreeSet::new(),
+            mutated_docs: BTreeSet::new(),
         };
         let output = f(&mut writer)?;
         Ok(CommitDecision {
@@ -196,6 +198,8 @@ pub struct WriteTx<'tx> {
     staged_submissions: BTreeMap<SubmissionId, SubmissionRecord>,
     staged_docs: BTreeMap<DocumentId, CachedDoc>,
     created_docs: BTreeSet<DocumentId>,
+    copied_sources: BTreeSet<DocumentId>,
+    mutated_docs: BTreeSet<DocumentId>,
 }
 
 impl std::fmt::Debug for WriteTx<'_> {
@@ -251,37 +255,48 @@ fn doc_should_copy_on_fork(scope: &DocumentScope) -> Option<bool> {
 }
 
 impl WriteTx<'_> {
-    fn alloc_conv_id(&mut self) -> Result<ConversationId, SessionError> {
-        let next = self.counters.last_conversation_id.saturating_add(1);
-        let Some(id) = ConversationId::new(next) else {
-            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
-                detail: "conversation id overflow".to_owned(),
-            }));
-        };
+    fn alloc_global_id(&mut self) -> u64 {
+        let max_existing = self
+            .counters
+            .last_conversation_id
+            .max(self.counters.last_entry_id)
+            .max(self.counters.last_task_id)
+            .max(self.counters.last_submission_id)
+            .max(self.counters.last_document_id);
+        let next = max_existing.saturating_add(1);
         self.counters.last_conversation_id = next;
-        Ok(id)
+        self.counters.last_entry_id = next;
+        self.counters.last_task_id = next;
+        self.counters.last_submission_id = next;
+        self.counters.last_document_id = next;
+        next
+    }
+
+    fn alloc_conv_id(&mut self) -> Result<ConversationId, SessionError> {
+        let next = self.alloc_global_id();
+        ConversationId::new(next).ok_or_else(|| {
+            SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: "conversation id overflow".to_owned(),
+            })
+        })
     }
 
     fn alloc_entry_id(&mut self) -> Result<EntryId, SessionError> {
-        let next = self.counters.last_entry_id.saturating_add(1);
-        let Some(id) = EntryId::new(next) else {
-            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+        let next = self.alloc_global_id();
+        EntryId::new(next).ok_or_else(|| {
+            SessionError::Refused(StorageRefusal::InvalidReference {
                 detail: "entry id overflow".to_owned(),
-            }));
-        };
-        self.counters.last_entry_id = next;
-        Ok(id)
+            })
+        })
     }
 
     fn alloc_doc_id(&mut self) -> Result<DocumentId, SessionError> {
-        let next = self.counters.last_document_id.saturating_add(1);
-        let Some(id) = DocumentId::new(next) else {
-            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+        let next = self.alloc_global_id();
+        DocumentId::new(next).ok_or_else(|| {
+            SessionError::Refused(StorageRefusal::InvalidReference {
                 detail: "document id overflow".to_owned(),
-            }));
-        };
-        self.counters.last_document_id = next;
-        Ok(id)
+            })
+        })
     }
 
     fn conversation_exists(&self, id: ConversationId) -> Result<bool, SessionError> {
@@ -324,6 +339,7 @@ impl WriteTx<'_> {
             value: Arc::new(stored.value),
             deltas_since_base: stored.deltas_since_base,
             retired: stored.record.retired_at.is_some(),
+            last_accessed_ms: self.inner.options.clock.now_ms(),
         })
     }
 
@@ -561,6 +577,17 @@ impl WriteTx<'_> {
             scope: new_scope.clone(),
         };
         let addr = create.address();
+        if self.mutated_docs.contains(&source.record.id)
+            || self.created_docs.contains(&source.record.id)
+        {
+            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: format!(
+                    "cannot copy and mutate source document {} in the same transaction",
+                    source.record.id.get()
+                ),
+            }));
+        }
+        self.copied_sources.insert(source.record.id);
         let cached = CachedDoc {
             address: addr.clone(),
             scope: new_scope,
@@ -568,6 +595,7 @@ impl WriteTx<'_> {
             value: Arc::new(source.value.clone()),
             deltas_since_base: 0,
             retired: false,
+            last_accessed_ms: self.inner.options.clock.now_ms(),
         };
         self.staged_docs.insert(new_id, cached.clone());
         self.created_docs.insert(new_id);
@@ -625,14 +653,12 @@ impl WriteTx<'_> {
     }
 
     fn alloc_task_id(&mut self) -> Result<TaskId, SessionError> {
-        let next = self.counters.last_task_id.saturating_add(1);
-        let Some(id) = TaskId::new(next) else {
-            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+        let next = self.alloc_global_id();
+        TaskId::new(next).ok_or_else(|| {
+            SessionError::Refused(StorageRefusal::InvalidReference {
                 detail: "task id overflow".to_owned(),
-            }));
-        };
-        self.counters.last_task_id = next;
-        Ok(id)
+            })
+        })
     }
 
     pub(crate) fn candidate_task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
@@ -670,7 +696,7 @@ impl WriteTx<'_> {
         self.collect_all_conversations()
     }
 
-    /// Creates a new durable task with explicit ownership and initial checkpoint (`spec.md §5.1, §5.5`).
+    /// Creates a new durable task with explicit ownership and initial checkpoint.
     pub fn create_task(
         &mut self,
         kind: impl Into<String>,
@@ -749,7 +775,7 @@ impl WriteTx<'_> {
         Ok(id)
     }
 
-    /// Delivers a structured signal to a live task inside the current transaction (`spec.md §5.7`).
+    /// Delivers a structured signal to a live task inside the current transaction.
     pub fn deliver_signal(
         &mut self,
         task_id: TaskId,
@@ -818,7 +844,7 @@ impl WriteTx<'_> {
         Ok(crate::SignalDeliveryResult::Delivered)
     }
 
-    /// Retires all live documents scoped to `task_id` (`spec.md §5.3`).
+    /// Retires all live documents scoped to `task_id`.
     pub fn retire_task_docs(&mut self, task_id: TaskId) -> Result<usize, SessionError> {
         let mut to_retire = BTreeSet::new();
         let stored_docs = self.inner.storage.query_documents(&DocumentQuery {
@@ -862,14 +888,12 @@ impl WriteTx<'_> {
 
     /// Allocates a fresh globally unique [`SubmissionId`] within this transaction.
     pub fn alloc_submission_id(&mut self) -> Result<SubmissionId, SessionError> {
-        let next = self.counters.last_submission_id.saturating_add(1);
-        let Some(id) = SubmissionId::new(next) else {
-            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+        let next = self.alloc_global_id();
+        SubmissionId::new(next).ok_or_else(|| {
+            SessionError::Refused(StorageRefusal::InvalidReference {
                 detail: "submission id overflow".to_owned(),
-            }));
-        };
-        self.counters.last_submission_id = next;
-        Ok(id)
+            })
+        })
     }
 
     /// Resolves the live [`DocumentId`] currently occupying `address` (including staged creates).
@@ -887,6 +911,48 @@ impl WriteTx<'_> {
             .storage
             .find_document_by_address(address, DocumentPoint::Current)?
             .map(|d| d.record.id))
+    }
+
+    /// Returns the newest `head` entry target in `conversation_id` (including staged entries) for atomic stale-head checks.
+    pub fn latest_active_head(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<EntryId>, SessionError> {
+        let mut best: Option<(EntryId, EntryId)> = None;
+        for entry in self.staged_entries.values() {
+            if entry.conversation_id == conversation_id
+                && let Some(head) = entry.head
+                && best.is_none_or(|(eid, _)| entry.id > eid)
+            {
+                best = Some((entry.id, head));
+            }
+        }
+        let mut cursor = None;
+        loop {
+            let page = self.inner.storage.scan_entries(
+                &EntryQuery {
+                    conversation_id,
+                    min_entry_id: None,
+                    max_entry_id: None,
+                    order: ScanOrder::Descending,
+                },
+                128,
+                cursor,
+            )?;
+            for entry in &page.items {
+                if let Some(head) = entry.head {
+                    if best.is_none_or(|(eid, _)| entry.id > eid) {
+                        best = Some((entry.id, head));
+                    }
+                    return Ok(best.map(|(_, h)| h));
+                }
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(best.map(|(_, h)| h))
     }
 
     /// Reads the latest candidate JSON value of the live document at `address` (including staged/deferred writes).
@@ -918,7 +984,7 @@ impl WriteTx<'_> {
             .map(|d| d.value))
     }
 
-    /// Reads the latest candidate [`SubmissionRecord`] for `id` during commit assembly (`spec.md §8.2`).
+    /// Reads the latest candidate [`SubmissionRecord`] for `id` during commit assembly.
     pub fn read_candidate_submission(
         &self,
         id: SubmissionId,
@@ -960,6 +1026,19 @@ impl WriteTx<'_> {
                 kind: spec.kind.clone(),
             });
         }
+        if spec.kind.is_empty() || spec.kind.contains('\0') {
+            return Err(SessionError::DocumentMismatch {
+                kind: spec.kind.clone(),
+            });
+        }
+        if key
+            .as_deref()
+            .is_some_and(|k| k.is_empty() || k.contains('\0'))
+        {
+            return Err(SessionError::DocumentMismatch {
+                kind: spec.kind.clone(),
+            });
+        }
         let id = self.alloc_doc_id()?;
         let create = DocumentCreate {
             id,
@@ -976,6 +1055,7 @@ impl WriteTx<'_> {
             value: Arc::clone(&initial_arc),
             deltas_since_base: 0,
             retired: false,
+            last_accessed_ms: self.inner.options.clock.now_ms(),
         };
         self.staged_docs.insert(id, cached.clone());
         self.created_docs.insert(id);
@@ -1005,6 +1085,15 @@ impl WriteTx<'_> {
     where
         F: FnOnce(&mut Change<'_>) -> Result<(), SessionError>,
     {
+        if self.copied_sources.contains(&id) {
+            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: format!(
+                    "cannot mutate document {} copied as fork source in the same transaction",
+                    id.get()
+                ),
+            }));
+        }
+        self.mutated_docs.insert(id);
         let doc = self.resolve_doc(id)?;
         if doc.retired {
             return Err(SessionError::Refused(StorageRefusal::DocumentRetired {
@@ -1057,6 +1146,15 @@ impl WriteTx<'_> {
 
     /// Retires an existing live document incarnation.
     pub fn retire_doc(&mut self, id: DocumentId) -> Result<(), SessionError> {
+        if self.copied_sources.contains(&id) {
+            return Err(SessionError::Refused(StorageRefusal::InvalidReference {
+                detail: format!(
+                    "cannot retire document {} copied as fork source in the same transaction",
+                    id.get()
+                ),
+            }));
+        }
+        self.mutated_docs.insert(id);
         let mut doc = self.resolve_doc(id)?;
         if doc.retired {
             return Err(SessionError::Refused(StorageRefusal::DocumentRetired {

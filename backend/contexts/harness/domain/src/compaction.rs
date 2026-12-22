@@ -1,9 +1,9 @@
-//! Pure compaction cut-point selection, token estimation, and O(1)-checkpoint range extraction (`spec.md §8.7`).
+//! Pure compaction cut-point selection, token estimation, and O(1)-checkpoint range extraction.
 
 use pcode_delta::JsonValue;
 use pcode_session::{DerivedContext, EntryContribution, EntryId};
 
-/// Result of selecting a prefix to summarize during `pi.compaction`.
+/// Result of selecting a prefix to summarize during `pcode.compaction`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionSelection {
     /// Newest entry included in the context from which this cut was chosen.
@@ -79,7 +79,7 @@ fn is_cut_candidate(non_markers: &[&EntryContribution], idx: usize) -> bool {
 }
 
 /// Re-extracts the exact prefix messages before `first_kept` from an immutable context snapshot
-/// (`at: tail`), keeping `CompactionCheckpoint::Summarize` O(1) in size (`spec.md §8.7`).
+/// (`at: tail`), keeping `CompactionCheckpoint::Summarize` O(1) in size.
 #[must_use]
 pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec<JsonValue> {
     let head_id = context.head;
@@ -105,7 +105,7 @@ pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec
     messages
 }
 
-/// Pure range selection per `spec.md §8.7` (rules 1–3). Returns `None` if nothing should be compacted.
+/// Pure range selection (rules 1–3). Returns `None` if nothing should be compacted.
 #[must_use]
 pub fn select_compaction_range(
     context: &DerivedContext,

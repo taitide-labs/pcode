@@ -1,11 +1,11 @@
 automation "prepare_and_execute_tool" {
   title       = "工具校验、门禁与意图落盘"
-  description = "执行 pi.tool 的 call 阶段：解析工具、参数校验、运行 beforeTool 门禁（可挂起审批）并提交 execute 意图。"
+  description = "执行 pcode.tool 的 call 阶段：解析工具、参数校验、运行 beforeTool 门禁（可挂起审批）并提交 execute 意图。"
   status      = "planned"
 
   readmodel "tools_pending_call_phase" {
     title    = "待准备工具任务队列"
-    question = "哪些 pi.tool 任务处于 call 或唤醒后的 parked 阶段等待门禁与意图提交？"
+    question = "哪些 pcode.tool 任务处于 call 或唤醒后的 parked 阶段等待门禁与意图提交？"
     from = [
       event.harness.tool_round_started,
       event.session.task_reserved,
@@ -167,7 +167,7 @@ automation "prepare_and_execute_tool" {
 
 automation "settle_or_park_tool" {
   title       = "结算或挂起工具调用"
-  description = "翻译外部或进程内工具返回：经 afterTool 落盘 pi.tool-result，或零进程挂起等待外部信号/子任务。"
+  description = "翻译外部或进程内工具返回：经 afterTool 落盘 pcode.tool-result，或零进程挂起等待外部信号/子任务。"
   status      = "planned"
 
   readmodel "incoming_tool_outcomes" {
@@ -257,7 +257,7 @@ automation "settle_or_park_tool" {
   }
 
   scenario "tool_result_appends_entry_and_terminates_task" {
-    title = "工具完成后写入 pi.tool-result 并终结任务"
+    title = "工具完成后写入 pcode.tool-result 并终结任务"
     case  = "happy_path"
 
     given {
@@ -288,7 +288,7 @@ automation "settle_or_park_tool" {
 
       field "entry_kind" {
         type    = "String"
-        example = "pi.tool-result"
+        example = "pcode.tool-result"
       }
     }
 

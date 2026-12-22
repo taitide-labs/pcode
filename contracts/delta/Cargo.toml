@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "delta"
+path = "tests/delta/root.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

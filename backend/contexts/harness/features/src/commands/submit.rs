@@ -1,8 +1,8 @@
 //! Submission admission, idempotency deduplication (`harness:INV-01`), display-only write fast path
-//! (`harness:INV-02`), and atomic in-transaction boundary placement (`spec.md §6`).
+//! (`harness:INV-02`), and atomic in-transaction boundary placement.
 
 use pcode_harness_domain::{
-    BoundaryKind, HarnessError, InboxState, LiveState, RunState, decode_entry_draft,
+    BoundaryKind, DOC_INBOX, HarnessError, InboxState, LiveState, RunState, decode_entry_draft,
     encode_entry_draft, has_queued_reset, inbox_doc_spec, is_display_only_write,
     is_stale_head_write, live_doc_spec, select_boundary,
 };
@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 
 use crate::doc_ops::{
     active_range_start_from_visible, append_user_input_entry, load_candidate_submissions,
-    load_visible_entries, read_candidate_live_and_inbox, settle_submission, spawn_generation_task,
-    write_doc_diff,
+    load_visible_entries, read_candidate_doc_typed, read_candidate_live_and_inbox,
+    settle_submission, spawn_generation_task, write_doc_diff,
 };
 
 fn draft_kind_tag(draft: &SubmitDraft) -> &'static str {
@@ -180,7 +180,7 @@ fn place_selected_users(
     Ok(placed_user_ids)
 }
 
-/// Applies `boundary` against the latest candidate `pi.inbox` inside [`WriteTx`] (zero lost updates).
+/// Applies `boundary` against the latest candidate `pcode.inbox` inside [`WriteTx`] (zero lost updates).
 pub fn apply_boundary_in_tx(
     w: &mut WriteTx<'_>,
     inbox: &mut InboxState,
@@ -234,16 +234,69 @@ fn validate_draft(draft: &SubmitDraft) -> Result<(), HarnessError> {
     }
 }
 
-struct AdmitContext<'a> {
-    conversation_id: ConversationId,
-    live: &'a mut LiveState,
-    inbox: &'a mut InboxState,
-    settings: &'a HarnessSettings,
-    active_start: &'a mut Option<EntryId>,
-    now_ms: u64,
+pub(crate) struct AdmitContext<'a> {
+    pub(crate) conversation_id: ConversationId,
+    pub(crate) live: &'a mut LiveState,
+    pub(crate) inbox: &'a mut InboxState,
+    pub(crate) settings: &'a HarnessSettings,
+    pub(crate) active_start: &'a mut Option<EntryId>,
+    pub(crate) now_ms: u64,
 }
 
-/// Admits an Input, Write, or Continue submission with idempotency and atomic in-tx RMW (`spec.md §6`).
+/// Admits an Input, Write, or Continue submission with idempotency and atomic in-tx RMW.
+/// Result returned by [`abort_submission`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortSubmissionResult {
+    /// Queued submission was atomically withdrawn and settled as `Unanswered("aborted")`.
+    Withdrawn,
+    /// Submission was already placed into a running transcript.
+    AlreadyPlaced,
+    /// Submission had already settled (`Done` or `Unanswered`).
+    Settled,
+    /// Submission ID does not exist.
+    NotFound,
+}
+
+/// Atomically withdraws a queued submission from `pcode.inbox`.
+pub async fn abort_submission(
+    session: &Session,
+    submission_id: SubmissionId,
+) -> Result<AbortSubmissionResult, HarnessError> {
+    let now_ms = session.clock().now_ms();
+    session
+        .commit(CommitOptions::default(), async move |tx| {
+            let Some(sub) = tx.submission(submission_id).await? else {
+                return Ok(tx.read_only(AbortSubmissionResult::NotFound));
+            };
+            match sub.status {
+                SubmissionStatus::Placed => {
+                    return Ok(tx.read_only(AbortSubmissionResult::AlreadyPlaced));
+                }
+                SubmissionStatus::Done | SubmissionStatus::Unanswered => {
+                    return Ok(tx.read_only(AbortSubmissionResult::Settled));
+                }
+                SubmissionStatus::Queued => {}
+            }
+            let cid = sub.conversation_id;
+            tx.write(move |w| {
+                let mut inbox: InboxState = read_candidate_doc_typed(w, cid, DOC_INBOX)?;
+                inbox.items.retain(|it| it.submission_id() != submission_id);
+                write_doc_diff(w, cid, &inbox_doc_spec(), &inbox)?;
+                settle_submission(
+                    w,
+                    sub,
+                    SubmissionStatus::Unanswered,
+                    None,
+                    Some("aborted"),
+                    now_ms,
+                )?;
+                Ok(AbortSubmissionResult::Withdrawn)
+            })
+        })
+        .await
+        .map_err(HarnessError::from)
+}
+
 pub async fn submit(
     session: &Session,
     settings: &HarnessSettings,
@@ -514,7 +567,73 @@ fn admit_input_in_tx(
     }))
 }
 
-fn admit_write_in_tx(
+fn flush_idle_queue_with_write(
+    w: &mut WriteTx<'_>,
+    ctx: &mut AdmitContext<'_>,
+    sid: SubmissionId,
+    entry_draft: &EntryDraft,
+    request_id: Option<String>,
+    notify: Option<&SubmissionNotify>,
+) -> Result<Result<SubmitOutcome, HarnessError>, SessionError> {
+    w.upsert_submission(SubmissionRecord {
+        id: sid,
+        conversation_id: ctx.conversation_id,
+        request_id,
+        kind: "write".to_owned(),
+        status: SubmissionStatus::Queued,
+        data: submission_data(notify),
+    })?;
+    ctx.inbox.items.push(InboxItem::Write {
+        id: sid,
+        entry: encode_entry_draft(entry_draft),
+    });
+    let applied = apply_boundary_in_tx(
+        w,
+        ctx.inbox,
+        ctx.active_start,
+        &BoundaryParams {
+            conversation_id: ctx.conversation_id,
+            boundary: BoundaryKind::Final,
+            settings: ctx.settings,
+            now_ms: ctx.now_ms,
+            by_task_id: None,
+        },
+    )?;
+    let run_task_id = if applied.placed_user_ids.is_empty() {
+        None
+    } else {
+        let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
+        ctx.live.run = Some(RunState {
+            task_id: gen_id,
+            inputs: applied.placed_user_ids,
+            turns: 0,
+            first_entry: applied.first_entry_id,
+            yield_answer: None,
+            after_run: false,
+        });
+        ctx.live.run_failure = None;
+        write_doc_diff(w, ctx.conversation_id, &live_doc_spec(), ctx.live)?;
+        Some(gen_id)
+    };
+    let settled = load_candidate_submissions(w, [sid])?;
+    let final_status = settled
+        .get(&sid)
+        .map_or(SubmissionStatus::Done, |s| s.status);
+    let entry_id = settled
+        .get(&sid)
+        .and_then(|s| s.data.get("entryId"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(EntryId::new);
+    Ok(Ok(SubmitOutcome {
+        submission_id: sid,
+        status: final_status,
+        deduplicated: false,
+        entry_id,
+        run_task_id,
+    }))
+}
+
+pub(crate) fn admit_write_in_tx(
     w: &mut WriteTx<'_>,
     ctx: &mut AdmitContext<'_>,
     entry_draft: EntryDraft,
@@ -524,6 +643,11 @@ fn admit_write_in_tx(
     let sid = w.alloc_submission_id()?;
     let busy = ctx.live.run.is_some();
     let display_fast_path = is_display_only_write(&entry_draft) && !has_queued_reset(ctx.inbox);
+
+    if !busy && !ctx.inbox.items.is_empty() && !display_fast_path {
+        return flush_idle_queue_with_write(w, ctx, sid, &entry_draft, request_id, notify);
+    }
+
     let can_land_now = !busy || display_fast_path;
 
     let sub = SubmissionRecord {
@@ -590,6 +714,25 @@ fn admit_continue_in_tx(
             conversation_id: ctx.conversation_id,
         }));
     }
+    let mut run_inputs = Vec::new();
+    let mut placed_first = None;
+    if !ctx.inbox.items.is_empty() {
+        let applied = apply_boundary_in_tx(
+            w,
+            ctx.inbox,
+            ctx.active_start,
+            &BoundaryParams {
+                conversation_id: ctx.conversation_id,
+                boundary: BoundaryKind::Final,
+                settings: ctx.settings,
+                now_ms: ctx.now_ms,
+                by_task_id: None,
+            },
+        )?;
+        run_inputs.extend(applied.placed_user_ids);
+        placed_first = applied.first_entry_id;
+    }
+
     let sid = w.alloc_submission_id()?;
     w.upsert_submission(SubmissionRecord {
         id: sid,
@@ -599,11 +742,18 @@ fn admit_continue_in_tx(
         status: SubmissionStatus::Placed,
         data: submission_data(notify),
     })?;
-    let carried_first = ctx.live.run_failure.as_ref().and_then(|f| f.first_entry);
+    run_inputs.push(sid);
+
+    let carried_first = ctx
+        .live
+        .run_failure
+        .as_ref()
+        .and_then(|f| f.first_entry)
+        .or(placed_first);
     let gen_id = spawn_generation_task(w, ctx.conversation_id)?;
     ctx.live.run = Some(RunState {
         task_id: gen_id,
-        inputs: vec![sid],
+        inputs: run_inputs,
         turns: 0,
         first_entry: carried_first,
         yield_answer: None,
@@ -616,7 +766,7 @@ fn admit_continue_in_tx(
         submission_id: sid,
         status: SubmissionStatus::Placed,
         deduplicated: false,
-        entry_id: None,
+        entry_id: placed_first,
         run_task_id: Some(gen_id),
     }))
 }

@@ -1,5 +1,5 @@
 //! Pure submission inbox ordering, display-only write checks, stale-head rejection,
-//! and deterministic boundary selection (`spec.md §6`, `harness:INV-02, INV-07`).
+//! and deterministic boundary selection (`harness:INV-02, INV-07`).
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode};
@@ -7,7 +7,7 @@ use pcode_session::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Durable state stored in `pi.inbox`.
+/// Durable state stored in `pcode.inbox`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxState {
     /// Queued items in strictly ascending `SubmissionId` order.
@@ -15,7 +15,7 @@ pub struct InboxState {
     pub items: Vec<InboxItem>,
 }
 
-/// Placement boundary kind (`spec.md §6`).
+/// Placement boundary kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundaryKind {
     /// Between tool rounds: drains all writes + steers (upgraded to `Final` if a reset write is selected).
@@ -31,7 +31,7 @@ pub struct BoundarySelection {
     pub writes: Vec<InboxItem>,
     /// Selected user items (`Steer` / `FollowUp`) to place after writes, in ID order.
     pub user_items: Vec<InboxItem>,
-    /// Remaining items left in `pi.inbox` preserving original relative order.
+    /// Remaining items left in `pcode.inbox` preserving original relative order.
     pub remaining: Vec<InboxItem>,
     /// True if a `head: "self"` reset write was selected (forces `Final` behavior at `PostTools`).
     pub selected_reset: bool,
@@ -126,7 +126,7 @@ pub fn is_stale_head_write(head: Option<EntryHead>, active_range_start: Option<E
     }
 }
 
-/// Deterministically selects writes and user items from `inbox` for `boundary` (`spec.md §6`).
+/// Deterministically selects writes and user items from `inbox` for `boundary`.
 #[must_use]
 pub fn select_boundary(
     inbox: &InboxState,
@@ -182,7 +182,7 @@ pub fn select_boundary(
     }
 }
 
-/// Splits `inbox` on conversation abort into `(withdrawn_inputs, retained_items)` (`spec.md §6`).
+/// Splits `inbox` on conversation abort into `(withdrawn_inputs, retained_items)`.
 #[must_use]
 pub fn withdraw_on_abort(inbox: &InboxState) -> (Vec<InboxItem>, Vec<InboxItem>) {
     let mut withdrawn = Vec::new();

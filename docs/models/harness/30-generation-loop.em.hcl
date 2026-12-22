@@ -1,11 +1,11 @@
 automation "prepare_generation_turn" {
   title       = "准备推理回合与上下文"
-  description = "预约 pi.generation 任务，按 10 条规则派生上下文、检测压缩阈值并同步 pi.system 差量。"
+  description = "预约 pcode.generation 任务，按 10 条规则派生上下文、检测压缩阈值并同步 pcode.system 差量。"
   status      = "planned"
 
   readmodel "generations_ready_to_prepare" {
     title    = "待准备推理任务队列"
-    question = "哪些 pi.generation 任务就绪并等待执行 prepare 阶段？"
+    question = "哪些 pcode.generation 任务就绪并等待执行 prepare 阶段？"
     from = [
       event.session.task_created,
       event.session.task_reserved,
@@ -73,7 +73,7 @@ automation "prepare_generation_turn" {
 
       field "task_kind" {
         type    = "String"
-        example = "pi.generation"
+        example = "pcode.generation"
       }
     }
 
@@ -88,7 +88,7 @@ automation "prepare_generation_turn" {
   }
 
   scenario "system_prompt_synced_and_request_intent_committed" {
-    title = "系统提示变化时追加 pi.system 并推进到 request 意图阶段"
+    title = "系统提示变化时追加 pcode.system 并推进到 request 意图阶段"
     case  = "happy_path"
 
     given {
@@ -182,7 +182,7 @@ automation "prepare_generation_turn" {
 
 automation "classify_model_response" {
   title       = "分类模型响应与回合流转"
-  description = "翻译外部模型服务商响应：落盘 pi.assistant、开启工具回合、退避重试、溢出压缩或结束运行。"
+  description = "翻译外部模型服务商响应：落盘 pcode.assistant、开启工具回合、退避重试、溢出压缩或结束运行。"
   status      = "planned"
 
   readmodel "incoming_model_outcomes" {

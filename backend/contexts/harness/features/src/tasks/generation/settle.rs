@@ -1,9 +1,9 @@
-//! `Yield`, `Finish`, `Drain`, and `fail_run` phases of `pi.generation` (`spec.md §8.3`, `suspendable/spec.md §6`).
+//! `Yield`, `Finish`, `Drain`, and `fail_run` phases of `pcode.generation`.
 //!
-//! All `pi.live` and `pi.inbox` mutations read the latest candidate state inside `WriteTx`,
-//! preventing lost updates under concurrent `submit()` calls.
+//! All `pcode.live` and `pcode.inbox` mutations read the latest candidate state inside `WriteTx`,
+//! preventing lost updates under concurrent `submit` calls.
 
-use pcode_extension::{HookTaskRequest, YieldHookDecision};
+use pcode_extension::{HookTaskRequest, RunEndKind, RunEndSummary, YieldHookDecision};
 use pcode_harness_domain::{
     BoundaryKind, DOC_AGENT, ENTRY_ASSISTANT, GenerationCheckpoint, GenerationTaskResult,
     InboxState, LiveState, ModelMessage, RunFailure, RunState, inbox_doc_spec, live_doc_spec,
@@ -21,9 +21,10 @@ use std::sync::Arc;
 
 use crate::commands::{BoundaryApplied, BoundaryParams, apply_boundary_in_tx};
 use crate::doc_ops::{
-    active_range_start_from_visible, append_user_input_entry, load_candidate_submissions,
-    load_visible_entries, read_candidate_live_and_inbox, read_doc_typed, record_model_usage_in_tx,
-    settle_submission, spawn_generation_task, write_doc_diff,
+    active_range_start_from_visible, append_user_input_entry, convert_partial_stream_in_tx,
+    load_candidate_submissions, load_visible_entries, read_candidate_live_and_inbox,
+    read_doc_typed, record_model_usage_in_tx, settle_submission, spawn_generation_task,
+    write_doc_diff,
 };
 use crate::tasks::hook_ctx::ScopedTaskContext;
 use crate::{ModelResponse, ResolvedAgent};
@@ -290,14 +291,14 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
-        let hook_ctx = ScopedTaskContext {
-            session: Arc::clone(&self.session),
-            settings: self.settings.clone(),
+        let hook_ctx = ScopedTaskContext::new(
+            Arc::clone(&self.session),
+            self.settings.clone(),
             runtime,
-            call_id: String::new(),
-            wake: None,
-            checkpoint: None,
-        };
+            String::new(),
+            None,
+            None,
+        );
         let mut yield_decision: Option<YieldHookDecision> = None;
         for hook in &resolved.hooks {
             if let Ok(Some(dec)) = hook.on_yield(&response.content, &hook_ctx).await {
@@ -384,14 +385,14 @@ impl GenerationTaskHandler {
         let tid = task.id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
-        let hook_ctx = ScopedTaskContext {
-            session: Arc::clone(&self.session),
-            settings: self.settings.clone(),
+        let hook_ctx = ScopedTaskContext::new(
+            Arc::clone(&self.session),
+            self.settings.clone(),
             runtime,
-            call_id: String::new(),
-            wake: None,
-            checkpoint: None,
-        };
+            String::new(),
+            None,
+            None,
+        );
         let after_run_reqs = collect_after_run_tasks(&resolved, answer_eid, &hook_ctx).await;
 
         let visible = load_visible_entries(&self.session, cid, None).await?;
@@ -438,7 +439,23 @@ impl GenerationTaskHandler {
                 write_doc_diff(w, cid, &live_doc_spec(), &live)?;
                 Ok(completed_answer(answer_eid))
             })
-            .await
+            .await?;
+
+        if let Some(rec) = runtime.get_task(tid).await?
+            && rec.status == pcode_session::TaskStatus::Terminal
+        {
+            notify_run_end(
+                &resolved,
+                &RunEndSummary {
+                    conversation_id: cid,
+                    task_id: tid,
+                    end: RunEndKind::Answered {
+                        answer_entry_id: answer_eid,
+                    },
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(super) async fn run_drain_phase(
@@ -477,7 +494,21 @@ impl GenerationTaskHandler {
                 write_doc_diff(w, cid, &live_doc_spec(), &live)?;
                 Ok(completed_answer(answer_eid))
             })
-            .await
+            .await?;
+
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let resolved = self.extensions.resolve_agent(&agent);
+        notify_run_end(
+            &resolved,
+            &RunEndSummary {
+                conversation_id: cid,
+                task_id: tid,
+                end: RunEndKind::Answered {
+                    answer_entry_id: answer_eid,
+                },
+            },
+        );
+        Ok(())
     }
 
     pub(super) async fn fail_run(
@@ -511,7 +542,7 @@ impl GenerationTaskHandler {
                     Some(reason.as_str()),
                     now_ms,
                 )?;
-                live.generation_message = None;
+                let _partial_eid = convert_partial_stream_in_tx(w, cid, tid, &mut live)?;
                 live.tools.clear();
                 live.run_failure = Some(RunFailure {
                     task_id: tid,
@@ -540,11 +571,33 @@ impl GenerationTaskHandler {
                     },
                 }))
             })
-            .await
+            .await?;
+
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let resolved = self.extensions.resolve_agent(&agent);
+        notify_run_end(
+            &resolved,
+            &RunEndSummary {
+                conversation_id: cid,
+                task_id: tid,
+                end: RunEndKind::Unanswered {
+                    reason: reason.as_str().to_owned(),
+                },
+            },
+        );
+        Ok(())
     }
 }
 
-fn apply_after_failed_run_policy(
+fn notify_run_end(resolved: &ResolvedAgent, summary: &RunEndSummary) {
+    for hook in &resolved.hooks {
+        let _ignored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook.on_run_end(summary);
+        }));
+    }
+}
+
+pub(super) fn apply_after_failed_run_policy(
     w: &mut WriteTx<'_>,
     cid: ConversationId,
     live: &mut LiveState,

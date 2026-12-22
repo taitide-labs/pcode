@@ -1,13 +1,13 @@
 //! Pure domain unit tests for Harness inbox boundaries, prompt diff, compaction cut, checkpoints, and messages.
 
-use crate::{
+use pcode_delta::{JsonObject, JsonValue};
+use pcode_harness_domain::{
     AssistantStopReason, BoundaryKind, CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_TOOL_RESULT,
     ENTRY_USER, GenerationCheckpoint, InboxState, ModelMessage, ModelToolCall, ToolCheckpoint,
     compute_system_prompt_diff, is_display_only_write, is_stale_head_write, messages_before_cut,
     select_boundary, select_compaction_range, should_trigger_threshold_compaction,
     withdraw_on_abort,
 };
-use pcode_delta::{JsonObject, JsonValue};
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, RetrySettings};
 use pcode_session::{
     ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId, TaskId,

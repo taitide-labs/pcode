@@ -82,7 +82,7 @@ state_change "create_conversation" {
 
       field "document_kind" {
         type    = "String"
-        example = "pi.inbox"
+        example = "pcode.inbox"
       }
 
       field "fork_policy" {
@@ -303,7 +303,7 @@ state_change "mutate_document" {
 
     field "document_kind" {
       type    = "String"
-      example = "pi.agent"
+      example = "pcode.agent"
     }
 
     field "content_kind" {
@@ -332,7 +332,7 @@ state_change "mutate_document" {
 
     field "document_kind" {
       type    = "String"
-      example = "pi.agent"
+      example = "pcode.agent"
     }
 
     field "content_kind" {
@@ -370,7 +370,7 @@ state_change "mutate_document" {
 
       field "document_kind" {
         type    = "String"
-        example = "pi.agent"
+        example = "pcode.agent"
       }
     }
 
@@ -459,7 +459,7 @@ state_change "mutate_document" {
 
       field "document_kind" {
         type    = "String"
-        example = "pi.agent"
+        example = "pcode.agent"
       }
 
       field "deferred" {

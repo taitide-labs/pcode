@@ -63,7 +63,7 @@ pub struct EntryRecord {
     pub id: EntryId,
     /// Owning conversation scope.
     pub conversation_id: ConversationId,
-    /// Entry kind token (e.g., `pi.user`, `pi.assistant`, `pi.system`, `pi.compaction`).
+    /// Entry kind token (e.g., `pcode.user`, `pcode.assistant`, `pcode.system`, `pcode.compaction`).
     pub kind: String,
     /// Optional model messages contributed by this entry.
     pub model: Option<Vec<JsonValue>>,
@@ -82,7 +82,7 @@ pub struct EntryRecord {
 pub enum EntryHead {
     /// Points to an existing entry ID.
     Entry(EntryId),
-    /// Points to the newly assigned ID of this entry itself (used by `pi.reset`).
+    /// Points to the newly assigned ID of this entry itself (used by `pcode.reset`).
     SelfEntry,
 }
 
@@ -136,20 +136,18 @@ pub struct TaskRecord {
     pub ended_at: Option<u64>,
 }
 
-/// Persisted lifecycle status of a submission record (`spec.md §6`).
+/// Persisted lifecycle status of a submission record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SubmissionStatus {
-    /// Admitted and waiting in `pi.inbox`.
+    /// Admitted and waiting in `pcode.inbox`.
     Queued,
     /// Placed into the conversation transcript and awaiting settlement.
     Placed,
     /// Answered or written successfully.
     Done,
-    /// Run failed or aborted before answering this submission.
+    /// Run failed, aborted, or withdrawn before answering this submission.
     Unanswered,
-    /// Withdrawn from `pi.inbox` by a conversation abort.
-    Withdrawn,
 }
 
 /// Durable submission record persisted atomically by [`crate::Storage`].

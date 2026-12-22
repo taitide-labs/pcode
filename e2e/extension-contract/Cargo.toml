@@ -1,0 +1,26 @@
+[package]
+name = "pcode-extension-contract-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Strictly enforces `harness:INV-08` (zero-intrusion extensibility):
+# Extension implementations in `src/` depend ONLY on `pcode-extension` and `pcode-delta`/`serde_json`
+# — never on `pcode-harness-features`, `pcode-harness-domain`, or `pcode-session` internals.
+[dependencies]
+pcode-delta.workspace = true
+pcode-extension.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pcode-backend-core.workspace = true
+pcode-harness-adapters.workspace = true
+pcode-harness-domain.workspace = true
+pcode-harness-features.workspace = true
+pcode-harness-public.workspace = true
+pcode-session.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

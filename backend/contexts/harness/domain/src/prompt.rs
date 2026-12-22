@@ -4,7 +4,7 @@ use pcode_delta::JsonValue;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Minimal patch to emit as a `pi.system` entry (empty when nothing materially changed).
+/// Minimal patch to emit as a `pcode.system` entry (empty when nothing materially changed).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptDiff {
@@ -29,7 +29,7 @@ impl PromptDiff {
     }
 }
 
-/// Computes the exact differential `pi.system` patch between `previous` and `desired` states.
+/// Computes the exact differential `pcode.system` patch between `previous` and `desired` states.
 #[must_use]
 pub fn compute_system_prompt_diff(
     prev_sections: &BTreeMap<String, String>,

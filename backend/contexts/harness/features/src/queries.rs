@@ -1,4 +1,4 @@
-//! CQRS zero-replay read slices and incremental observation watches (`spec.md §9`).
+//! CQRS zero-replay read slices and incremental observation watches.
 
 mod views;
 mod watch;

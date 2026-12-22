@@ -1,4 +1,4 @@
-//! Pure model-context derivation implementing the 10 deterministic rules of `spec.md §2.1`.
+//! Pure model-context derivation implementing the 10 deterministic rules of.
 
 use pcode_delta::JsonValue;
 use serde_json::json;
@@ -207,28 +207,45 @@ fn reorder_tool_results(raw: &[TaggedMessage]) -> Vec<TaggedMessage> {
     out
 }
 
+fn entry_ever_carried_system(entry: &EntryRecord, all_range: &[&EntryRecord]) -> bool {
+    if entry
+        .model
+        .as_ref()
+        .is_some_and(|msgs| msgs.iter().any(|m| msg_role(m) == Some("system")))
+    {
+        return true;
+    }
+    all_range.iter().any(|other| {
+        other.edits.iter().any(|edit| match edit {
+            ContextEdit::Replace { target, messages } if *target == entry.id => {
+                messages.iter().any(|m| msg_role(m) == Some("system"))
+            }
+            ContextEdit::Omit { .. } | ContextEdit::Replace { .. } => false,
+        })
+    })
+}
+
 fn find_baseline_system_entry(
     selected: &[&EntryRecord],
+    all_range: &[&EntryRecord],
     head_entry: Option<&EntryRecord>,
     edits: &BTreeMap<EntryId, &ContextEdit>,
 ) -> Option<EntryId> {
     if let Some(head) = head_entry {
         return selected
             .iter()
-            .filter(|e| e.id != head.id && e.kind == "pi.system")
+            .filter(|e| e.id != head.id && e.kind == "pcode.system")
             .find(|e| !edits.contains_key(&e.id))
             .map(|e| e.id);
     }
     for entry in selected {
-        let msgs = entry_effective_messages(entry, edits);
-        let has_sys = msgs.iter().any(|m| msg_role(m) == Some("system"));
-        if entry.kind == "pi.system" {
+        if entry.kind == "pcode.system" {
             if edits.contains_key(&entry.id) {
                 return None;
             }
             return Some(entry.id);
         }
-        if has_sys {
+        if entry_ever_carried_system(entry, all_range) {
             return None;
         }
     }
@@ -281,7 +298,7 @@ fn build_contributions(messages: &[TaggedMessage]) -> Vec<EntryContribution> {
     grouped
 }
 
-/// Derives model context from visible entries (ordered ascending by `EntryId`) per `spec.md §2.1`.
+/// Derives model context from visible entries (ordered ascending by `EntryId`).
 #[must_use]
 pub fn derive_context(visible_asc: &[EntryRecord]) -> DerivedContext {
     let head_entry = visible_asc.iter().rev().find(|e| e.head.is_some());
@@ -302,10 +319,10 @@ pub fn derive_context(visible_asc: &[EntryRecord]) -> DerivedContext {
             }
         }
     } else {
-        selected.extend(range);
+        selected.extend(range.iter().copied());
     }
 
-    let baseline_entry = find_baseline_system_entry(&selected, head_entry, &edits);
+    let baseline_entry = find_baseline_system_entry(&selected, &range, head_entry, &edits);
 
     let mut raw_messages = Vec::new();
     for entry in &selected {

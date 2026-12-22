@@ -6,8 +6,6 @@ mod error;
 mod op;
 mod path;
 mod pending;
-#[cfg(test)]
-mod tests;
 mod tracker;
 mod wire;
 

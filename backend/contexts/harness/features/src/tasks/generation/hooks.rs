@@ -1,5 +1,5 @@
 //! Helper routines for spawning and interpreting `onYield`, `afterTools`, and `afterRun` hook tasks
-//! (`suspendable/spec.md §6`).
+//!.
 
 use pcode_delta::JsonValue;
 use pcode_extension::{HookContext, HookTaskRequest};
@@ -19,7 +19,7 @@ pub(super) fn create_hook_child_tasks(
 ) -> Result<Vec<TaskId>, SessionError> {
     let mut spawned = Vec::new();
     for req in requests {
-        if req.kind.starts_with("pi.") {
+        if req.kind.starts_with("pcode.") {
             continue;
         }
         let Some((_gen, handler)) = task_registry.resolve(&req.kind) else {

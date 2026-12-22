@@ -1,6 +1,6 @@
-//! Behavioral conformance suite ported from Pi `chord/test/delta*.test.ts`.
+//! Behavioral conformance suite verifying JSON delta operations, revision tracking, and wire encoding.
 
-use crate::{
+use pcode_delta::{
     Decoder, DeltaError, Encoder, MAX_PENDING_OPS, NonEmptyPath, Op, Path, PathRef, PendingOps,
     PendingTake, Permutation, Segment, WireOp, apply, apply_immutable, apply_immutable_batches,
     diff_revisions, is_base, is_replace, op_at, overlap, track,

@@ -1,16 +1,16 @@
-evidence_source "pi_durable_spec" {
+evidence_source "session_spec" {
   kind     = "document"
-  location = "/Users/sony/githubs/earendil-works/pi/packages/durable/docs/spec.md"
+  location = "backend/platform/session/spec.yaml"
 }
 
-evidence_source "pi_group_commit_doc" {
+evidence_source "harness_context" {
   kind     = "document"
-  location = "/Users/sony/githubs/earendil-works/pi/packages/durable/docs/group-commit.md"
+  location = "backend/contexts/harness/context.yaml"
 }
 
-evidence_source "pi_suspendable_spec" {
+evidence_source "adr_extension_contract" {
   kind     = "document"
-  location = "/Users/sony/githubs/earendil-works/pi/packages/durable/docs/suspendable/spec.md"
+  location = "docs/adr/0004-versioned-extension-contract.md"
 }
 
 lifecycle "task" {
@@ -168,29 +168,29 @@ lifecycle "submission" {
 
 evidence "invariants_source" {
   certainty = "stated"
-  location  = "spec.md §1, §4, §10.1"
-  source    = evidence_source.pi_durable_spec
+  location  = "session:INV-01..INV-08"
+  source    = evidence_source.session_spec
   on        = workflow.mutate_document
 }
 
 evidence "group_commit_source" {
   certainty = "stated"
-  location  = "group-commit.md §2-§3"
-  source    = evidence_source.pi_group_commit_doc
+  location  = "session:INV-02, INV-03, INV-06"
+  source    = evidence_source.session_spec
   on        = aggregate.session.session_line
 }
 
 evidence "suspendable_signal_source" {
   certainty = "stated"
-  location  = "suspendable/spec.md §2, §5; spec.md §5.6-§5.7"
-  source    = evidence_source.pi_suspendable_spec
+  location  = "harness:INV-04, session:INV-08"
+  source    = evidence_source.adr_extension_contract
   on        = lifecycle.task
 }
 
 evidence "builtin_tasks_source" {
   certainty = "stated"
-  location  = "spec.md §8.3-§8.7"
-  source    = evidence_source.pi_durable_spec
+  location  = "harness:INV-01..INV-08"
+  source    = evidence_source.harness_context
   on        = bounded_context.harness
 }
 
@@ -219,7 +219,7 @@ decision "atomic_multi_record_commits" {
   kind      = "accepted_debt"
   signal    = "EM402"
   statement = "单次会话事务提交同时产出条目、文档、任务与提交状态变更等多条领域事件。"
-  reason    = "依据 spec.md §1 不变量 1，一条 Session 提交必须跨 Entry/Document/Task/Submission 保持全有或全无原子性，不能拆分为最终一致的独立命令。"
+  reason    = "依据 session:INV-01，一条 Session 提交必须跨 Entry/Document/Task/Submission 保持全有或全无原子性，不能拆分为最终一致的独立命令。"
   on        = command.admit_queued_submissions.place_submission_and_start_run
 }
 
@@ -227,7 +227,7 @@ decision "atomic_abort_withdraw_and_mark" {
   kind      = "accepted_debt"
   signal    = "EM402"
   statement = "abort_conversation 在同一事务内撤回排队输入并级联标记任务中止。"
-  reason    = "依据 spec.md §5.4，撤回与标记必须原子完成，防止准备中止期间到达的新输入遗漏。"
+  reason    = "依据 session:INV-01 与结构化并发边界，撤回与标记必须原子完成，防止准备中止期间到达的新输入遗漏。"
   on        = command.abort_conversation.abort_conversation
 }
 
