@@ -49,6 +49,7 @@ run = "cargo bench -p pcode-benches --locked"
 
 [tasks.kani]
 description = "Run Kani bounded verification proofs across core crates"
+env = { KANI_VERSION = "0.68.0" }
 run = [
   "cargo kani -p pcode-backend-core --output-format terse",
   "cargo kani -p pcode-contracts-core --output-format terse",

@@ -65,33 +65,3 @@ jobs:
         run: |
           cargo clippy -q --workspace --all-targets --all-features --locked -- -D warnings
           cargo nextest run --workspace --locked --no-run --cargo-quiet
-
-  warmup-kani:
-    name: Seed Kani Cache
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      KANI_VERSION: "0.68.0"
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Rust toolchain
-        run: rustup -q install --profile minimal
-      - name: Cache Kani verifier
-        id: kani-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.kani
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani-driver
-          key: kani-v1-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}
-      - name: Install Kani verifier
-        if: ${{ steps.kani-cache.outputs.cache-hit != 'true' }}
-        run: |
-          set -euo pipefail
-          cargo install --locked kani-verifier --version "$KANI_VERSION"
-          cargo kani setup
