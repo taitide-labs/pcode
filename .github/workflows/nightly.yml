@@ -147,7 +147,6 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
-      KANI_VERSION: "0.68.0"
     permissions:
       contents: read
     steps:
@@ -162,15 +161,6 @@ jobs:
         with:
           install: false
           cache_save: false
-      - name: Cache Kani verifier
-        id: kani-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.kani
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani-driver
-          key: kani-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Wait for setup steps
         wait-all: true
       - uses: $/.github/actions/cargo-cache
@@ -178,10 +168,12 @@ jobs:
           cache: ci-checks
           save: "false"
       - name: Install Kani verifier
-        if: ${{ steps.kani-cache.outputs.cache-hit != 'true' }}
+        shell: bash
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          version=$(mise task info kani --json | jq -r '.env[] | select(startswith("KANI_VERSION=")) | sub("^KANI_VERSION="; "")')
+          test -n "$version"
+          cargo install --locked kani-verifier --version "$version"
           cargo kani setup
       - name: Run Kani proofs
         run: mise run kani
