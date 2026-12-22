@@ -3,13 +3,13 @@
     reason = "black-box acceptance test helpers fail loudly on unexpected setup errors"
 )]
 
-use pcode_backend_core::{Clock, SimClock};
+use pcode_backend_core::SimClock;
 use pcode_delta::JsonValue;
 use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_domain::{
     AssistantStopReason, DOC_INBOX, DOC_LIVE, InboxState, LiveState, ModelToolCall,
 };
-use pcode_harness_features::{ModelProvider, ModelResponse, ModelUsage};
+use pcode_harness_features::{ModelResponse, ModelUsage};
 use pcode_harness_public::{
     ConversationWindow, HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle,
 };
@@ -36,8 +36,8 @@ pub(crate) fn open_memory_env(settings: HarnessSettings) -> TestEnv {
     let provider = Arc::new(FakeModelProvider::new());
     let harness = Harness::open(
         storage,
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::<SimClock>::clone(&clock),
+        Arc::<FakeModelProvider>::clone(&provider),
         settings,
     )
     .expect("open memory harness");

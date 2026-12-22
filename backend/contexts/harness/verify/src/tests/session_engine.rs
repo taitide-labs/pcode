@@ -204,7 +204,7 @@ async fn atomic_commit_rollback_and_read_only_enforcement() {
     let storage = Arc::new(MemoryStorage::new());
     let clock = Arc::new(SimClock::new(1_000));
     let session_res = Session::open(
-        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::<MemoryStorage>::clone(&storage),
         make_options(Arc::clone(&clock), false),
     );
     assert!(session_res.is_ok());
@@ -262,7 +262,7 @@ async fn deferred_commit_is_visible_in_watch_before_storage_and_flushes_atomical
     let storage = Arc::new(MemoryStorage::new());
     let clock = Arc::new(SimClock::new(10_000));
     let session_res = Session::open(
-        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::<MemoryStorage>::clone(&storage),
         make_options(clock, false),
     );
     assert!(session_res.is_ok());
@@ -355,7 +355,7 @@ async fn group_commit_coalesces_batches_and_fatal_storage_error_closes_session()
 
     let clock = Arc::new(SimClock::new(2_000));
     let session_res = Session::open(
-        Arc::clone(&faulty) as Arc<dyn Storage>,
+        Arc::<FaultyStorage>::clone(&faulty),
         make_options(Arc::clone(&clock), false),
     );
     assert!(session_res.is_ok());
@@ -438,7 +438,7 @@ async fn key_touch_gate_blocks_reader_until_unpublished_commit_is_published() {
 
     let clock = Arc::new(SimClock::new(3_000));
     let opened = Session::open(
-        Arc::clone(&faulty) as Arc<dyn Storage>,
+        Arc::<FaultyStorage>::clone(&faulty),
         make_options(clock, false),
     );
     assert!(opened.is_ok());
@@ -640,7 +640,7 @@ impl OracleState {
                 assert_eq!(self.session.close().await, Ok(()));
                 self.disk_text.clone_from(&self.mem_text);
                 let reopened = Session::open(
-                    Arc::clone(&self.storage) as Arc<dyn Storage>,
+                    Arc::<SqliteStorage>::clone(&self.storage),
                     make_options(Arc::clone(&self.clock), false),
                 );
                 assert!(reopened.is_ok());
@@ -744,7 +744,7 @@ async fn run_oracle_sequence(ops: Vec<OracleOp>) {
     let clock = Arc::new(SimClock::new(1_000));
     let spec = live_spec();
     let opened = Session::open(
-        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::<SqliteStorage>::clone(&storage),
         make_options(Arc::clone(&clock), false),
     );
     assert!(opened.is_ok());
@@ -815,7 +815,7 @@ async fn open_sqlite_live_doc_fixture() -> Result<
     let clock = Arc::new(SimClock::new(1_000));
     let spec = live_spec();
     let session = Session::open(
-        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::<SqliteStorage>::clone(&storage),
         make_options(clock, false),
     )?;
     let (cid, did) = session

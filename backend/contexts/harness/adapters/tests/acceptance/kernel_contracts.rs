@@ -18,9 +18,7 @@ use pcode_harness_adapters::{
     AbortSubmissionResult, FakeModelProvider, Harness, HarnessHostOptions,
 };
 use pcode_harness_domain::{DOC_PROVIDER, ENTRY_TOOL_RESULT, ModelToolCall, ProviderState};
-use pcode_harness_features::{
-    DeferredPollOutcome, ModelProvider, ModelProviderError, ModelResponse, ModelUsage,
-};
+use pcode_harness_features::{DeferredPollOutcome, ModelProviderError, ModelResponse, ModelUsage};
 use pcode_harness_public::{
     AgentState, CompactionReason, CompactionSettings, HarnessSettings, OnAbortPolicy, SubmitDraft,
     WhenBusy,
@@ -262,9 +260,9 @@ fn safe_echo_bundle() -> Arc<SingleToolBundle> {
 #[tokio::test]
 async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
     let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(
-        Arc::clone(&mem) as Arc<dyn Storage>
-    ));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+        &mem,
+    )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(10_000));
     let calls = Arc::new(AtomicUsize::new(0));
     let bundle = Arc::new(SingleToolBundle {
@@ -288,13 +286,13 @@ async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
     let provider1 = Arc::new(FakeModelProvider::new());
     provider1.push_response(Ok(single_tool_turn("c-unsafe", "side_effect", &json!({}))));
     let h1 = Harness::open(
-        Arc::clone(&faulty) as Arc<dyn Storage>,
+        Arc::<FaultInjectingStorage>::clone(&faulty),
         Arc::clone(&clock),
         provider1,
         HarnessSettings::default(),
     )
     .expect("open h1");
-    h1.register_extension(Arc::clone(&bundle) as Arc<dyn ExtensionBundle>)
+    h1.register_extension(Arc::<SingleToolBundle>::clone(&bundle))
         .expect("register extension");
 
     let cid = h1
@@ -539,8 +537,8 @@ async fn generation_hooks_provider_session_id_and_deferred_poll_work() {
     let provider = Arc::new(FakeModelProvider::new());
     let harness = Harness::open_with_options(
         storage,
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::<SimClock>::clone(&clock),
+        Arc::<FakeModelProvider>::clone(&provider),
         HarnessSettings::default(),
         HarnessHostOptions {
             on_wake: Some(Arc::new(move |_w| {
@@ -820,9 +818,9 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
 
 async fn run_one_crash_point(crash_at: usize) {
     let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(
-        Arc::clone(&mem) as Arc<dyn Storage>
-    ));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+        &mem,
+    )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(100_000));
     let provider1 = Arc::new(FakeModelProvider::new());
     provider1.push_response(Ok(single_tool_turn("ct-1", "echo_safe", &json!({"x": 1}))));
@@ -830,13 +828,13 @@ async fn run_one_crash_point(crash_at: usize) {
 
     let bundle = safe_echo_bundle();
     let h1 = Harness::open(
-        Arc::clone(&faulty) as Arc<dyn Storage>,
+        Arc::<FaultInjectingStorage>::clone(&faulty),
         Arc::clone(&clock),
         provider1,
         HarnessSettings::default(),
     )
     .expect("open h1");
-    h1.register_extension(Arc::clone(&bundle) as Arc<dyn ExtensionBundle>)
+    h1.register_extension(Arc::<SingleToolBundle>::clone(&bundle))
         .expect("register extension");
 
     let cid = h1
@@ -885,16 +883,16 @@ async fn run_one_crash_point(crash_at: usize) {
 #[tokio::test]
 async fn crash_after_every_commit_preserves_invariants_across_tool_workflow() {
     let baseline_mem = Arc::new(MemoryStorage::new());
-    let baseline_fault = Arc::new(FaultInjectingStorage::new(
-        Arc::clone(&baseline_mem) as Arc<dyn Storage>
-    ));
+    let baseline_fault = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+        &baseline_mem,
+    )));
     let total_commits = {
         let clock: Arc<dyn Clock> = Arc::new(SimClock::new(100_000));
         let provider = Arc::new(FakeModelProvider::new());
         provider.push_response(Ok(single_tool_turn("ct-1", "echo_safe", &json!({"x": 1}))));
         provider.push_response(Ok(text_response("done after tool")));
         let h = Harness::open(
-            Arc::clone(&baseline_fault) as Arc<dyn Storage>,
+            Arc::<FaultInjectingStorage>::clone(&baseline_fault),
             clock,
             provider,
             HarnessSettings::default(),
@@ -929,9 +927,9 @@ async fn continue_drains_queued_inbox_and_read_only_mode_blocks_writes() {
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(80_000));
     let provider = Arc::new(FakeModelProvider::new());
     let h = Harness::open(
-        Arc::clone(&mem) as Arc<dyn Storage>,
+        Arc::<MemoryStorage>::clone(&mem),
         Arc::clone(&clock),
-        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::<FakeModelProvider>::clone(&provider),
         HarnessSettings::default(),
     )
     .expect("open writable");
@@ -977,7 +975,10 @@ async fn continue_drains_queued_inbox_and_read_only_mode_blocks_writes() {
     let graph = ro.inspect().await.expect("read-only inspect");
     assert!(graph.tasks.is_empty());
     let ro_ctx = ro.context(cid, None).await.expect("read-only context");
-    assert_ne!(ro_ctx.messages, [] as [JsonValue; 0]);
+    assert!(
+        !ro_ctx.messages.is_empty(),
+        "read-only context should retain committed messages"
+    );
     let write_err = ro
         .submit(
             cid,

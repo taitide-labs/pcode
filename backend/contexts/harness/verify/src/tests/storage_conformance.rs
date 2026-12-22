@@ -57,7 +57,7 @@ fn assert_prefix_atomic_multi_batch_and_id_immutability(storage: &dyn Storage) {
             refused: StorageRefusal::EmptyBatch
         })
     );
-    assert_eq!(receipts, [] as [(usize, Seq); 0]);
+    assert_eq!(receipts, []);
 
     let c1 = ConversationRecord {
         id: ROOT_CONVERSATION_ID,

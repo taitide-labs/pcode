@@ -95,15 +95,15 @@ async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
 #[tokio::test]
 async fn storage_commit_refusal_poisons_session_and_reopen_recovers_active_run() {
     let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(
-        Arc::clone(&mem) as Arc<dyn Storage>
-    ));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+        &mem,
+    )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(20_000));
     let provider = Arc::new(FakeModelProvider::new());
     let harness = Harness::open(
-        Arc::clone(&faulty) as Arc<dyn Storage>,
+        Arc::<FaultInjectingStorage>::clone(&faulty),
         Arc::clone(&clock),
-        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::<FakeModelProvider>::clone(&provider),
         HarnessSettings::default(),
     )
     .expect("open harness");
@@ -275,13 +275,13 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
 #[tokio::test]
 async fn fatal_storage_error_poisons_harness_and_reopen_recovers_cleanly() {
     let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(
-        Arc::clone(&mem) as Arc<dyn Storage>
-    ));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+        &mem,
+    )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(40_000));
     let provider: Arc<dyn ModelProvider> = Arc::new(FakeModelProvider::new());
     let harness = Harness::open(
-        Arc::clone(&faulty) as Arc<dyn Storage>,
+        Arc::<FaultInjectingStorage>::clone(&faulty),
         Arc::clone(&clock),
         provider,
         HarnessSettings::default(),
@@ -339,13 +339,8 @@ async fn fatal_storage_error_poisons_harness_and_reopen_recovers_cleanly() {
 
     let provider2 = Arc::new(FakeModelProvider::new());
     provider2.push_response(Ok(text_response("recovered after fatal error")));
-    let reopened = Harness::open(
-        mem as Arc<dyn Storage>,
-        clock,
-        provider2,
-        HarnessSettings::default(),
-    )
-    .expect("reopen healthy harness on underlying storage");
+    let reopened = Harness::open(mem, clock, provider2, HarnessSettings::default())
+        .expect("reopen healthy harness on underlying storage");
     reopened.reconcile_on_open().await.expect("reconcile");
     let _ = reopened
         .submit(
@@ -408,15 +403,15 @@ async fn run_compaction_crash_at(
     crash_offset: usize,
 ) -> Result<(), pcode_harness_domain::HarnessError> {
     let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(
-        Arc::clone(&mem) as Arc<dyn Storage>
-    ));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+        &mem,
+    )));
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(60_000));
     let provider1 = Arc::new(FakeModelProvider::new());
     let h1 = Harness::open(
-        Arc::clone(&faulty) as Arc<dyn Storage>,
+        Arc::<FaultInjectingStorage>::clone(&faulty),
         Arc::clone(&clock),
-        Arc::clone(&provider1) as Arc<dyn ModelProvider>,
+        Arc::<FakeModelProvider>::clone(&provider1),
         compaction_crash_settings(),
     )?;
     let cid = seed_two_turn_conversation(&h1, &provider1).await?;
@@ -431,12 +426,7 @@ async fn run_compaction_crash_at(
 
     let provider2 = Arc::new(FakeModelProvider::new());
     provider2.push_response(Ok(text_response("deterministic summary")));
-    let h2 = Harness::open(
-        mem as Arc<dyn Storage>,
-        clock,
-        provider2 as Arc<dyn ModelProvider>,
-        compaction_crash_settings(),
-    )?;
+    let h2 = Harness::open(mem, clock, provider2, compaction_crash_settings())?;
     h2.reconcile_on_open().await?;
     let outcome = h2.wait_for_task(comp_tid).await?;
     assert!(
@@ -458,16 +448,16 @@ async fn run_compaction_crash_at(
 #[tokio::test]
 async fn crash_after_every_commit_preserves_invariants_across_compaction_workflow() {
     let baseline_mem = Arc::new(MemoryStorage::new());
-    let baseline_fault = Arc::new(FaultInjectingStorage::new(
-        Arc::clone(&baseline_mem) as Arc<dyn Storage>
-    ));
+    let baseline_fault = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+        &baseline_mem,
+    )));
     let compaction_commits = {
         let clock: Arc<dyn Clock> = Arc::new(SimClock::new(60_000));
         let provider = Arc::new(FakeModelProvider::new());
         let h = Harness::open(
-            Arc::clone(&baseline_fault) as Arc<dyn Storage>,
+            Arc::<FaultInjectingStorage>::clone(&baseline_fault),
             clock,
-            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            Arc::<FakeModelProvider>::clone(&provider),
             compaction_crash_settings(),
         )
         .expect("open baseline");
@@ -506,9 +496,9 @@ async fn run_generation_retry_crash_at(
         ..HarnessSettings::default()
     };
     let mem = Arc::new(MemoryStorage::new());
-    let faulty = Arc::new(FaultInjectingStorage::new(
-        Arc::clone(&mem) as Arc<dyn Storage>
-    ));
+    let faulty = Arc::new(FaultInjectingStorage::new(Arc::<MemoryStorage>::clone(
+        &mem,
+    )));
     let sim_clock = Arc::new(SimClock::new(70_000));
     let provider1 = Arc::new(FakeModelProvider::new());
     provider1.push_response(Err(pcode_harness_features::ModelProviderError::Retryable {
@@ -517,9 +507,9 @@ async fn run_generation_retry_crash_at(
     provider1.push_response(Ok(text_response("recovered retry answer")));
 
     let h1 = Harness::open(
-        Arc::clone(&faulty) as Arc<dyn Storage>,
-        Arc::clone(&sim_clock) as Arc<dyn Clock>,
-        provider1 as Arc<dyn ModelProvider>,
+        Arc::<FaultInjectingStorage>::clone(&faulty),
+        Arc::<SimClock>::clone(&sim_clock),
+        provider1,
         settings.clone(),
     )?;
     let cid = h1
@@ -544,12 +534,7 @@ async fn run_generation_retry_crash_at(
 
     let provider2 = Arc::new(FakeModelProvider::new());
     provider2.push_response(Ok(text_response("recovered retry answer")));
-    let h2 = Harness::open(
-        mem as Arc<dyn Storage>,
-        Arc::clone(&sim_clock) as Arc<dyn Clock>,
-        provider2 as Arc<dyn ModelProvider>,
-        settings,
-    )?;
+    let h2 = Harness::open(mem, Arc::<SimClock>::clone(&sim_clock), provider2, settings)?;
     h2.reconcile_on_open().await?;
     sim_clock.advance_ms(5_000);
     h2.run_until_idle().await?;

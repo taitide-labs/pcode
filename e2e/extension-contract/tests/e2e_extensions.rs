@@ -4,7 +4,7 @@ use pcode_extension_contract_e2e::{
     ApprovalGateExtension, CodingToolsExtension, CompositeMcpExtension, SubagentExtension,
 };
 use pcode_harness_adapters::{FakeModelProvider, Harness};
-use pcode_harness_features::{ModelProvider, ModelResponse, ModelUsage};
+use pcode_harness_features::{ModelResponse, ModelUsage};
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle};
 use pcode_harness_session::{
     ConversationOwnership, MemoryStorage, SignalSpec, Storage, SubmissionStatus, TaskStatus,
@@ -64,7 +64,7 @@ async fn coding_tools_and_approval_gate_work_end_to_end() {
     let harness = Harness::open(
         storage,
         clock,
-        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::<FakeModelProvider>::clone(&provider),
         HarnessSettings::default(),
     )
     .expect("open");
@@ -73,7 +73,7 @@ async fn coding_tools_and_approval_gate_work_end_to_end() {
     initial.insert("README.md".to_owned(), "hello pcode".to_owned());
     let coding = Arc::new(CodingToolsExtension::new(initial));
     harness
-        .register_extension(Arc::clone(&coding) as Arc<dyn pcode_extension::ExtensionBundle>)
+        .register_extension(Arc::<CodingToolsExtension>::clone(&coding))
         .expect("register coding extension");
     harness
         .register_extension(Arc::new(ApprovalGateExtension::new("write_file")))
@@ -145,7 +145,7 @@ async fn zero_process_subagent_inherits_agent_and_completes_durably() {
     let harness = Harness::open(
         storage,
         clock,
-        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::<FakeModelProvider>::clone(&provider),
         HarnessSettings::default(),
     )
     .expect("open");
@@ -199,13 +199,13 @@ async fn composite_mcp_hidden_nested_tools_wrap_tool_and_deferred_tool_search_wo
     let harness = Harness::open(
         storage,
         clock,
-        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::<FakeModelProvider>::clone(&provider),
         HarnessSettings::default(),
     )
     .expect("open");
     let mcp = Arc::new(CompositeMcpExtension::new());
     harness
-        .register_extension(Arc::clone(&mcp) as Arc<dyn pcode_extension::ExtensionBundle>)
+        .register_extension(Arc::<CompositeMcpExtension>::clone(&mcp))
         .expect("register mcp extension");
 
     let cid = harness.root().await.expect("root");

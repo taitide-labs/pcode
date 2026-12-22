@@ -1,10 +1,9 @@
-use pcode_backend_core::{Clock, SimClock};
+use pcode_backend_core::SimClock;
 use pcode_delta::{JsonObject, JsonValue, MAX_PENDING_OPS, Op};
 use pcode_harness_session::{
     CommitOptions, ConversationDocPolicy, ConversationId, ConversationOwnership, DocumentAddress,
     DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, EntryDraft, LatestForkPolicy,
     MemoryStorage, Persistence, RewindableForkPolicy, Session, SessionError, SessionOptions,
-    Storage,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -45,9 +44,9 @@ fn conv_addr(kind: &str, cid: ConversationId) -> DocumentAddress {
 async fn document_retention_evicts_unobserved_idle_docs_while_preserving_watched_and_deferred() {
     let clock = Arc::new(SimClock::new(1_000));
     let session = Session::open(
-        Arc::new(MemoryStorage::new()) as Arc<dyn Storage>,
+        Arc::new(MemoryStorage::new()),
         SessionOptions {
-            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            clock: Arc::<SimClock>::clone(&clock),
             read_only: false,
             document_retention_ms: 5_000,
             default_persist_within_ms: 500,
@@ -124,7 +123,7 @@ async fn document_watch_coalesces_bursts_and_falls_back_to_replace_past_max_pend
     let session = Session::open(
         Arc::new(MemoryStorage::new()),
         SessionOptions {
-            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            clock: Arc::<SimClock>::clone(&clock),
             read_only: false,
             document_retention_ms: 600_000,
             default_persist_within_ms: 500,
@@ -249,7 +248,7 @@ async fn fork_and_mutate_same_source_doc_in_same_tx_is_rejected() {
     let session = Session::open(
         Arc::new(MemoryStorage::new()),
         SessionOptions {
-            clock: clock as Arc<dyn Clock>,
+            clock,
             read_only: false,
             document_retention_ms: 600_000,
             default_persist_within_ms: 500,
@@ -314,7 +313,7 @@ async fn document_creation_rejects_empty_or_nul_identity_text() {
     let session = Session::open(
         Arc::new(MemoryStorage::new()),
         SessionOptions {
-            clock: clock as Arc<dyn Clock>,
+            clock,
             read_only: false,
             document_retention_ms: 600_000,
             default_persist_within_ms: 500,

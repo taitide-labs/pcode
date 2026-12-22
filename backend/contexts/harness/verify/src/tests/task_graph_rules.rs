@@ -225,7 +225,7 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
         mk_task(11, 1, Some(10), false, false, &ff_failed_env),
         mk_task(12, 1, Some(10), false, false, &p),
     ]);
-    assert_eq!(aborted_waiter_marks, [] as [TaskId; 0]);
+    assert_eq!(aborted_waiter_marks, []);
 }
 
 #[test]

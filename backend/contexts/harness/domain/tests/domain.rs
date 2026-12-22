@@ -193,7 +193,7 @@ fn final_boundary_drains_steers_before_follow_ups() {
         sel.user_items.get(1).map(InboxItem::submission_id),
         Some(sid(2))
     );
-    assert_eq!(sel.remaining, [] as [InboxItem; 0]);
+    assert_eq!(sel.remaining, []);
 }
 
 #[test]
