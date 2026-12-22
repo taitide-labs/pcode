@@ -203,11 +203,27 @@ fn touched_deferred_ids(
     ids.into_iter().collect()
 }
 
-fn flush_touched_deferred_docs(
+struct PreparedDeferredFlush {
+    id: crate::DocumentId,
+    address: DocumentAddress,
+    content: DocumentContent,
+    next_deltas: usize,
+}
+
+struct PreparedImmediateBatch {
+    deferred_updates: Vec<(crate::DocumentId, usize)>,
+    cache_inserts: Vec<(crate::DocumentId, CachedDoc)>,
+    writes: Vec<StorageWrite>,
+    watch_updates: Vec<DocWatchUpdate>,
+}
+
+fn take_deferred_for_immediate(
     state: &mut EngineState,
     actions: &[StagedAction],
     touched_keys: &BTreeSet<TouchKey>,
-    writes: &mut Vec<StorageWrite>,
+) -> (
+    Vec<DeferredDoc>,
+    std::collections::BTreeMap<crate::DocumentId, DeferredDoc>,
 ) {
     let directly_mutated: BTreeSet<crate::DocumentId> = actions
         .iter()
@@ -226,39 +242,63 @@ fn flush_touched_deferred_docs(
         })
         .collect();
 
+    let mut side_deferred = Vec::new();
     for doc_id in touched_deferred_ids(state, touched_keys) {
         if directly_mutated.contains(&doc_id) {
             continue;
         }
-        if let Some(mut deferred) = state.deferred_docs.remove(&doc_id) {
+        if let Some(deferred) = state.deferred_docs.remove(&doc_id) {
             let _removed = state.deferred_by_addr.remove(&deferred.address);
-            let (content, next_deltas) = content_from_pending(
-                deferred.version,
-                &deferred.current_value,
-                &mut deferred.pending_ops,
-                deferred.disk_deltas_since_base,
-                &deferred.checkpoint_when,
-            );
-            if let Some(cached) = state.doc_cache.get_mut(&doc_id) {
-                cached.deltas_since_base = next_deltas;
-            }
-            writes.push(StorageWrite::DocumentChange {
-                id: doc_id,
-                content,
-            });
+            side_deferred.push(deferred);
         }
     }
+
+    let mut direct_deferred = std::collections::BTreeMap::new();
+    for action in actions {
+        match action {
+            StagedAction::DocChange(change) => {
+                if let Some(deferred) = state.deferred_docs.remove(&change.id) {
+                    let _removed = state.deferred_by_addr.remove(&deferred.address);
+                    direct_deferred.insert(change.id, deferred);
+                }
+            }
+            StagedAction::Direct { write, .. } => {
+                if let StorageWrite::DocumentRetire { id } = write.as_ref()
+                    && let Some(deferred) = state.deferred_docs.remove(id)
+                {
+                    let _removed = state.deferred_by_addr.remove(&deferred.address);
+                }
+            }
+        }
+    }
+    (side_deferred, direct_deferred)
 }
 
-fn materialize_immediate_actions(
-    state: &mut EngineState,
+fn prepare_immediate_actions_unlocked(
+    side_deferred: Vec<DeferredDoc>,
+    mut direct_deferred: std::collections::BTreeMap<crate::DocumentId, DeferredDoc>,
     actions: Vec<StagedAction>,
-    touched_keys: &BTreeSet<TouchKey>,
     now_ms: u64,
-) -> (Vec<StorageWrite>, Vec<DocWatchUpdate>) {
-    let mut writes = Vec::with_capacity(actions.len());
+) -> PreparedImmediateBatch {
+    let mut deferred_updates = Vec::with_capacity(side_deferred.len());
+    let mut cache_inserts = Vec::with_capacity(actions.len());
+    let mut writes = Vec::with_capacity(side_deferred.len().saturating_add(actions.len()));
     let mut watch_updates = Vec::new();
-    flush_touched_deferred_docs(state, &actions, touched_keys, &mut writes);
+
+    for mut deferred in side_deferred {
+        let (content, next_deltas) = content_from_pending(
+            deferred.version,
+            &deferred.current_value,
+            &mut deferred.pending_ops,
+            deferred.disk_deltas_since_base,
+            &deferred.checkpoint_when,
+        );
+        deferred_updates.push((deferred.id, next_deltas));
+        writes.push(StorageWrite::DocumentChange {
+            id: deferred.id,
+            content,
+        });
+    }
 
     for action in actions {
         match action {
@@ -267,13 +307,8 @@ fn materialize_immediate_actions(
                 cache_insert,
                 watch_update,
             } => {
-                if let StorageWrite::DocumentRetire { id } = write.as_ref()
-                    && let Some(deferred) = state.deferred_docs.remove(id)
-                {
-                    let _removed = state.deferred_by_addr.remove(&deferred.address);
-                }
-                if let Some((doc_id, cached)) = cache_insert {
-                    state.doc_cache.insert(doc_id, cached);
+                if let Some(entry) = cache_insert {
+                    cache_inserts.push(entry);
                 }
                 if let Some(upd) = watch_update {
                     watch_updates.push(upd);
@@ -282,8 +317,7 @@ fn materialize_immediate_actions(
             }
             StagedAction::DocChange(change) => {
                 let (content, next_deltas) =
-                    if let Some(mut deferred) = state.deferred_docs.remove(&change.id) {
-                        let _removed = state.deferred_by_addr.remove(&deferred.address);
+                    if let Some(mut deferred) = direct_deferred.remove(&change.id) {
                         deferred.pending_ops.push(&change.ops);
                         content_from_pending(
                             change.version,
@@ -315,7 +349,7 @@ fn materialize_immediate_actions(
                         }
                     };
 
-                state.doc_cache.insert(
+                cache_inserts.push((
                     change.id,
                     CachedDoc {
                         address: change.address.clone(),
@@ -326,7 +360,7 @@ fn materialize_immediate_actions(
                         retired: false,
                         last_accessed_ms: now_ms,
                     },
-                );
+                ));
                 watch_updates.push(DocWatchUpdate {
                     address: change.address,
                     frame: WatchFrame {
@@ -342,7 +376,34 @@ fn materialize_immediate_actions(
             }
         }
     }
-    (writes, watch_updates)
+
+    PreparedImmediateBatch {
+        deferred_updates,
+        cache_inserts,
+        writes,
+        watch_updates,
+    }
+}
+
+fn prepare_deferred_flush_unlocked(deferred_list: Vec<DeferredDoc>) -> Vec<PreparedDeferredFlush> {
+    deferred_list
+        .into_iter()
+        .map(|mut item| {
+            let (content, next_deltas) = content_from_pending(
+                item.version,
+                &item.current_value,
+                &mut item.pending_ops,
+                item.disk_deltas_since_base,
+                &item.checkpoint_when,
+            );
+            PreparedDeferredFlush {
+                id: item.id,
+                address: item.address,
+                content,
+                next_deltas,
+            }
+        })
+        .collect()
 }
 
 impl Session {
@@ -404,16 +465,29 @@ impl Session {
         }
 
         self.inner.wait_for_capacity().await?;
+        let (side_deferred, direct_deferred) = {
+            let mut guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            take_deferred_for_immediate(&mut guard, &decision.actions, &decision.touched_keys)
+        };
+        let prepared = prepare_immediate_actions_unlocked(
+            side_deferred,
+            direct_deferred,
+            decision.actions,
+            now_ms,
+        );
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut guard = self.inner.lock_state()?;
             guard.check_open()?;
-            let (writes, watch_updates) = materialize_immediate_actions(
-                &mut guard,
-                decision.actions,
-                &decision.touched_keys,
-                now_ms,
-            );
+            for (doc_id, next_deltas) in prepared.deferred_updates {
+                if let Some(cached) = guard.doc_cache.get_mut(&doc_id) {
+                    cached.deltas_since_base = next_deltas;
+                }
+            }
+            for (doc_id, cached) in prepared.cache_inserts {
+                guard.doc_cache.insert(doc_id, cached);
+            }
             guard.counters = decision.next_counters;
             let _ = guard.evict_idle_docs(now_ms, self.inner.options.document_retention_ms);
             let batch_id = guard.alloc_batch_id();
@@ -422,8 +496,8 @@ impl Session {
                 .insert(batch_id, decision.touched_keys.clone());
             guard.pending_batches.push_back(QueuedCommit {
                 batch_id,
-                writes,
-                watch_updates,
+                writes: prepared.writes,
+                watch_updates: prepared.watch_updates,
                 done_tx,
             });
         }
@@ -560,38 +634,37 @@ impl Session {
     fn stage_deferred_flush_locked(
         &self,
     ) -> Result<Option<oneshot::Receiver<Result<(), SessionError>>>, SessionError> {
+        let deferred_list: Vec<DeferredDoc> = {
+            let mut guard = self.inner.lock_state()?;
+            guard.check_open()?;
+            if guard.deferred_docs.is_empty() {
+                return Ok(None);
+            }
+            if self.inner.options.read_only {
+                return Err(SessionError::ReadOnlySession);
+            }
+            let list = std::mem::take(&mut guard.deferred_docs)
+                .into_values()
+                .collect();
+            guard.deferred_by_addr.clear();
+            list
+        };
+
+        let prepared = prepare_deferred_flush_unlocked(deferred_list);
+
         let mut guard = self.inner.lock_state()?;
         guard.check_open()?;
-        if guard.deferred_docs.is_empty() {
-            return Ok(None);
-        }
-        if self.inner.options.read_only {
-            return Err(SessionError::ReadOnlySession);
-        }
-
-        let deferred_list: Vec<DeferredDoc> = std::mem::take(&mut guard.deferred_docs)
-            .into_values()
-            .collect();
-        guard.deferred_by_addr.clear();
-
-        let mut writes = Vec::with_capacity(deferred_list.len());
+        let mut writes = Vec::with_capacity(prepared.len());
         let mut touched = BTreeSet::new();
-        for mut item in deferred_list {
-            let (content, next_deltas) = content_from_pending(
-                item.version,
-                &item.current_value,
-                &mut item.pending_ops,
-                item.disk_deltas_since_base,
-                &item.checkpoint_when,
-            );
+        for item in prepared {
             if let Some(cached) = guard.doc_cache.get_mut(&item.id) {
-                cached.deltas_since_base = next_deltas;
+                cached.deltas_since_base = item.next_deltas;
             }
             touched.insert(TouchKey::DocumentId(item.id));
             touched.insert(TouchKey::DocumentAddress(item.address));
             writes.push(StorageWrite::DocumentChange {
                 id: item.id,
-                content,
+                content: item.content,
             });
         }
 

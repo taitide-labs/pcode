@@ -189,7 +189,7 @@ async fn zero_process_subagent_inherits_agent_and_completes_durably() {
     assert_eq!(
         reqs.get(1).expect("child request").model,
         "inherited-model",
-        "task-owned child conversation must inherit parent pcode.agent.model"
+        "task-owned child conversation must inherit parent sys.agent.model"
     );
 }
 

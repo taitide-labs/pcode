@@ -18,14 +18,6 @@ pub async fn abort_conversation(
 ) -> Result<ConversationAbortResult, HarnessError> {
     let session = scheduler.session();
     let now_ms = session.clock().now_ms();
-    let all_tasks = session.scan_all_tasks().await?;
-    let all_convs = session.scan_all_conversations().await?;
-    let target_ids = ordinary_conversation_live_tasks(
-        conversation_id,
-        include_background,
-        &all_tasks,
-        &all_convs,
-    );
 
     let (mut withdrawn, aborted_tasks) = session
         .commit(CommitOptions::default(), async move |tx| {
@@ -34,13 +26,16 @@ pub async fn abort_conversation(
                     id: conversation_id,
                 });
             };
-            let mut fetched_tasks = Vec::with_capacity(target_ids.len());
-            for tid in target_ids {
-                if let Some(rec) = tx.task(tid).await? {
-                    fetched_tasks.push(rec);
-                }
-            }
             tx.write(move |w| {
+                let all_tasks = w.collect_candidate_tasks()?;
+                let all_convs = w.collect_candidate_conversations()?;
+                let target_ids = ordinary_conversation_live_tasks(
+                    conversation_id,
+                    include_background,
+                    &all_tasks,
+                    &all_convs,
+                );
+
                 let inbox: InboxState = read_candidate_doc_typed(w, conversation_id, DOC_INBOX)?;
                 let (to_withdraw, retained) = withdraw_on_abort(&inbox);
                 let mut withdrawn = Vec::with_capacity(to_withdraw.len());
@@ -74,7 +69,10 @@ pub async fn abort_conversation(
                 }
 
                 let mut marked = Vec::new();
-                for mut rec in fetched_tasks {
+                for tid in target_ids {
+                    let Some(mut rec) = w.candidate_task(tid)? else {
+                        continue;
+                    };
                     if rec.status == TaskStatus::Terminal {
                         continue;
                     }
@@ -95,6 +93,7 @@ pub async fn abort_conversation(
         })
         .await?;
 
+    let _reconciled = scheduler.reconcile().await?;
     withdrawn.sort_by_key(|w| (w.conversation_id, w.item.submission_id()));
     Ok(ConversationAbortResult {
         withdrawn,

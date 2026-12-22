@@ -4,7 +4,7 @@ Status: accepted
 
 放弃独立维护内存 `BTreeMap` 存储实现（`MemoryStorage`），统一以 `SqliteStorage` 作为持久化与测试内存仿真的唯一存储后端（生产使用文件数据库，测试与开发仿真使用 `SQLite :memory:` 叠加薄故障注入装饰器）。
 
-并行维护 `MemoryStorage` 与 `SqliteStorage` 带来双份实现维护税，任何游标分页、分叉复制、约束校验或文档修订语义变更都必须同步两套逻辑，且仍存在内存实现通过而生产 SQL 失败的语义漂移风险。`SQLite :memory:` 在毫秒级完成初始化与执行，同时完整覆盖生产 Schema、`STRICT` 表、`CHECK` 约束与二级索引。
+并行维护 `MemoryStorage` 与 `SqliteStorage` 带来双份实现维护税，任何游标分页、分叉复制、约束校验或文档修订语义变更都必须同步两套逻辑，且仍存在内存实现通过而生产 SQL 失败的语义漂移风险。`SQLite :memory:` 在毫秒级完成初始化与执行，同时完整覆盖生产 Schema、二级索引、SQL 游标下推、`is_base` 修订快照定位与 `PRAGMA integrity_check` 物理一致性校验。
 
 ## 备选方案
 

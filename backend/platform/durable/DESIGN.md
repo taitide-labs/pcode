@@ -35,7 +35,7 @@ flowchart TB
 
 存储层仅维护 **5 类持久化记录**：`Conversation`、`Entry`、`Task`、`Submission` 与 `Document`。
 
-- **全局单调不可复用 ID**：五类记录共享全局单调递增序列（存储层以 `record_ids` 守卫），跨表与跨重启永不复用、永不倒退；逻辑提交序号 `Seq` 随每次提交严格递增。
+- **全局单调不可复用 ID**：五类记录共享全局单调递增序列（启动通过 `Storage::next_counters()` 汇总各表最大 ID 并以 `checked_add(1)` 严格递增分配），跨表与跨重启永不复用、永不倒退；逻辑提交序号 `Seq` 随每次提交严格递增。
 - **身份文本校验**：Task kind、Request ID、Document kind 与 Document key 拒绝 NUL 字符与孤立 UTF-16 代理项；Request ID 与 Document key 禁止为空字符串。
 - **历史父子树与运行所有权树分离**：`Conversation` 在创建时固化两条互不干扰、永不可变的边：历史分叉边 `parent(conversation_id, at_entry_id)`（只管历史条目可见性）与运行所有权边 `owner(conversation_id, task_id)`（只管并发取消与排空）。从受控子会话分叉出的新会话不会因原父任务取消被误杀。
 - **不可变条目与分叉遍历**：已提交 `Entry` 永不修改或物理删除；任务写入的条目记录 `by_task_id`，支持 `head = SelfEntry` 在分配新 `EntryId` 的同一事务内指向自身。读取分叉会话可见条目时沿 `parent` 链向上追溯，每跳受累计 `min(parent.at)` 截断，去重后按 `EntryId` 升序返回。
@@ -83,7 +83,7 @@ flowchart LR
 高频且崩溃丢失可接受的流式更新可显式标记 `Deferred { within_ms }`，严格限定**仅修改既有 `Latest + Initial` 会话文档**的提交。暂存增量在内存通过 `PendingOps` 先对观察者可见，遇以下任一条件立即刷盘：
 
 1. 任意常规提交触及该文档（含只读触及）；
-2. `within_ms` 定时器到期；
+2. 显式调用 `flush_deferred()`（或由宿主根据 `within_ms` 截止时间调度刷盘）；
 3. 调用 `close()`；
 4. 触发缓存驱逐或版本重载。
 
@@ -96,8 +96,8 @@ stateDiagram-v2
     [*] --> Open
     Open --> Closing: "close() 封锁准入并同步触发一次 subscribe_close"
     Open --> Poisoned: "Refused / 存储错误 / 回执短缺"
-    Closing --> Closed: "在途提交与调用排空 + Storage::close() 成功"
-    Closing --> Poisoned: "收尾提交或 Storage::close() 失败"
+    Closing --> Closed: "暂存刷盘、在途提交排空并触发 subscribe_close 成功"
+    Closing --> Poisoned: "收尾刷盘或存储提交失败"
     Poisoned --> Closed: "close() 完成清理"
 ```
 
@@ -111,9 +111,9 @@ stateDiagram-v2
 
 ### 3.6 存储契约与 SQLite 单后端
 
-`Storage` 仅暴露单一写入口 `commit(batches, receive)`：按序验证并原子落盘每批，遇首个引擎校验触发的确定性 refusal 即停止并提交此前合法前缀，待已提交前缀全部落盘后按序同步调用 `receive(index, seq)`。只读接口的非法参数归为 `StorageRequestError`，仅失败当次读而不毒化实例；`commit()` 与 `mint_id()` 的任何异常均致命。
+`Storage` 仅暴露单一写入口 `commit(batches, receive)`：按序验证并以 `SAVEPOINT` 原子落盘每批，遇首个引擎校验触发的确定性 refusal 即回滚该批并提交此前合法前缀，释放存储连接锁后再按序同步调用 `receive(index, seq)`。只读查询经 `spawn_blocking` 卸载，不阻塞异步工作线程；`commit()` 的任何存储错误均毒化实例。
 
-SQLite 后端采用版本化不可变 Schema 迁移表、`STRICT` 表、`CHECK` 约束、全局 `record_ids` 守卫与完整二级索引（`head` 部分索引、任务状态/类型/中止/后台索引），所有 `scan_*` 游标分页下推 `WHERE`/`ORDER BY`/`LIMIT`。`Storage::close()` 拒绝新请求并排空在途调用。
+SQLite 后端在 `meta` 表记录 `last_seq` 与 `schema_version`，文件模式开启 `WAL` 与 `busy_timeout = 5000`，建立会话条目、任务状态/属主、提交幂等键、文档地址与 `document_revisions(doc_id, is_base, seq, rev_idx)` 二级索引；全部 `scan_*` 游标分页下推 SQL `WHERE`/`ORDER BY`/`LIMIT`，文档物化直接从最新 `is_base = 1` 修订起算，并提供 `verify_integrity()` 执行 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`。
 
 ### 3.7 `DocumentWatch` 增量观察
 
@@ -165,7 +165,7 @@ stateDiagram-v2
 
 - **休眠**：`Sleeping` 至少指定有限非负 `until` 或非空 `signals`（两者均有则先到者唤醒）；`abort` handler 禁止休眠；跨重启存活且不引入等待环边。
 - **唤醒优先级**：预留写入 `WakeReason` 严格按 `Signal`（列表中首个未消费键并标 `consumed`）> `Expired`（到期且带 `signals`，其余未达键标 `expired`）> `Time` > `Tasks`。`WakeReason` 在检查点实质变化或再次挂起前保持不变。
-- **信号语义**：信号名非空且不含 `/`。投递返回 `Delivered`、`Duplicate`、`Invalid`、`Closed` 或 `NotFound`；严格**单键单等**（已消费或已过期键再 `sleep` 必拒）；`read_signal` 永不阻塞，旧版本经 `migrate` 并二次校验；`ReadTx::signal()` 须在首次表写前调用。
+- **信号语义**：信号名非空且不含 `/`。投递返回 `Delivered`、`Duplicate`、`Invalid`、`Closed` 或 `NotFound`；严格**单键单等**（已消费或已过期键再 `sleep` 必拒）；`read_signal` 永不阻塞，旧版本经 `migrate` 并二次校验；信号投递在事务写阶段通过 `WriteTx::deliver_signal()` 原子落盘。
 - **宿主 `Wake`**：`wake()` 汇总 `{ active, at }`，排除 `Blocked`、`Completing`、等待活任务与无 `until` 的纯信号休眠。注入 `on_wake` 时推送给宿主由外部调度，否则经统一定时器武装最近截止时间。
 
 ### 4.5 重启计数与 `abandon_on_restart`

@@ -101,6 +101,19 @@ pub trait ExtensionTaskHandler: Send + Sync {
 
     fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, ExtensionError>;
 
+    fn migrate(
+        &self,
+        _input: JsonValue,
+        _checkpoint: JsonValue,
+        from_version: u32,
+    ) -> Result<(JsonValue, JsonValue), ExtensionError> {
+        Err(ExtensionError::unsupported(format!(
+            "task `{}` v{} has no migrator from v{from_version}",
+            self.kind(),
+            self.version()
+        )))
+    }
+
     fn run_phase<'a>(
         &'a self,
         input: &'a JsonValue,

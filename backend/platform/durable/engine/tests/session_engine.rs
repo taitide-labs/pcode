@@ -1042,3 +1042,69 @@ async fn retire_and_recreate_same_address_in_one_tx_reads_new_live_document() {
         Some("fresh")
     );
 }
+
+#[tokio::test]
+async fn checkpoint_when_callback_can_reenter_session_without_deadlocking() {
+    let clock = Arc::new(SimClock::new(3_000));
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory().expect("open sqlite"));
+    let session = Session::open(storage, make_options(clock, false)).expect("open session");
+
+    let probed = Arc::new(AtomicUsize::new(0));
+    let session_in_cb = session.clone();
+    let probed_ref = Arc::clone(&probed);
+
+    let spec = DocumentSpec {
+        kind: "sys.reentrant".to_owned(),
+        version: 1,
+        scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Latest {
+            fork: LatestForkPolicy::Initial,
+        }),
+        initial: json_obj(&json!({ "text": "" })),
+        checkpoint_when: Arc::new(move |_, _, _| {
+            let _failed = session_in_cb.is_failed();
+            let _count = session_in_cb.cached_doc_count();
+            probed_ref.fetch_add(1, Ordering::SeqCst);
+            true
+        }),
+    };
+
+    let spec_create = spec.clone();
+    let (_cid, doc_id) = session
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(move |w| {
+                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let doc_id = w.create_doc(
+                    &spec_create,
+                    DocumentScope::Conversation {
+                        conversation_id: cid,
+                        policy: ConversationDocPolicy::Latest {
+                            fork: LatestForkPolicy::Initial,
+                        },
+                    },
+                    None,
+                )?;
+                Ok((cid, doc_id))
+            })
+        })
+        .await
+        .expect("create doc");
+
+    let spec_change = spec.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        session.commit(CommitOptions::default(), async move |tx| {
+            tx.write(move |w| {
+                w.change_doc(doc_id, &spec_change, |draft| {
+                    let path = NonEmptyPath::single(Segment::key("text")?);
+                    draft.append_text(path, "hello")?;
+                    Ok(())
+                })
+            })
+        }),
+    )
+    .await
+    .expect("checkpoint_when re-entering session must not deadlock")
+    .expect("commit succeeds");
+
+    assert_eq!(probed.load(Ordering::SeqCst), 1);
+}

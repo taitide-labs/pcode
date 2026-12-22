@@ -329,22 +329,62 @@ impl TaskScheduler {
         Ok(result)
     }
 
+    pub async fn reconcile(&self) -> Result<bool, SessionError> {
+        let changed =
+            reconcile::reconcile_graph(&self.session, self.options.on_terminal_cleanup.clone())
+                .await?;
+        let _wake = self.emit_wake_update().await?;
+        Ok(changed)
+    }
+
     pub async fn abort_conversation(
         &self,
         conversation_id: ConversationId,
         include_background: bool,
     ) -> Result<Vec<TaskId>, SessionError> {
-        let tasks = self.session.scan_all_tasks().await?;
-        let convs = self.session.scan_all_conversations().await?;
-        let target_ids =
-            ordinary_conversation_live_tasks(conversation_id, include_background, &tasks, &convs);
-        let mut marked = Vec::new();
-        for tid in target_ids {
-            let res = self.abort_task(tid).await?;
-            if matches!(res, AbortTaskResult::Marked | AbortTaskResult::Orphaned) {
-                marked.push(tid);
-            }
-        }
+        let marked = self
+            .session
+            .commit(CommitOptions::default(), async move |tx| {
+                let Some(_conv) = tx.conversation(conversation_id).await? else {
+                    return Err(SessionError::ConversationNotFound {
+                        id: conversation_id,
+                    });
+                };
+                tx.write(move |w| {
+                    let tasks = w.collect_candidate_tasks()?;
+                    let convs = w.collect_candidate_conversations()?;
+                    let target_ids = ordinary_conversation_live_tasks(
+                        conversation_id,
+                        include_background,
+                        &tasks,
+                        &convs,
+                    );
+                    let mut marked = Vec::new();
+                    for tid in target_ids {
+                        let Some(mut rec) = w.candidate_task(tid)? else {
+                            continue;
+                        };
+                        if rec.status == TaskStatus::Terminal {
+                            continue;
+                        }
+                        let mut env = TaskEnvelopeData::from_record(&rec)?;
+                        let upgrading =
+                            rec.abort_requested && env.abort_reason == Some(AbortReason::Restart);
+                        if !rec.abort_requested || upgrading {
+                            rec.abort_requested = true;
+                            rec.restarts = 0;
+                            env.abort_reason = None;
+                            env.write_into(&mut rec)?;
+                            w.upsert_task(rec)?;
+                            marked.push(tid);
+                        }
+                    }
+                    Ok(marked)
+                })
+            })
+            .await?;
+
+        let _reconciled = self.reconcile().await?;
         Ok(marked)
     }
 

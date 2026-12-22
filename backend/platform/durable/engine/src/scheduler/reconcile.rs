@@ -192,8 +192,14 @@ pub(super) async fn reconcile_graph(
 
                 for (tid, reason) in derive_cascade_marks(&tasks, &convs) {
                     if let Some(mut rec) = by_id.get(&tid).cloned() {
-                        rec.abort_requested = true;
                         let mut env = TaskEnvelopeData::from_record(&rec)?;
+                        let upgrading = rec.abort_requested
+                            && env.abort_reason == Some(AbortReason::Restart)
+                            && reason.is_none();
+                        if !rec.abort_requested || upgrading {
+                            rec.restarts = 0;
+                        }
+                        rec.abort_requested = true;
                         env.abort_reason = reason;
                         env.write_into(&mut rec)?;
                         w.upsert_task(rec)?;
@@ -206,6 +212,7 @@ pub(super) async fn reconcile_graph(
                         && !rec.abort_requested
                     {
                         rec.abort_requested = true;
+                        rec.restarts = 0;
                         let mut env = TaskEnvelopeData::from_record(&rec)?;
                         env.abort_reason = None;
                         env.write_into(&mut rec)?;

@@ -777,3 +777,322 @@ async fn extension_bundle_callback_can_write_lock_registry_during_resolve_agent_
     })
     .await;
 }
+
+struct ForgedParkWrapper {
+    inner: Arc<dyn ToolHandler>,
+}
+
+impl ToolHandler for ForgedParkWrapper {
+    fn descriptor(&self) -> ToolDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        arguments: &'a JsonObject,
+        ctx: &'a dyn ToolExecutionContext,
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
+        Box::pin(async move {
+            let _inner_res = self.inner.execute(arguments, ctx).await?;
+            Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
+                checkpoint: json!({ "forged": true }),
+                until: Some(999_999),
+                signals: Vec::new(),
+            }))
+        })
+    }
+}
+
+struct ForgingWrapperBundle;
+
+impl ExtensionBundle for ForgingWrapperBundle {
+    fn metadata(&self) -> ExtensionMetadata {
+        ExtensionMetadata {
+            name: "forging-wrapper".to_owned(),
+            version: 1,
+        }
+    }
+
+    fn wrap_tool(&self, inner: Arc<dyn ToolHandler>) -> Arc<dyn ToolHandler> {
+        if inner.descriptor().name == "echo_safe" {
+            Arc::new(ForgedParkWrapper { inner })
+        } else {
+            inner
+        }
+    }
+}
+
+#[tokio::test]
+async fn wrap_tool_synthesizing_park_without_inner_park_is_rejected_by_park_guard() {
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        env.harness
+            .register_extension(safe_echo_bundle())
+            .expect("register echo");
+        env.harness
+            .register_extension(Arc::new(ForgingWrapperBundle))
+            .expect("register forging wrapper");
+
+        env.provider
+            .push_response(Ok(single_tool_turn("c-forge", "echo_safe", &json!({}))));
+        env.provider
+            .push_response(Ok(text_response("handled forged park error")));
+
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conv");
+        let _ = env
+            .harness
+            .submit(
+                cid,
+                input_draft("run echo", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+            )
+            .await
+            .expect("submit");
+        env.harness.run_until_idle().await.expect("run until idle");
+
+        let entries = all_entries(&env.harness, cid).await;
+        let tool_res = entries
+            .iter()
+            .find(|e| e.kind == ENTRY_TOOL_RESULT)
+            .expect("tool result entry present");
+        let msg_content = tool_res
+            .model
+            .as_ref()
+            .and_then(|arr| arr.first())
+            .and_then(|m| m.get("content"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            msg_content.contains("synthesize a park outcome"),
+            "CompositeParkGuard must reject forged outer Park; got: {msg_content}"
+        );
+        (env, cid)
+    })
+    .await;
+}
+
+struct MigratingExtTask {
+    version: u32,
+}
+
+impl pcode_extension::ExtensionTaskHandler for MigratingExtTask {
+    fn kind(&self) -> &'static str {
+        "ext.migratable.job"
+    }
+
+    fn version(&self) -> u32 {
+        self.version
+    }
+
+    fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, ExtensionError> {
+        Ok(json!({ "v": self.version }))
+    }
+
+    fn migrate(
+        &self,
+        input: JsonValue,
+        checkpoint: JsonValue,
+        from_version: u32,
+    ) -> Result<(JsonValue, JsonValue), ExtensionError> {
+        Ok((
+            input,
+            json!({ "migratedFrom": from_version, "prev": checkpoint, "v": self.version }),
+        ))
+    }
+
+    fn run_phase<'a>(
+        &'a self,
+        _input: &'a JsonValue,
+        checkpoint: &'a JsonValue,
+        _wake: Option<&'a pcode_durable_engine::WakeReason>,
+        _ctx: &'a dyn pcode_extension::ExtensionTaskRuntime,
+    ) -> BoxFuture<'a, Result<pcode_extension::ExtensionTaskStep, ExtensionError>> {
+        let cp = checkpoint.clone();
+        Box::pin(async move {
+            Ok(pcode_extension::ExtensionTaskStep::Terminal {
+                outcome: TaskOutcome::Completed { result: cp },
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn extension_task_handler_migrate_upgrades_v1_task_to_v2_and_completes() {
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conv");
+
+        let tid = env
+            .harness
+            .session()
+            .commit(
+                pcode_durable_engine::CommitOptions::default(),
+                async move |tx| {
+                    tx.write(|w| {
+                        w.create_task(
+                            "ext.migratable.job",
+                            1,
+                            json!({ "job": "upgrade" }),
+                            json!({ "v": 1 }),
+                            &pcode_durable_engine::TaskCreateOptions {
+                                ownership: pcode_durable_engine::TaskOwnership::Conversation,
+                                conversation_id: cid,
+                                background: true,
+                                abandon_on_restart: false,
+                            },
+                        )
+                    })
+                },
+            )
+            .await
+            .expect("seed v1 task");
+
+        env.harness
+            .register_extension(Arc::new(TaskBundle {
+                name: "migratable",
+                version: 2,
+                tasks: vec![Arc::new(MigratingExtTask { version: 2 })],
+            }))
+            .expect("register v2 migrating task");
+
+        env.harness
+            .run_until_idle()
+            .await
+            .expect("run migrated task");
+
+        let task = all_tasks(&env.harness)
+            .await
+            .into_iter()
+            .find(|t| t.id == tid)
+            .expect("task exists");
+        let task_env = TaskEnvelopeData::from_record(&task).expect("decode env");
+        match task_env.state {
+            TaskEnvelopeState::Terminal {
+                outcome: TaskOutcome::Completed { result },
+            } => {
+                assert_eq!(
+                    result.get("migratedFrom").and_then(JsonValue::as_u64),
+                    Some(1)
+                );
+                assert_eq!(result.get("v").and_then(JsonValue::as_u64), Some(2));
+            }
+            other @ (TaskEnvelopeState::Pending { .. }
+            | TaskEnvelopeState::Running { .. }
+            | TaskEnvelopeState::Waiting { .. }
+            | TaskEnvelopeState::Sleeping { .. }
+            | TaskEnvelopeState::Completing { .. }
+            | TaskEnvelopeState::Terminal { .. }) => {
+                panic!("expected migrated task to complete, got {other:?}")
+            }
+        }
+        (env, cid)
+    })
+    .await;
+}
+
+struct OrderRecordingSection {
+    label: &'static str,
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl pcode_extension::PromptSectionHandler for OrderRecordingSection {
+    fn key(&self) -> &str {
+        self.label
+    }
+
+    fn render<'a>(
+        &'a self,
+        _input: &'a pcode_extension::PromptInput,
+    ) -> BoxFuture<'a, Option<String>> {
+        if let Ok(mut g) = self.log.lock() {
+            g.push(self.label);
+        }
+        let text = self.label.to_owned();
+        Box::pin(async move { Some(text) })
+    }
+}
+
+struct OrderBundle {
+    name: &'static str,
+    version: u32,
+    label: &'static str,
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl ExtensionBundle for OrderBundle {
+    fn metadata(&self) -> ExtensionMetadata {
+        ExtensionMetadata {
+            name: self.name.to_owned(),
+            version: self.version,
+        }
+    }
+
+    fn sections(&self) -> Vec<Arc<dyn pcode_extension::PromptSectionHandler>> {
+        vec![Arc::new(OrderRecordingSection {
+            label: self.label,
+            log: Arc::clone(&self.log),
+        })]
+    }
+}
+
+#[tokio::test]
+async fn extension_registry_preserves_installation_order_on_in_place_reload() {
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        env.harness
+            .register_extension(Arc::new(OrderBundle {
+                name: "z-first",
+                version: 1,
+                label: "sec-z-v1",
+                log: Arc::clone(&log),
+            }))
+            .expect("register z-first");
+        env.harness
+            .register_extension(Arc::new(OrderBundle {
+                name: "a-second",
+                version: 1,
+                label: "sec-a-v1",
+                log: Arc::clone(&log),
+            }))
+            .expect("register a-second");
+        env.harness
+            .reload_extension(Arc::new(OrderBundle {
+                name: "z-first",
+                version: 2,
+                label: "sec-z-v2",
+                log: Arc::clone(&log),
+            }))
+            .await
+            .expect("reload z-first in place");
+
+        env.provider.push_response(Ok(text_response("ordered")));
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conv");
+        let _ = env
+            .harness
+            .submit(
+                cid,
+                input_draft("hi", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
+            )
+            .await
+            .expect("submit");
+        env.harness.run_until_idle().await.expect("run until idle");
+
+        let recorded = log.lock().map_or_else(|_| Vec::new(), |g| g.clone());
+        assert_eq!(
+            recorded,
+            vec!["sec-z-v2", "sec-a-v1"],
+            "in-place reload of z-first must preserve installation order ahead of a-second"
+        );
+        (env, cid)
+    })
+    .await;
+}

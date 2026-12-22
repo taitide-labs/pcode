@@ -29,7 +29,7 @@ flowchart TB
 
 - **保留命名空间**：所有内置条目、文档、任务与信号键统一保留 `sys.` 前缀，外部扩展不得占用。
 - **纯领域隔离**：`harness/domain` 仅依赖纯契约与 `durable/core` 纯记录模型，严禁引入 `tokio`、`Session` 或外部 I/O（见 [ADR-0004](../../../docs/adr/0004-extract-durable-platform-engine.md)）。
-- **协议无关入口与传输解耦**：写命令、读查询与推送流切片通过 `endpoint.rs` 完成外部 DTO 到受约束领域类型的边界解析，不感知调用来自 `In-Proc`、`IPC` 或远程协议。
+- **固定切片目录约定与传输解耦**：简单切片采用单文件，复杂目录切片固定使用 `types.rs`、`workflow.rs`、`handler.rs`（子阶段下沉至 `handler/<phase>.rs`）；后续接入南北向传输协议时在各切片补建协议无关 `endpoint.rs`。
 - **窄出站端口与外置扩展**：切片在各自 `types.rs` 定义消费方最小 Outbound Port Trait；外部模型供应商与 `contracts/extension`（[ADR-0003](../../../docs/adr/0003-versioned-extension-contract.md)）的扩展注册表、`HookContext` ACL 统一收敛在 `harness/adapters/src/upstreams/`。
 
 ---
@@ -70,7 +70,7 @@ flowchart TB
 
 ### 4.2 扩展注册、配置继承与前缀缓存
 
-- **原地重载**：`ExtensionRegistry::install()` 原子校验单扩展内工具/段落键唯一、全局任务名唯一且不占用 `sys.`；通过后原地替换保持相对顺序并通知订阅者（即时唤醒挂起门禁与视图）；卸载重装追加末尾。
+- **原地重载**：`ExtensionRegistry::register()` 原子校验单扩展内工具/段落键唯一、全局任务名唯一且不占用 `sys.`；通过后原地替换保持安装相对顺序、自动注销旧版已移除的任务处理器并通知调度器唤醒挂起门禁；卸载重装追加末尾。
 - **一次性 `sys.agent` 复制**：代理配置持久化于会话文档 `sys.agent`（`Rewindable + AsOf`）。分叉会话通过 `AsOf` 原子复制父配置；新建 `task-owned` 子会话一次性复制 owner 任务所在会话存储的 `sys.agent`（后续变更不传播；`{ add, remove }` 基于宿主默认选集计算，工具创建子会话需基于父选集调整时应写入解析后的显式数组）；无 owner 顶层会话初始化为 `{}`。
 - **工具过滤与前缀缓存**：按 `callers` 解析出 `agent.tools` 与 `agent.callable`，`deferred` 工具留在 `agent.deferred` 等待 `model_tools` 或 `ToolControl::AddTools` 激活。系统提示段落按扩展序渲染，后装同名键原地覆写，`instructions` 恒在末尾。只要段落文本与剥离应用元数据后的模型工具声明无实质变化（仅顺序变化不算），**绝不追加新 `sys.system`**。若活跃上下文存在 `head` 且其后尚无 `sys.system`，`Prepare` 写入完整基线并 `ContextEdit::Omit` 活跃区间内更早的旧 `sys.system`。
 - **提供商关联**：每个新会话与分叉会话在 `sys.provider`（`Latest + Initial`）中生成独立 UUIDv7 `session_id`，供生成与压缩请求维持上游缓存亲和性。
@@ -90,7 +90,7 @@ flowchart TB
 | `on_run_end` | 运行结束提交发布后触发一次的纯观测回调，永不 `await`，进程内恰好一次、崩溃不重发 |
 | `before_compact` | 选定压缩切点后、摘要模型调用前运行，首个决策（`Decline` 或直接提供 `Summary`）生效 |
 
-统一故障出口 `on_report` 划分**内核与宿主核心故障**（`storage_failed`、`task_faulted`、`task_interrupted`、`migration_failed`、`task_outdated`、`host_error`）与**扩展及监听器错误**（`task_error`、`extension_error`、`listener_error`），归因 `task` 与 `extension`；`on_report` 自身抛错直接丢弃。
+统一故障出口通过 `HarnessHostOptions::on_report` 与 `Harness::report()` 暴露，归类**内核与宿主核心故障**（`storage_failed`、`task_faulted`、`task_interrupted`、`migration_failed`、`task_outdated`、`host_error`）与**扩展及监听器错误**（`task_error`、`extension_error`、`listener_error`），归因 `conversation_id`、`task_id` 与 `extension`。
 
 ---
 

@@ -1,12 +1,13 @@
 mod hook_ctx;
 
-use pcode_delta::JsonValue;
+use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
     BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskRecord, WakeReason,
 };
 use pcode_extension::{
-    ExtensionBundle, ExtensionError, ExtensionTaskHandler, ExtensionTaskStep, PromptSectionHandler,
-    ToolCaller, ToolExecutionContext, ToolHandler,
+    CompositeParkGuard, ExtensionBundle, ExtensionError, ExtensionTaskHandler, ExtensionTaskStep,
+    PromptSectionHandler, ToolCaller, ToolDescriptor, ToolExecutionContext, ToolExecutionOutput,
+    ToolHandler,
 };
 use pcode_harness_domain::RESERVED_SYS_PREFIX;
 use pcode_harness_public::{AgentState, HarnessSettings};
@@ -40,6 +41,19 @@ impl TaskHandler for ExtensionTaskAdapter {
     fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, SessionError> {
         self.inner
             .initial_checkpoint(input)
+            .map_err(|err| SessionError::InvalidTaskState {
+                detail: err.to_string(),
+            })
+    }
+
+    fn migrate(
+        &self,
+        input: JsonValue,
+        checkpoint: JsonValue,
+        from_version: u32,
+    ) -> Result<(JsonValue, JsonValue), SessionError> {
+        self.inner
+            .migrate(input, checkpoint, from_version)
             .map_err(|err| SessionError::InvalidTaskState {
                 detail: err.to_string(),
             })
@@ -133,9 +147,89 @@ impl TaskHandler for ExtensionTaskAdapter {
     }
 }
 
+struct GuardedInnerTool {
+    inner: Arc<dyn ToolHandler>,
+    guard: Arc<CompositeParkGuard>,
+}
+
+impl ToolHandler for GuardedInnerTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        arguments: &'a JsonObject,
+        ctx: &'a dyn ToolExecutionContext,
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
+        Box::pin(async move {
+            let output = self.inner.execute(arguments, ctx).await?;
+            Ok(self.guard.record_inner(output))
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        arguments: &'a JsonObject,
+        ctx: &'a dyn ToolExecutionContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
+        self.inner.cancel(arguments, ctx)
+    }
+
+    fn subject(&self, arguments: &JsonObject, output: Option<&str>) -> Option<JsonValue> {
+        self.inner.subject(arguments, output)
+    }
+}
+
+struct ParkGuardedTool {
+    bundle: Arc<dyn ExtensionBundle>,
+    inner: Arc<dyn ToolHandler>,
+    descriptor: ToolDescriptor,
+}
+
+impl ToolHandler for ParkGuardedTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        self.descriptor.clone()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        arguments: &'a JsonObject,
+        ctx: &'a dyn ToolExecutionContext,
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
+        Box::pin(async move {
+            let guard = Arc::new(CompositeParkGuard::new());
+            let guarded_inner: Arc<dyn ToolHandler> = Arc::new(GuardedInnerTool {
+                inner: Arc::clone(&self.inner),
+                guard: Arc::clone(&guard),
+            });
+            let wrapped = self.bundle.wrap_tool(guarded_inner);
+            let output = wrapped.execute(arguments, ctx).await?;
+            guard.validate_outer(output)
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        arguments: &'a JsonObject,
+        ctx: &'a dyn ToolExecutionContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
+        Box::pin(async move {
+            let wrapped = self.bundle.wrap_tool(Arc::clone(&self.inner));
+            wrapped.cancel(arguments, ctx).await
+        })
+    }
+
+    fn subject(&self, arguments: &JsonObject, output: Option<&str>) -> Option<JsonValue> {
+        let wrapped = self.bundle.wrap_tool(Arc::clone(&self.inner));
+        wrapped.subject(arguments, output)
+    }
+}
+
 #[derive(Default)]
 struct RegistryState {
     generation: u64,
+    bundle_order: Vec<String>,
     bundles: BTreeMap<String, Arc<dyn ExtensionBundle>>,
 }
 
@@ -233,6 +327,9 @@ impl ExtensionRegistry {
                 ExtensionError::execution(format!("extension registry lock poisoned: {err}"))
             })?;
             guard.generation = guard.generation.saturating_add(1);
+            if !guard.bundles.contains_key(&meta.name) {
+                guard.bundle_order.push(meta.name.clone());
+            }
             guard.bundles.insert(meta.name, bundle)
         };
         if let Some(old_bundle) = previous {
@@ -253,12 +350,17 @@ impl ExtensionRegistry {
     }
 
     pub fn unregister(&self, name: &str) {
-        if let Ok(mut guard) = self.inner.write() {
+        let removed = {
+            let Ok(mut guard) = self.inner.write() else {
+                return;
+            };
             guard.generation = guard.generation.saturating_add(1);
-            if let Some(removed) = guard.bundles.remove(name) {
-                for task_handler in removed.tasks() {
-                    self.task_registry.unregister(task_handler.kind());
-                }
+            guard.bundle_order.retain(|existing| existing != name);
+            guard.bundles.remove(name)
+        };
+        if let Some(removed_bundle) = removed {
+            for task_handler in removed_bundle.tasks() {
+                self.task_registry.unregister(task_handler.kind());
             }
         }
     }
@@ -279,7 +381,11 @@ impl ExtensionRegistry {
                     .iter()
                     .filter_map(|name| guard.bundles.get(name).cloned())
                     .collect(),
-                None => guard.bundles.values().cloned().collect(),
+                None => guard
+                    .bundle_order
+                    .iter()
+                    .filter_map(|name| guard.bundles.get(name).cloned())
+                    .collect(),
             };
             (guard.generation, selected)
         };
@@ -320,11 +426,18 @@ impl ExtensionRegistry {
             let mut valid = true;
             for bundle in &selected {
                 let candidate = bundle.wrap_tool(Arc::clone(&tool));
-                if candidate.descriptor().name != name {
+                let candidate_desc = candidate.descriptor();
+                if candidate_desc.name != name {
                     valid = false;
                     break;
                 }
-                tool = candidate;
+                if !Arc::ptr_eq(&candidate, &tool) {
+                    tool = Arc::new(ParkGuardedTool {
+                        bundle: Arc::clone(bundle),
+                        inner: tool,
+                        descriptor: candidate_desc,
+                    });
+                }
             }
             if valid {
                 wrapped_tools.insert(name, tool);
