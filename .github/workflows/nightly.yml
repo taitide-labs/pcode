@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [0, 1, 2, 3]
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
@@ -53,20 +53,24 @@ jobs:
         id: rustup
         background: true
         run: rustup -q install --profile minimal
-      - name: Install Linux desktop dependencies
-        id: linux-deps
-        background: true
-        run: |
-          sudo apt-get -qq update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq --no-install-recommends -y libgtk-4-dev
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: false
           cache_save: false
       - name: Wait for setup steps
         wait-all: true
-      - name: Install mutation testing tools
-        run: mise install -q --locked cargo-nextest "cargo:cargo-mutants"
+      - name: Install test runner
+        run: mise install -q --locked cargo-nextest
+      - name: Resolve cargo-mutants version
+        id: mutants-version
+        run: |
+          version=$(mise task info mutants --json | jq -r '.tools["cargo:cargo-mutants"] // empty')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-mutants@${{ steps.mutants-version.outputs.version }}
       - uses: $/.github/actions/cargo-cache
         with:
           cache: ci-checks
@@ -100,8 +104,11 @@ jobs:
           cargo mutants \
             "${pkg_args[@]}" \
             "${test_pkg_args[@]}" \
+            --in-place \
+            --sharding round-robin \
+            --timeout 30 \
+            --build-timeout 180 \
             --shard "${SHARD}/4" \
-            --annotations github \
             --no-times
       - name: Upload mutation results
         if: always()
@@ -119,6 +126,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
+      KANI_VERSION: "0.68.0"
     permissions:
       contents: read
     steps:
@@ -141,7 +149,7 @@ jobs:
             ~/.kani
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani-driver
-          key: kani-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+          key: kani-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Wait for setup steps
         wait-all: true
       - uses: $/.github/actions/cargo-cache
@@ -152,7 +160,7 @@ jobs:
         if: ${{ steps.kani-cache.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
       - name: Run Kani proofs
         run: |
