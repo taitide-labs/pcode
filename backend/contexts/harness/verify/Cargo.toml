@@ -1,0 +1,23 @@
+[package]
+name = "pcode-harness-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+pcode-backend-core.workspace = true
+pcode-delta.workspace = true
+pcode-harness-adapters.workspace = true
+pcode-harness-domain.workspace = true
+pcode-harness-features.workspace = true
+pcode-harness-session.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+stateright.workspace = true
+tokio.workspace = true

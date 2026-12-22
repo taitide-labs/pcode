@@ -8,11 +8,12 @@ display_skip_reasons = List()
 env {
   ["CARGO_TERM_PROGRESS_WHEN"] = "never"
   ["CARGO_TERM_QUIET"] = "true"
+  ["GITLEAKS_CONFIG"] = ".config/gitleaks.toml"
 }
 
 local cargo_manifests = List("Cargo.toml", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
 
-steps {
+local all_steps = new Mapping {
   ["autocorrect"] {
     profiles = List("docs")
     glob = List("**/*.md")
@@ -22,75 +23,78 @@ steps {
 
   ["rumdl"] = (Builtins.rumdl) {
     profiles = List("docs")
-    depends = "autocorrect"
+    depends = List("autocorrect")
   }
 
   ["mmdr"] {
-    profiles = List("docs", "!fmt")
-    depends = "rumdl"
+    profiles = List("docs", "!fix")
+    depends = List("rumdl")
     glob = List("**/*.md")
     check = "rc=0; for f in {{files}}; do if grep -q '```mermaid' \"$f\"; then mmdr -i \"$f\" --size --fastText >/dev/null || rc=1; fi; done; exit \"$rc\""
   }
 
   ["lychee"] {
-    profiles = List("docs", "!fmt")
-    depends = "rumdl"
+    profiles = List("docs", "!fix")
+    depends = List("rumdl")
     glob = List("**/*.md")
-    check = "lychee --config .config/lychee.toml --offline --no-progress {{files}}"
+    check = "lychee --config .config/lychee.toml --offline --no-progress --root-dir \"$(pwd)\" {{files}}"
   }
 
   ["typos"] = (Builtins.typos) {
-    profiles = List("docs", "!fmt")
-    depends = "rumdl"
+    profiles = List("docs", "!fix")
+    depends = List("rumdl")
     exclude = List("CHANGELOG.md")
+    check = "typos --config .config/typos.toml {{files}}"
+    fix = "typos --config .config/typos.toml -w {{files}}"
   }
 
   ["gitleaks"] = (Builtins.gitleaks) {
-    profiles = List("security", "!fmt")
+    profiles = List("security", "!fix")
   }
 
   ["zizmor"] {
-    profiles = List("security", "!fmt")
+    profiles = List("security", "!fix")
     glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/*.yml", ".github/actions/**/*.yaml")
     check = "zizmor --offline --quiet {{files}}"
   }
 
   ["arbitre"] = (Builtins.arbitre) {
-    profiles = List("security", "!fmt")
+    profiles = List("security", "!fix")
   }
 
   ["hk_validate"] = (Builtins.hk_validate) {
-    profiles = List("code", "!fmt")
-  }
-
-  ["cargo_fmt"] = (Builtins.cargo_fmt) {
-    profiles = List("code")
+    profiles = List("code", "!fix")
   }
 
   ["ast_grep"] {
-    profiles = List("code", "!fmt")
-    depends = "cargo_fmt"
+    profiles = List("code", "!fix")
     glob = List("**/*.rs")
     check = "ast-grep scan {{files}}"
   }
 
   ["ast_grep_rules"] {
-    profiles = List("code", "!fmt")
+    profiles = List("code", "!fix")
     glob = List("sgconfig.yml", "rules/**/*.yml")
     check = "ast-grep scan"
   }
 
+  ["cargo_shear"] {
+    profiles = List("code")
+    glob = cargo_manifests + List("**/*.rs")
+    check = "cargo shear"
+    fix = "cargo shear --fix"
+  }
+
   ["cargo_clippy"] {
-    profiles = List("code", "!fmt")
-    depends = "cargo_fmt"
+    profiles = List("code", "!fix")
     glob = cargo_manifests + List("**/*.rs", "clippy.toml")
-    check = "cargo clippy -q --workspace --all-targets --locked -- -D warnings"
+    check = "cargo clippy -q --workspace --all-targets --all-features --locked -- -D warnings"
     diagnostic_format = "rustc"
   }
 
   ["cargo_test"] {
-    profiles = List("code", "!fmt")
-    depends = "cargo_clippy"
+    profiles = List("code", "!fix")
+    depends = List("cargo_clippy")
     glob = cargo_manifests + List("**/*.rs")
     check = "cargo nextest run --workspace --locked --no-tests=pass --cargo-quiet --status-level=slow --final-status-level=slow --show-progress=none"
   }
@@ -101,7 +105,7 @@ steps {
 
   ["mise_lock"] {
     profiles = List("code")
-    depends = "mise"
+    depends = List("mise")
     glob = List("mise.toml", "mise.lock")
     check = "mise lock --check >/dev/null"
     fix = "mise lock -q >/dev/null"
@@ -110,6 +114,22 @@ steps {
 }
 
 hooks {
+  ["check"] {
+    steps = all_steps
+  }
+
+  ["fix"] {
+    fix = true
+    steps = all_steps
+  }
+
+  ["pre-commit"] {
+    fix = true
+    steps {
+      ["cargo_fmt"] = Builtins.cargo_fmt
+    }
+  }
+
   ["commit-msg"] {
     steps {
       ["conventional_commit"] = Builtins.check_conventional_commit
@@ -118,6 +138,7 @@ hooks {
 
   ["pre-push"] {
     steps {
+      ["cargo_fmt"] = Builtins.cargo_fmt
       ["cargo_deny"] {
         glob = cargo_manifests + List("deny.toml")
         check = "cargo deny --locked -L error check --hide-inclusion-graph"

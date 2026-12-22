@@ -1,0 +1,10 @@
+[files]
+extend-exclude = [
+  "**/tests.rs",
+  "**/tests/**",
+  "**/test/**",
+  "**/*.test.*",
+]
+
+[default.extend-words]
+arbitre = "arbitre"

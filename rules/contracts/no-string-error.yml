@@ -1,0 +1,12 @@
+id: contracts-no-string-error
+language: rust
+severity: error
+message: "纯协议契约层禁止返回 Result<_, String>；请使用结构化错误类型（如 ExtensionError、ContractError、DeltaError）"
+files:
+  - "contracts/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  kind: generic_type
+  regex: "^Result<.*,\\s*String>$"

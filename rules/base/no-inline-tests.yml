@@ -8,10 +8,13 @@ files:
   - "contracts/**/*.rs"
   - "e2e/**/*.rs"
 ignores:
-  - "**/tests.rs"
+  - "**/tests/*.rs"
   - "**/tests/**/*.rs"
   - "**/benches/**/*.rs"
-message: "严禁在业务源码内编写测试代码，必须在模块声明文件挂载 #[cfg(test)] mod tests; 并拆入独立测试文件"
+  - "apps/app/src/tests.rs"
+  - "backend/contexts/harness/verify/src/tests.rs"
+  - "backend/contexts/harness/verify/src/tests/**/*.rs"
+message: "严禁在业务源码内联编写测试代码：契约与验收测试统一放入 crate 根 tests/ 目录（与 src/ 同级），重验证套件放入 harness/verify"
 rule:
   any:
     - kind: attribute_item

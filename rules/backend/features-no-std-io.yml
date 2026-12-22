@@ -1,0 +1,19 @@
+id: backend-features-no-std-io
+language: rust
+severity: error
+message: "上下文业务切片层禁止直接调用标准库 I/O，请通过 Port Trait 或 Session 引擎执行外部效应"
+files:
+  - "backend/contexts/*/features/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: "\\bstd::(fs|net|process)\\b"
+    - kind: scoped_identifier
+      regex: "^std::(fs|net|process)::"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end

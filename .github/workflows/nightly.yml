@@ -1,0 +1,225 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Nightly
+
+on:
+  schedule:
+    - cron: "37 19 * * 6" # 周日 03:37 UTC+8
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Optional job scope to run (all, mutants, kani, security)
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - mutants
+          - kani
+          - security
+      mutants_package:
+        description: Optional single crate to mutate (defaults to contract & kernel crates)
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: Mutants (${{ matrix.shard }}/4)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'mutants' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: ci
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        id: rustup
+        background: true
+        run: rustup -q install --profile minimal
+      - name: Install Linux desktop dependencies
+        id: linux-deps
+        background: true
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq --no-install-recommends -y libgtk-4-dev
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: false
+          cache_save: false
+      - name: Wait for setup steps
+        wait-all: true
+      - name: Install mutation testing tools
+        run: mise install -q --locked cargo-nextest "cargo:cargo-mutants"
+      - uses: $/.github/actions/cargo-cache
+        with:
+          cache: ci-checks
+          save: "false"
+      - name: Run mutation tests
+        env:
+          INPUT_PACKAGE: ${{ inputs.mutants_package }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          pkg_args=()
+          if [ -n "$INPUT_PACKAGE" ]; then
+            pkg_args=(-p "$INPUT_PACKAGE")
+          else
+            while IFS= read -r pkg; do
+              pkg_args+=(-p "$pkg")
+            done < <(
+              cargo metadata --no-deps --format-version 1 \
+                | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/contexts/harness/(session|domain|features)/)")) | .name' \
+                | sort
+            )
+          fi
+          test_pkg_args=()
+          while IFS= read -r tpkg; do
+            test_pkg_args+=(--test-package "$tpkg")
+          done < <(
+            cargo metadata --no-deps --format-version 1 \
+              | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/contexts/harness/(session|domain|features|adapters|verify)/)")) | .name' \
+              | sort
+          )
+          cargo mutants \
+            "${pkg_args[@]}" \
+            "${test_pkg_args[@]}" \
+            --shard "${SHARD}/4" \
+            --annotations github \
+            --no-times
+      - name: Upload mutation results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: target/mutants/mutants.out
+          if-no-files-found: ignore
+
+  kani:
+    name: Kani Bounded Verification
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'kani' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        id: rustup
+        background: true
+        run: rustup -q install --profile minimal
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: false
+          cache_save: false
+      - name: Cache Kani verifier
+        id: kani-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani-driver
+          key: kani-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+      - name: Wait for setup steps
+        wait-all: true
+      - uses: $/.github/actions/cargo-cache
+        with:
+          cache: ci-checks
+          save: "false"
+      - name: Install Kani verifier
+        if: ${{ steps.kani-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run Kani proofs
+        run: |
+          set -euo pipefail
+          verify_pkg=$(
+            cargo metadata --no-deps --format-version 1 \
+              | jq -r '.packages[] | select(.manifest_path | test("/backend/contexts/harness/verify/")) | .name' \
+              | head -n 1
+          )
+          test -n "$verify_pkg"
+          cargo kani -p "$verify_pkg"
+
+  codeql:
+    name: CodeQL Deep Scan
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'security' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read # Read workflow run metadata for CodeQL
+      contents: read
+      security-events: write # Upload SARIF analysis results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        run: rustup -q install --profile minimal
+      - uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          languages: rust
+          build-mode: none
+          queries: security-and-quality
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+
+  cargo-deny:
+    name: Dependency Audit
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'security' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: false
+          cache_save: false
+      - name: Install audit tool
+        run: mise install -q --locked cargo-deny
+      - name: Audit dependencies
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: mise run audit
+
+  zizmor:
+    name: Workflow Security Audit
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'security' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write # Upload workflow audit SARIF
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2

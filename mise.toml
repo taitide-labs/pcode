@@ -7,6 +7,7 @@ task.quiet = true
 APP_NAME = "pcode"
 CARGO_TERM_PROGRESS_WHEN = "never"
 CARGO_TERM_QUIET = "true"
+GITLEAKS_CONFIG = ".config/gitleaks.toml"
 
 [tools]
 hk = "2.18.0"
@@ -20,22 +21,75 @@ shellcheck = "0.12.0"
 ast-grep = "0.51.4"
 cargo-deny = "0.22.3"
 cargo-nextest = "0.9.154"
-nsh = "0.10.0"
+nsh = "0.10.1"
+"github:Boshen/cargo-shear" = "1.14.1"
 "github:huacnlee/autocorrect" = "2.16.3"
 "github:huacnlee/cargo" = "0.103.0-3"
 "github:1jehuang/mermaid-rs-renderer" = "0.3.1"
 
+[tasks.fix]
+description = "Auto-fix docs, unused deps, and mise lock via hk (does not format Rust code)"
+run = "hk fix --all -q -n -p docs -p code -p fix"
+
 [tasks.fmt]
-description = "Auto-fix formatting via hk (autocorrect, rumdl, rustfmt, mise lock)"
-run = "hk fix --all -q -n -p docs -p code -p fmt"
+description = "Format Rust code via rustfmt"
+run = "cargo fmt --all"
 
 [tasks.check]
-description = "Run all hk checks (docs, security, ast-grep, clippy, nextest, mise)"
+description = "Run all hk checks (docs, security, ast-grep, cargo-shear, clippy, nextest, mise)"
 run = "hk check --all -q -n"
 
 [tasks.test]
 description = "Run tests via nextest; supports -p <crate>, <filter>, or -E <expr> (full suite is also in check)"
 run = "cargo nextest run --locked --no-tests=pass --cargo-quiet --status-level=slow --final-status-level=slow --show-progress=none"
+
+[tasks.mutants]
+description = "Run time-bounded mutation testing (defaults to diff vs origin/main; pass args like -p <crate> to target)"
+tools = { "cargo:cargo-mutants" = "27.1.0" }
+shell = "bash -euo pipefail -c"
+usage = 'arg "[args]" var=#true'
+run = """
+budget="${MUTANTS_BUDGET_SECS:-120}"
+args=(--iterate --timeout 15 --no-times)
+diff_file=""
+cleanup() {
+  if [ -n "$diff_file" ]; then
+    rm -f "$diff_file"
+  fi
+}
+trap cleanup EXIT
+if [ -n "${usage_args:-}" ]; then
+  eval "user_args=(${usage_args})"
+  args+=("${user_args[@]}")
+else
+  base="origin/main"
+  if ! git rev-parse --verify -q "$base" >/dev/null; then
+    base="HEAD~1"
+  fi
+  diff_file="$(mktemp)"
+  git diff "$base" -- '*.rs' > "$diff_file"
+  if [ ! -s "$diff_file" ]; then
+    echo "no Rust diff against $base; pass -p <crate> to run targeted mutants"
+    exit 0
+  fi
+  args+=(--in-diff "$diff_file")
+fi
+cargo mutants "${args[@]}" &
+pid=$!
+(
+  sleep "$budget"
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "mutants time budget (${budget}s) reached; stopping cleanly (partial results in target/mutants/mutants.out)" >&2
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+) &
+watchdog=$!
+rc=0
+wait "$pid" || rc=$?
+kill "$watchdog" 2>/dev/null || true
+wait "$watchdog" 2>/dev/null || true
+exit "$rc"
+"""
 
 [tasks.audit]
 description = "Audit dependencies and licenses via cargo-deny (in pre-push hook, not in check)"

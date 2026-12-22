@@ -1,0 +1,14 @@
+id: no-comments
+language: rust
+severity: error
+message: "禁止在 Rust 源码中编写任何注释（含 //、///、//!、/* */），请通过类型、命名与设计文档表达意图，Lint 豁免使用 #[expect(..., reason = \"...\")]"
+files:
+  - "apps/**/*.rs"
+  - "backend/**/*.rs"
+  - "client/**/*.rs"
+  - "contracts/**/*.rs"
+  - "e2e/**/*.rs"
+rule:
+  any:
+    - kind: line_comment
+    - kind: block_comment

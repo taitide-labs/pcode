@@ -1,7 +1,7 @@
 id: domain-no-std-io
 language: rust
 severity: error
-message: "领域内核 (domain) 禁止调用标准库 I/O (std::fs / std::net / std::process)，请通过 Outbound Port 注入能力"
+message: "领域内核禁止调用标准库 I/O，请通过 Outbound Port 注入能力"
 files:
   - "backend/contexts/*/domain/**/*.rs"
 ignores:

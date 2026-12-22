@@ -1,0 +1,19 @@
+id: no-poison-into-inner
+language: rust
+severity: error
+message: "禁止通过 PoisonError::into_inner 强取已中毒锁的内部状态；请将锁中毒按致命错误处理或重设计同步边界"
+files:
+  - "apps/**/*.rs"
+  - "backend/**/*.rs"
+  - "client/**/*.rs"
+  - "contracts/**/*.rs"
+  - "e2e/**/*.rs"
+rule:
+  any:
+    - pattern: PoisonError::into_inner
+    - pattern: $ERR.into_inner()
+      inside:
+        kind: closure_expression
+        inside:
+          kind: call_expression
+          regex: "\\.(unwrap_or_else|map_err)\\("

@@ -7,3 +7,8 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+pcode-delta.workspace = true
+serde.workspace = true
+thiserror.workspace = true

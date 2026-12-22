@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
   "contracts/core",
+  "contracts/delta",
+  "contracts/extension",
   "client/sdk/port",
   "client/sdk/transports",
   "client/sdk/fakes",
@@ -11,9 +13,16 @@ members = [
   "client/ui/pages",
   "backend/platform/core",
   "backend/platform/infra",
+  "backend/contexts/harness/session",
+  "backend/contexts/harness/public",
+  "backend/contexts/harness/domain",
+  "backend/contexts/harness/features",
+  "backend/contexts/harness/adapters",
+  "backend/contexts/harness/verify",
   "backend/runtime",
   "backend/transports",
   "apps/app",
+  "e2e/extension-contract",
 ]
 
 [workspace.package]
@@ -23,19 +32,52 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-nsh-base = { version = "0.10.0", default-features = false }
-nsh-core = { version = "0.10.0", default-features = false, features = ["updater"] }
-nsh-engine = { version = "0.10.0", default-features = false }
-nsh-platform-linux = { version = "0.10.0", default-features = false, features = ["svg", "net"] }
-nsh-platform-macos = { version = "0.10.0", default-features = false, features = ["svg"] }
-nsh-platform-windows = { version = "0.10.0", default-features = false, features = ["svg", "net"] }
-nsh-testing = { version = "0.10.0", default-features = false }
+nsh-base = { version = "0.10.1", default-features = false }
+nsh-core = { version = "0.10.1", default-features = false, features = ["updater"] }
+nsh-engine = { version = "0.10.1", default-features = false }
+nsh-platform-linux = { version = "0.10.1", default-features = false, features = ["svg", "net"] }
+nsh-platform-macos = { version = "0.10.1", default-features = false, features = ["svg"] }
+nsh-platform-windows = { version = "0.10.1", default-features = false, features = ["svg", "net"] }
+nsh-testing = { version = "0.10.1", default-features = false }
+insta = { version = "1.49.0", default-features = false, features = ["json"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+pcode-backend-core = { path = "backend/platform/core", default-features = false }
+pcode-backend-infra = { path = "backend/platform/infra", default-features = false }
+pcode-contracts-core = { path = "contracts/core", default-features = false }
+pcode-delta = { path = "contracts/delta", default-features = false }
+pcode-extension = { path = "contracts/extension", default-features = false }
+pcode-harness-adapters = { path = "backend/contexts/harness/adapters", default-features = false }
+pcode-harness-domain = { path = "backend/contexts/harness/domain", default-features = false }
+pcode-harness-features = { path = "backend/contexts/harness/features", default-features = false }
+pcode-harness-public = { path = "backend/contexts/harness/public", default-features = false }
+pcode-harness-session = { path = "backend/contexts/harness/session", default-features = false }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+stateright = { version = "0.31.0", default-features = false }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "time", "macros"] }
 
 [workspace.lints.rust]
+rust_2018_idioms = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
 let_underscore_drop = "deny"
+missing_debug_implementations = "deny"
+redundant_imports = "deny"
+unused_qualifications = "deny"
+unreachable_pub = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+similar_names = "allow"
+
 allow_attributes = "forbid"
 allow_attributes_without_reason = "forbid"
 
@@ -57,14 +99,37 @@ indexing_slicing = "deny"
 wildcard_enum_match_arm = "deny"
 large_futures = "deny"
 
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_lossless = "deny"
+cast_possible_wrap = "deny"
+cast_precision_loss = "deny"
+ptr_as_ptr = "deny"
+fn_to_numeric_cast_any = "deny"
+
+rc_buffer = "deny"
+string_add = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
+mem_forget = "deny"
+lossy_float_literal = "deny"
+try_err = "deny"
+verbose_file_reads = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+redundant_clone = "deny"
+missing_assert_message = "deny"
+map_err_ignore = "deny"
+
 cognitive_complexity = "deny"
 too_many_lines = "deny"
 needless_pass_by_value = "deny"
 cloned_instead_of_copied = "deny"
 clone_on_ref_ptr = "deny"
 mod_module_files = "forbid"
-tests_outside_test_module = "forbid"
 inline_modules = "deny"
+ignore_without_reason = "deny"
 
 [profile.dev]
 debug = "line-tables-only"

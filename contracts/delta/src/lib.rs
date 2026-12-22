@@ -1,0 +1,26 @@
+mod apply;
+mod diff;
+mod error;
+mod op;
+mod path;
+mod pending;
+mod tracker;
+mod wire;
+
+pub use apply::{apply, apply_immutable, apply_immutable_batches};
+pub use diff::{diff_revisions, overlap};
+pub use error::DeltaError;
+pub use op::{Op, Permutation, is_base, is_replace, op_at};
+pub use path::{NonEmptyPath, Path, RESERVED_SEGMENTS, Segment};
+pub use pending::{MAX_PENDING_OPS, PendingOps, PendingTake};
+pub use tracker::{Change, Prepared, Tracker, track};
+pub use wire::{Decoder, Encoder, PathRef, WireOp};
+
+pub type JsonValue = serde_json::Value;
+
+pub type JsonObject = serde_json::Map<String, JsonValue>;
+
+#[must_use]
+pub fn is_primitive(value: &JsonValue) -> bool {
+    !value.is_object() && !value.is_array()
+}

@@ -1,0 +1,23 @@
+[package]
+name = "pcode-harness-features"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pcode-delta.workspace = true
+pcode-extension.workspace = true
+pcode-harness-domain.workspace = true
+pcode-harness-public.workspace = true
+pcode-harness-session.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pcode-backend-core.workspace = true
+tokio.workspace = true

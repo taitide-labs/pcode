@@ -114,6 +114,11 @@ checksum_source = "mise-versions"
 url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.tar.gz"
 url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/882050556"
 
+[[tools."cargo:cargo-mutants"]]
+version = "27.1.0"
+backend = "cargo:cargo-mutants"
+specifiers = ["27.1.0"]
+
 [[tools."github:1jehuang/mermaid-rs-renderer"]]
 version = "0.3.1"
 backend = "github:1jehuang/mermaid-rs-renderer"
@@ -142,6 +147,35 @@ checksum = "sha256:11df20c6a2b22c6dad95a8f0176c5530d4dc9de36ef289653ee9fea13027b
 checksum_source = "mise-versions"
 url = "https://github.com/1jehuang/mermaid-rs-renderer/releases/download/v0.3.1/mmdr-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/1jehuang/mermaid-rs-renderer/releases/assets/468273294"
+
+[[tools."github:Boshen/cargo-shear"]]
+version = "1.14.1"
+backend = "github:Boshen/cargo-shear"
+specifiers = ["1.14.1"]
+
+[tools."github:Boshen/cargo-shear"."platforms.linux-arm64"]
+checksum = "sha256:51da26427a4b0a488440a3d3627cad2337c2f1b527971afa5f6d53c76558be27"
+url = "https://github.com/Boshen/cargo-shear/releases/download/v1.14.1/cargo-shear-aarch64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/Boshen/cargo-shear/releases/assets/742156819"
+provenance = "github-attestations"
+
+[tools."github:Boshen/cargo-shear"."platforms.linux-x64"]
+checksum = "sha256:282df08ba38e7fb2156d4e40bfd70bb9269c9c0563431d7865594ffcd422bb91"
+url = "https://github.com/Boshen/cargo-shear/releases/download/v1.14.1/cargo-shear-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/Boshen/cargo-shear/releases/assets/742156885"
+provenance = "github-attestations"
+
+[tools."github:Boshen/cargo-shear"."platforms.macos-arm64"]
+checksum = "sha256:925a8e005a4966ce1e3f63d70743dbc68dd16e3369eea9aa91cfcb3ba61727cf"
+url = "https://github.com/Boshen/cargo-shear/releases/download/v1.14.1/cargo-shear-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/Boshen/cargo-shear/releases/assets/742156822"
+provenance = "github-attestations"
+
+[tools."github:Boshen/cargo-shear"."platforms.windows-x64"]
+checksum = "sha256:439a3c203c177b06c538e13cfb7260972738b9e9e8dc6433d4ace416cf40eb36"
+url = "https://github.com/Boshen/cargo-shear/releases/download/v1.14.1/cargo-shear-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/Boshen/cargo-shear/releases/assets/742156865"
+provenance = "github-attestations"
 
 [[tools."github:huacnlee/autocorrect"]]
 version = "2.16.3"
@@ -289,33 +323,33 @@ url = "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/ly
 url_api = "https://api.github.com/repos/lycheeverse/lychee/releases/assets/409959491"
 
 [[tools.nsh]]
-version = "0.10.0"
+version = "0.10.1"
 backend = "github:longbridge/nsh"
-specifiers = ["0.10.0"]
+specifiers = ["0.10.1"]
 
 [tools.nsh."platforms.linux-arm64"]
-checksum = "sha256:0643a527b37af73b76e7ca6bd15b98c90bbebc010be6221e6d6731ef1c556025"
+checksum = "sha256:5930aa77a4ad1d809f06dabf4dafd65f474e6ac0e751d51923c14e68a4e3acbf"
 checksum_source = "mise-versions"
-url = "https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/longbridge/nsh/releases/assets/890025030"
+url = "https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/longbridge/nsh/releases/assets/900669734"
 
 [tools.nsh."platforms.linux-x64"]
-checksum = "sha256:e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01"
+checksum = "sha256:2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"
 checksum_source = "mise-versions"
-url = "https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-linux-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/longbridge/nsh/releases/assets/890025028"
+url = "https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/longbridge/nsh/releases/assets/900669731"
 
 [tools.nsh."platforms.macos-arm64"]
-checksum = "sha256:023f7b2d5c6fa2cc8d4bfe7e65810424234bdd0b3eb4f2f7d0f4dfec96026301"
+checksum = "sha256:cc5d47a2b914517ccf87d1077562daf8c4f1849ae2bd5a885290642f1aa50678"
 checksum_source = "mise-versions"
-url = "https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-macos-arm64.tar.gz"
-url_api = "https://api.github.com/repos/longbridge/nsh/releases/assets/890025047"
+url = "https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-macos-arm64.tar.gz"
+url_api = "https://api.github.com/repos/longbridge/nsh/releases/assets/900669717"
 
 [tools.nsh."platforms.windows-x64"]
-checksum = "sha256:2afa06c3d2514c062a7b02d7acec1a3ff6bdd8a3187b9dc40cc804e23681c8d2"
+checksum = "sha256:85f8fd4be215834b92863a0fe882bab6fd4a35873017730331e6d3f253d0b896"
 checksum_source = "mise-versions"
-url = "https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-windows-x86_64.zip"
-url_api = "https://api.github.com/repos/longbridge/nsh/releases/assets/890025032"
+url = "https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-windows-x86_64.zip"
+url_api = "https://api.github.com/repos/longbridge/nsh/releases/assets/900669693"
 
 [[tools.rumdl]]
 version = "0.4.2"

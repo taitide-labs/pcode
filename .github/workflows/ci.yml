@@ -41,7 +41,7 @@ jobs:
             docs:
               - '**/*.md'
               - 'docs/**'
-              - '.typos.toml'
+              - '.config/typos.toml'
               - '.config/rumdl.toml'
               - '.config/lychee.toml'
               - '.config/autocorrectrc'
@@ -51,7 +51,8 @@ jobs:
               - '!docs/**'
               - '!LICENSE'
               - '!deny.toml'
-              - '!.typos.toml'
+              - '!.config/gitleaks.toml'
+              - '!.config/typos.toml'
               - '!.config/rumdl.toml'
               - '!.config/lychee.toml'
               - '!.config/autocorrectrc'
@@ -60,7 +61,7 @@ jobs:
               - '!.github/ISSUE_TEMPLATE/**'
               - '!.github/codeql/**'
               - '!.github/workflows/pr-title.yml'
-              - '!.github/workflows/security.yml'
+              - '!.github/workflows/nightly.yml'
               - '!.github/workflows/release.yml'
             deps:
               - '**/Cargo.toml'
@@ -98,6 +99,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: ci
     permissions:
       contents: read
     steps:
@@ -125,7 +127,9 @@ jobs:
           cache: ci-checks
           save: "false"
       - name: Run code checks
-        run: hk check --all -q -n -p code --github-annotations
+        run: |
+          hk check --all -q -n -p code --github-annotations
+          cargo fmt --all --check
 
   security:
     name: Security
@@ -155,7 +159,7 @@ jobs:
           else
             opts="-n 1"
           fi
-          gitleaks git --no-banner --log-level warn --redact --log-opts="$opts" .
+          gitleaks git --config .config/gitleaks.toml --no-banner --log-level warn --redact --log-opts="$opts" .
       - name: Audit dependencies
         if: ${{ needs.plan.outputs.deps == 'true' }}
         env:

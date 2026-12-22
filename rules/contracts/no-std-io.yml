@@ -1,7 +1,7 @@
 id: contracts-no-std-io
 language: rust
 severity: error
-message: "跨端契约层 (contracts) 禁止调用标准库 I/O (std::fs / std::net / std::process)，请保持纯契约定义"
+message: "跨端契约层禁止调用标准库 I/O，请保持纯契约定义"
 files:
   - "contracts/**/*.rs"
 ignores:
