@@ -10,8 +10,8 @@ pub async fn configure_agent(
     patch: AgentPatch,
 ) -> Result<(), HarnessError> {
     session
-        .commit(CommitOptions::default(), async move |tx| {
-            let Some(_conv) = tx.conversation(conversation_id).await? else {
+        .commit(CommitOptions::default(), move |tx| {
+            let Some(_conv) = tx.conversation(conversation_id)? else {
                 return Err(SessionError::ConversationNotFound {
                     id: conversation_id,
                 });
@@ -33,8 +33,8 @@ pub async fn set_agent_state(
     agent: AgentState,
 ) -> Result<(), HarnessError> {
     session
-        .commit(CommitOptions::default(), async move |tx| {
-            let Some(_conv) = tx.conversation(conversation_id).await? else {
+        .commit(CommitOptions::default(), move |tx| {
+            let Some(_conv) = tx.conversation(conversation_id)? else {
                 return Err(SessionError::ConversationNotFound {
                     id: conversation_id,
                 });

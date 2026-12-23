@@ -1,6 +1,5 @@
 mod abort;
-mod driver;
-mod invoke;
+mod core;
 mod reconcile;
 mod wake;
 
@@ -10,18 +9,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use pcode_backend_core::WatchCancelHandle;
 use pcode_delta::JsonValue;
 use pcode_durable_core::{
-    AbortScope, ConversationId, ConversationRecord, SessionError, SignalDeliveryResult, SignalSpec,
+    AbortScope, ActiveTaskGraph, ConversationId, SessionError, SignalDeliveryResult, SignalSpec,
     StorageError, StorageWrite, TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome,
-    TaskRecord, TaskStatus, Wake, compute_wake, evaluate_sleep_wakeup, evaluate_wait_wakeup,
-    has_live_ordinary_owned_work,
+    TaskRecord, TaskStatus, Wake,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::{CommitOptions, CommitPublication, Session, TaskRegistry, WatchEnd, WriteTx};
 
-use self::driver::LiveMirror;
-use self::reconcile::{ResolvedHandler, needs_graph_reconcile, resolve_handler_for_task};
+pub(crate) use self::reconcile::drain_completing_ancestors;
+use self::reconcile::{ResolvedHandler, resolve_handler_for_task};
 use self::wake::WakeNotifier;
 
 pub type OnWakeFn = Arc<dyn Fn(Wake) + Send + Sync>;
@@ -35,6 +33,10 @@ pub type TerminalCleanupFn = Arc<
 pub type AbandonExemptFn =
     Arc<dyn Fn(&TaskRecord, &BTreeMap<TaskId, TaskRecord>) -> bool + Send + Sync>;
 
+pub type TaskFaultedFn = Arc<dyn Fn(&TaskRecord, &TaskOutcome) + Send + Sync>;
+
+const DEFAULT_MAX_CONCURRENCY: usize = 64;
+
 #[derive(Clone)]
 pub struct SchedulerOptions {
     pub restart_limit: Option<u32>,
@@ -42,6 +44,8 @@ pub struct SchedulerOptions {
     pub on_wake: Option<OnWakeFn>,
     pub on_terminal_cleanup: Option<TerminalCleanupFn>,
     pub is_abandon_exempt: Option<AbandonExemptFn>,
+    pub on_task_faulted: Option<TaskFaultedFn>,
+    pub max_concurrency: usize,
 }
 
 impl Default for SchedulerOptions {
@@ -52,6 +56,8 @@ impl Default for SchedulerOptions {
             on_wake: None,
             on_terminal_cleanup: None,
             is_abandon_exempt: None,
+            on_task_faulted: None,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
         }
     }
 }
@@ -66,6 +72,7 @@ impl std::fmt::Debug for SchedulerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SchedulerOptions")
             .field("restart_limit", &self.restart_limit)
+            .field("max_concurrency", &self.max_concurrency)
             .finish_non_exhaustive()
     }
 }
@@ -99,7 +106,7 @@ struct SchedulerState {
     in_flight: BTreeMap<TaskId, InFlightInvocation>,
     open_watermark_task_id: Option<TaskId>,
     abandon_candidates: BTreeSet<TaskId>,
-    mirror: LiveMirror,
+    graph: Option<ActiveTaskGraph>,
 }
 
 pub(super) struct SchedulerInner {
@@ -219,37 +226,53 @@ impl SchedulerInner {
         }
     }
 
-    pub(super) fn install_mirror(
-        &self,
-        tasks: Vec<TaskRecord>,
-        conversations: Vec<ConversationRecord>,
-    ) {
+    pub(super) fn install_graph(&self, graph: ActiveTaskGraph) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.mirror.reset(tasks, conversations);
+            guard.graph = Some(graph);
         }
     }
 
-    pub(super) fn apply_publication_to_mirror(&self, publication: CommitPublication) {
+    pub(super) fn apply_publication_to_graph(&self, publication: CommitPublication) {
         let abort_marked = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
-            guard.mirror.apply_publication(publication)
+            let Some(graph) = guard.graph.as_mut() else {
+                return;
+            };
+            let mut marked = Vec::new();
+            for write in publication.writes {
+                match write {
+                    StorageWrite::Conversation { value } => {
+                        graph.upsert_conversation(value);
+                    }
+                    StorageWrite::Task { value } => {
+                        if value.abort_requested {
+                            marked.push(value.id);
+                        }
+                        graph.upsert_task(value);
+                    }
+                    StorageWrite::Entry { .. }
+                    | StorageWrite::Submission { .. }
+                    | StorageWrite::DocumentCreate { .. }
+                    | StorageWrite::DocumentCopy { .. }
+                    | StorageWrite::DocumentChange { .. }
+                    | StorageWrite::DocumentRetire { .. } => {}
+                }
+            }
+            marked
         };
         if !abort_marked.is_empty() {
             self.cancel_in_flight_normal(&abort_marked);
         }
     }
 
-    pub(super) fn snapshot_mirror_for_pass(
-        &self,
-    ) -> (Vec<TaskRecord>, Vec<ConversationRecord>, BTreeSet<TaskId>) {
+    pub(super) fn snapshot_graph_for_pass(&self) -> (ActiveTaskGraph, BTreeSet<TaskId>) {
         let Ok(guard) = self.state.lock() else {
-            return (Vec::new(), Vec::new(), BTreeSet::new());
+            return (ActiveTaskGraph::default(), BTreeSet::new());
         };
         (
-            guard.mirror.tasks.values().cloned().collect(),
-            guard.mirror.conversations.values().cloned().collect(),
+            guard.graph.clone().unwrap_or_default(),
             guard.in_flight.keys().copied().collect(),
         )
     }
@@ -257,7 +280,7 @@ impl SchedulerInner {
     pub(super) fn clear_driver_state(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.in_flight.clear();
-            guard.mirror.clear();
+            guard.graph = None;
             if guard.lifecycle == SchedulerLifecycle::Running {
                 guard.lifecycle = SchedulerLifecycle::Paused;
             }
@@ -276,14 +299,14 @@ impl SchedulerInner {
         Some((candidates, guard.open_watermark_task_id))
     }
 
-    fn compute_blocked_set(&self, tasks: &[TaskRecord]) -> BTreeSet<TaskId> {
+    fn compute_blocked_set(&self, graph: &ActiveTaskGraph) -> BTreeSet<TaskId> {
         let mut blocked = BTreeSet::new();
-        for task in tasks {
+        for task in graph.active_tasks() {
             if matches!(task.status, TaskStatus::Completing | TaskStatus::Terminal) {
                 continue;
             }
             if matches!(
-                resolve_handler_for_task(&self.registry, task),
+                resolve_handler_for_task(&self.registry, &task),
                 ResolvedHandler::Blocked(_)
             ) {
                 blocked.insert(task.id);
@@ -299,45 +322,22 @@ impl SchedulerInner {
                 at: None,
             });
         }
-        let (mirror_snapshot, abandon_pending, has_in_flight) = {
+        let (graph_snapshot, abandon_pending, has_in_flight) = {
             let guard = self.lock_state()?;
-            let snapshot = if guard.mirror.active {
-                Some((
-                    guard.mirror.tasks.values().cloned().collect::<Vec<_>>(),
-                    guard
-                        .mirror
-                        .conversations
-                        .values()
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                ))
-            } else {
-                None
-            };
             (
-                snapshot,
+                guard.graph.clone(),
                 !guard.abandon_candidates.is_empty(),
                 !guard.in_flight.is_empty(),
             )
         };
-        let (tasks, convs) = match mirror_snapshot {
-            Some(pair) => pair,
-            None => (
-                self.session.scan_all_tasks().await?,
-                self.session.scan_all_conversations().await?,
-            ),
+        let graph = match graph_snapshot {
+            Some(g) => g,
+            None => self.session.snapshot_active_graph().await?,
         };
-        let blocked = self.compute_blocked_set(&tasks);
+        let blocked = self.compute_blocked_set(&graph);
         let now_ms = self.session.clock().now_ms();
-        let reconcile_pending =
-            abandon_pending || has_in_flight || needs_graph_reconcile(&tasks, &convs);
-        Ok(compute_wake(
-            &tasks,
-            &convs,
-            &blocked,
-            now_ms,
-            reconcile_pending,
-        ))
+        let reconcile_pending = abandon_pending || has_in_flight || graph.needs_reconcile();
+        Ok(graph.compute_wake(&blocked, now_ms, reconcile_pending))
     }
 
     pub(super) async fn emit_wake_update(&self) -> Result<Wake, SessionError> {
@@ -401,7 +401,7 @@ impl TaskScheduler {
                     in_flight: BTreeMap::new(),
                     open_watermark_task_id: None,
                     abandon_candidates: BTreeSet::new(),
-                    mirror: LiveMirror::default(),
+                    graph: None,
                 }),
                 driver_wake: Arc::new(Notify::new()),
                 in_flight_notify: Arc::new(Notify::new()),
@@ -469,7 +469,7 @@ impl TaskScheduler {
         }
         guard.lifecycle = SchedulerLifecycle::Running;
         let runner = Arc::clone(&self.inner);
-        guard.driver_handle = Some(tokio::spawn(driver::run_driver(runner)));
+        guard.driver_handle = Some(tokio::spawn(core::run_driver(runner)));
         drop(guard);
         self.inner.driver_wake.notify_one();
         Ok(())
@@ -485,97 +485,6 @@ impl TaskScheduler {
             self.inner.cancel_in_flight_normal(&cascaded);
         }
         Ok(reconciled)
-    }
-
-    async fn step_abandon_pass(&self) -> Result<bool, SessionError> {
-        let Some((candidates, watermark)) = self.inner.take_abandon_candidates() else {
-            return Ok(false);
-        };
-        let (changed, marked) = reconcile::mark_abandon_on_restart_tasks(
-            &self.inner.session,
-            candidates,
-            watermark,
-            self.inner.options.is_abandon_exempt.clone(),
-        )
-        .await?;
-        if !marked.is_empty() {
-            self.inner.cancel_in_flight_normal(&marked);
-        }
-        if !changed {
-            return Ok(false);
-        }
-        let _reconciled = self.run_reconcile_and_cancel().await?;
-        let _wake = self.inner.emit_wake_update().await?;
-        Ok(true)
-    }
-
-    async fn step_first_ready_abort(
-        &self,
-        tasks: &[TaskRecord],
-        convs: &[ConversationRecord],
-    ) -> Result<bool, SessionError> {
-        for task in tasks {
-            if matches!(task.status, TaskStatus::Completing | TaskStatus::Terminal)
-                || !task.abort_requested
-                || has_live_ordinary_owned_work(task.id, tasks, convs)
-            {
-                continue;
-            }
-            let progressed = invoke::run_abort_invocation(&self.inner, task).await?;
-            if progressed {
-                let _reconciled = self.run_reconcile_and_cancel().await?;
-                let _wake = self.inner.emit_wake_update().await?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    async fn step_first_ready_normal(
-        &self,
-        tasks: &[TaskRecord],
-        now_ms: u64,
-    ) -> Result<bool, SessionError> {
-        for task in tasks {
-            if matches!(
-                task.status,
-                TaskStatus::Running | TaskStatus::Completing | TaskStatus::Terminal
-            ) || task.abort_requested
-            {
-                continue;
-            }
-            let Ok(env) = TaskEnvelopeData::from_record(task) else {
-                continue;
-            };
-            let (wake_override, sleep_wakeup) = match &env.state {
-                TaskEnvelopeState::Pending { wake, .. } => (wake.clone(), None),
-                TaskEnvelopeState::Sleeping { .. } => {
-                    let Some(sw) = evaluate_sleep_wakeup(&env, now_ms) else {
-                        continue;
-                    };
-                    (Some(sw.reason.clone()), Some(sw))
-                }
-                TaskEnvelopeState::Waiting { on, policy, .. } => {
-                    let Some(wr) = evaluate_wait_wakeup(on, *policy, tasks) else {
-                        continue;
-                    };
-                    (Some(wr), None)
-                }
-                TaskEnvelopeState::Running { .. }
-                | TaskEnvelopeState::Completing { .. }
-                | TaskEnvelopeState::Terminal { .. } => continue,
-            };
-
-            let progressed =
-                invoke::run_normal_invocation(&self.inner, task, wake_override, sleep_wakeup)
-                    .await?;
-            if progressed {
-                let _reconciled = self.run_reconcile_and_cancel().await?;
-                let _wake = self.inner.emit_wake_update().await?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     pub async fn step_once(&self) -> Result<bool, SessionError> {
@@ -601,27 +510,25 @@ impl TaskScheduler {
         }
         let _step_guard = StepGuard { inner: &self.inner };
 
-        if self.step_abandon_pass().await? {
-            return Ok(true);
+        let graph = self.inner.session.snapshot_active_graph().await?;
+        let in_flight = BTreeSet::new();
+        match core::step_up_to(&self.inner, &graph, &in_flight, 1, false).await? {
+            core::StepBatch::ProgressedOnly => {
+                let _reconciled = self.run_reconcile_and_cancel().await?;
+                let _wake = self.inner.emit_wake_update().await?;
+                Ok(true)
+            }
+            core::StepBatch::Reserved(reserved) => {
+                core::execute_single_step_invocations(&self.inner, reserved).await;
+                let _reconciled = self.run_reconcile_and_cancel().await?;
+                let _wake = self.inner.emit_wake_update().await?;
+                Ok(true)
+            }
+            core::StepBatch::Idle => {
+                let _wake = self.inner.emit_wake_update().await?;
+                Ok(false)
+            }
         }
-        if self.run_reconcile_and_cancel().await? {
-            let _wake = self.inner.emit_wake_update().await?;
-            return Ok(true);
-        }
-
-        let tasks = self.inner.session.scan_all_tasks().await?;
-        let convs = self.inner.session.scan_all_conversations().await?;
-        if self.step_first_ready_abort(&tasks, &convs).await? {
-            return Ok(true);
-        }
-
-        let now_ms = self.inner.session.clock().now_ms();
-        if self.step_first_ready_normal(&tasks, now_ms).await? {
-            return Ok(true);
-        }
-
-        let _wake = self.inner.emit_wake_update().await?;
-        Ok(false)
     }
 
     pub async fn run_until_idle(&self) -> Result<(), SessionError> {
@@ -645,8 +552,8 @@ impl TaskScheduler {
         let result = self
             .inner
             .session
-            .commit(CommitOptions::default(), async move |tx| {
-                let _prefetched = tx.task(task_id).await?;
+            .commit(CommitOptions::default(), move |tx| {
+                let _prefetched = tx.task(task_id)?;
                 tx.write(move |w| w.deliver_signal(task_id, &spec_owned, &key_owned, value, now_ms))
             })
             .await?;
@@ -741,7 +648,7 @@ impl TaskScheduler {
         let woken = self
             .inner
             .session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(move |w| {
                     let tasks = w.collect_candidate_tasks()?;
                     let mut count = 0usize;
@@ -805,7 +712,7 @@ impl TaskScheduler {
         {
             let mut guard = self.inner.lock_state()?;
             guard.lifecycle = SchedulerLifecycle::Closed;
-            guard.mirror.clear();
+            guard.graph = None;
         }
         self.inner.session.close().await
     }

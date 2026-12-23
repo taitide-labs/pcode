@@ -684,17 +684,16 @@ pub(super) async fn execute_commit_batch(
     runtime
         .commit_with_read(
             CommitOptions::default(),
-            async move |read_tx, _cur| {
+            move |read_tx, _cur| {
                 for addr in &plan.doc_addrs {
-                    let _prefetched = read_tx.find_doc(addr).await?;
+                    let _prefetched = read_tx.find_doc(addr)?;
                 }
                 for tid in &plan.signal_tasks {
-                    let _prefetched = read_tx.task(*tid).await?;
+                    let _prefetched = read_tx.task(*tid)?;
                 }
                 let mut prepared = BTreeMap::new();
                 for (idx, cid, draft) in plan.existing_admits {
                     let p = prepare_admit(read_tx, &settings_read, cid, draft)
-                        .await
                         .map_err(map_harness_err_to_session)?;
                     prepared.insert(idx, p);
                 }

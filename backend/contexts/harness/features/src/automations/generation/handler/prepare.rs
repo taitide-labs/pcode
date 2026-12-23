@@ -7,16 +7,14 @@ use pcode_extension::{HookContext, PromptInput};
 use pcode_harness_domain::{
     DOC_AGENT, DOC_LIVE, DerivedContext, ENTRY_SYSTEM, GenerationCheckpoint,
     INSTRUCTIONS_SECTION_KEY, LiveState, ModelMessage, ModelToolDeclaration, PrepareTrigger,
-    PromptDiff, SystemMessage, ThresholdCompactionDecision, derive_context,
-    evaluate_threshold_compaction, plan_system_prompt_diff, replay_sections,
+    PromptDiff, SystemMessage, ThresholdCompactionDecision, estimate_message_tokens,
+    evaluate_threshold_compaction_with_extra_tokens, plan_system_prompt_diff, replay_sections,
 };
 use pcode_harness_public::{AgentState, CompactionReason, CompactionResult, RunFailureReason};
 use std::collections::BTreeMap;
 
 use crate::commands::spawn_compaction_in_tx;
-use crate::shared::doc_ops::{
-    encode_model_message, load_visible_entries, read_candidate_doc_typed, read_doc_typed,
-};
+use crate::shared::doc_ops::{encode_model_message, read_candidate_doc_typed, read_doc_typed};
 use crate::shared::model_types::{ModelRef, ResolvedAgent, ToolContextOptions};
 
 use super::GenerationTaskHandler;
@@ -67,13 +65,20 @@ fn replay_active_tools(messages: &[JsonValue]) -> Vec<ModelToolDeclaration> {
     ordered
 }
 
-fn render_system_diff_text(diff: &PromptDiff) -> String {
-    let parts: Vec<&str> = diff
-        .set_sections
-        .iter()
-        .map(|(_, value)| value.as_str())
-        .collect();
-    parts.join("\n\n")
+fn estimate_prompt_diff_tokens(diff: &PromptDiff) -> usize {
+    if diff.is_empty() {
+        return 0;
+    }
+    let msg = ModelMessage::System(SystemMessage {
+        content: String::new(),
+        sections: diff.to_section_patches(),
+        tools_added: diff.set_tools.clone(),
+        tools_removed: diff.removed_tools.clone(),
+    });
+    match encode_model_message(&msg) {
+        Ok(encoded) => estimate_message_tokens(&encoded),
+        Err(_) => 0,
+    }
 }
 
 async fn build_prompt_diff(
@@ -207,21 +212,35 @@ impl GenerationTaskHandler {
                 .await;
         }
 
-        let visible = load_visible_entries(&self.session, cid, None).await?;
-        let derived = derive_context(&visible);
+        let (visible, derived) = self.context_cache.active_context(cid).await?;
         if !context_has_pending_prompt(&derived.messages) {
             return self
                 .fail_run(task, runtime, RunFailureReason::NothingToAnswer, None)
                 .await;
         }
 
+        let resolved = self.extensions.resolve_agent(&agent);
+        let hook_ctx = self
+            .extensions
+            .tool_context(runtime, ToolContextOptions::default());
+        let diff = build_prompt_diff(
+            cid, &agent, &model_ref, &resolved, &visible, &derived, &*hook_ctx,
+        )
+        .await;
+
+        let extra_tokens = estimate_prompt_diff_tokens(&diff);
         let context_window = self
             .provider
             .model_info(&model_ref)
             .map(|info| info.context_window);
         let comp_policy = self.settings.resolve_compaction(&agent, &model_ref);
         let compaction_decision = if compacted.is_none() {
-            evaluate_threshold_compaction(&derived, comp_policy, context_window)
+            evaluate_threshold_compaction_with_extra_tokens(
+                &derived,
+                extra_tokens,
+                comp_policy,
+                context_window,
+            )
         } else {
             ThresholdCompactionDecision::None
         };
@@ -250,15 +269,6 @@ impl GenerationTaskHandler {
                 })
                 .await;
         }
-
-        let resolved = self.extensions.resolve_agent(&agent);
-        let hook_ctx = self
-            .extensions
-            .tool_context(runtime, ToolContextOptions::default());
-        let diff = build_prompt_diff(
-            cid, &agent, &model_ref, &resolved, &visible, &derived, &*hook_ctx,
-        )
-        .await;
 
         let latest_before = visible.last().map(|e| e.id);
         let model_name = model_ref.qualified_name();
@@ -299,12 +309,10 @@ async fn commit_prepare_to_request(
             let cutoff = if diff.is_empty() {
                 latest_before
             } else {
-                let rendered = render_system_diff_text(&diff);
                 let edits = diff.to_edits();
                 let section_patches = diff.to_section_patches();
-                let data_val = serde_json::to_value(&diff).ok();
                 let msg = ModelMessage::System(SystemMessage {
-                    content: rendered,
+                    content: String::new(),
                     sections: section_patches,
                     tools_added: diff.set_tools,
                     tools_removed: diff.removed_tools,
@@ -315,7 +323,7 @@ async fn commit_prepare_to_request(
                     EntryDraft {
                         kind: ENTRY_SYSTEM.to_owned(),
                         model: Some(vec![encoded]),
-                        data: data_val,
+                        data: None,
                         head: None,
                         edits,
                         by_task_id: Some(tid),

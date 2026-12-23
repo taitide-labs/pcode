@@ -255,7 +255,7 @@ async fn append_live_text_delta(
     let spec = live_doc_spec();
     harness
         .session()
-        .commit(CommitOptions { persistence }, async move |tx| {
+        .commit(CommitOptions { persistence }, move |tx| {
             tx.write(move |w| {
                 let doc_id = w.find_doc_id(&addr)?.ok_or_else(|| {
                     pcode_durable_engine::SessionError::DocumentMismatch {
@@ -292,7 +292,7 @@ async fn set_live_generation_message(
     let spec = live_doc_spec();
     harness
         .session()
-        .commit(CommitOptions { persistence }, async move |tx| {
+        .commit(CommitOptions { persistence }, move |tx| {
             tx.write(move |w| {
                 let doc_id = w.find_doc_id(&addr)?.ok_or_else(|| {
                     pcode_durable_engine::SessionError::DocumentMismatch {
@@ -1620,7 +1620,7 @@ async fn apply_boundary_in_tx_merges_latest_active_head_to_reject_stale_writes()
         let outcome = env
             .harness
             .session()
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(move |w| seed_stale_write_and_apply_boundary(w, cid))
             })
             .await

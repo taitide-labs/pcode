@@ -226,7 +226,7 @@ async fn abort_withdraws_regular_inputs_but_preserves_keep_and_dead_owner_is_rej
         let bad_owner = env
             .harness
             .session()
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     w.create_conversation(ConversationOwnership::Task(ConversationOwner {
                         conversation_id: cid,

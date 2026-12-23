@@ -4,21 +4,38 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     ConversationDocPolicy, ConversationId, ConversationOwnership, ConversationParent,
-    ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,
-    DocumentCreate, DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey,
-    DocumentScopeKind, DocumentSpec, EntryDraft, EntryHead, EntryId, EntryQuery, EntryRecord,
-    LatestForkPolicy, Page, ROOT_CONVERSATION_ID, RewindableForkPolicy, ScanOrder, SessionError,
-    StorageCounters, StorageRefusal, StorageWrite, StoredDocument, SubmissionId, SubmissionRecord,
-    TaskId, TaskRecord, TouchKey, WatchFrame, visible_entries,
+    ConversationRecord, Cursor, DocumentAddress, DocumentContent, DocumentCreate, DocumentId,
+    DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec,
+    EntryDraft, EntryHead, EntryId, EntryQuery, EntryRecord, LatestForkPolicy, Page,
+    ROOT_CONVERSATION_ID, RewindableForkPolicy, Seq, SessionError, Storage, StorageCounters,
+    StorageRefusal, StorageWrite, StoredDocument, SubmissionId, SubmissionRecord, TaskId,
+    TaskRecord, WatchFrame,
 };
 
-use super::state::{CachedDoc, DocWatchUpdate, SessionInner, StagedAction, StagedDocChange};
+use super::state::{DocWatchUpdate, HotDoc, StagedAction, StagedDocChange, WorkingSet};
+
+#[derive(Default)]
+pub(super) struct PrefetchedReads {
+    pub(super) tasks: BTreeMap<TaskId, TaskRecord>,
+    pub(super) submissions: BTreeMap<SubmissionId, SubmissionRecord>,
+    pub(super) docs_by_id: BTreeMap<DocumentId, HotDoc>,
+    pub(super) docs_by_addr: BTreeMap<DocumentAddress, Option<DocumentId>>,
+    pub(super) entries: BTreeMap<EntryId, (ConversationId, Option<Seq>)>,
+    pub(super) fork_as_of_docs: BTreeMap<(ConversationId, Seq), Vec<StoredDocument>>,
+    pub(super) fork_current_docs: BTreeMap<ConversationId, Vec<StoredDocument>>,
+    pub(super) touched_deferred_ids: BTreeSet<DocumentId>,
+    pub(super) touched_deferred_addrs: BTreeSet<DocumentAddress>,
+}
 
 pub struct CommitDecision<R> {
     pub(super) output: R,
     pub(super) actions: Vec<StagedAction>,
-    pub(super) touched_keys: BTreeSet<TouchKey>,
+    pub(super) touched_deferred_ids: BTreeSet<DocumentId>,
+    pub(super) touched_deferred_addrs: BTreeSet<DocumentAddress>,
     pub(super) next_counters: StorageCounters,
+    pub(super) prefetched_docs: BTreeMap<DocumentId, HotDoc>,
+    pub(super) prefetched_entries: BTreeMap<EntryId, (ConversationId, Option<Seq>)>,
+    pub(super) extra_failed_terminal_wait_targets: BTreeSet<TaskId>,
 }
 
 impl<R: std::fmt::Debug> std::fmt::Debug for CommitDecision<R> {
@@ -43,8 +60,11 @@ impl<R> CommitDecision<R> {
 }
 
 pub struct ReadTx<'tx> {
-    inner: &'tx SessionInner,
-    read_touched: Mutex<BTreeSet<TouchKey>>,
+    ws: &'tx WorkingSet,
+    storage: &'tx dyn Storage,
+    now_ms: u64,
+    read_only_session: bool,
+    cache: Mutex<PrefetchedReads>,
 }
 
 impl std::fmt::Debug for ReadTx<'_> {
@@ -54,161 +74,251 @@ impl std::fmt::Debug for ReadTx<'_> {
 }
 
 impl<'tx> ReadTx<'tx> {
-    pub(super) const fn new(inner: &'tx SessionInner) -> Self {
+    pub(super) fn new(
+        ws: &'tx WorkingSet,
+        storage: &'tx dyn Storage,
+        now_ms: u64,
+        read_only_session: bool,
+    ) -> Self {
         Self {
-            inner,
-            read_touched: Mutex::new(BTreeSet::new()),
+            ws,
+            storage,
+            now_ms,
+            read_only_session,
+            cache: Mutex::new(PrefetchedReads::default()),
         }
     }
 
-    fn record_touch(&self, key: TouchKey) {
-        if let Ok(mut guard) = self.read_touched.lock() {
-            guard.insert(key);
-        }
+    fn take_cache(self) -> PrefetchedReads {
+        self.cache.into_inner().unwrap_or_default()
     }
 
-    fn take_read_touched(self) -> BTreeSet<TouchKey> {
-        self.read_touched.into_inner().unwrap_or_default()
-    }
-
-    pub async fn conversation(
+    pub fn conversation(
         &self,
         id: ConversationId,
     ) -> Result<Option<ConversationRecord>, SessionError> {
-        self.inner.wait_for_key(&TouchKey::Conversation(id)).await?;
-        self.inner
-            .run_storage(move |s| s.get_conversation(id))
-            .await
+        if !self.read_only_session {
+            return Ok(self.ws.conversations.get(&id).cloned());
+        }
+        Ok(self.storage.get_conversation(id)?)
     }
 
-    pub async fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>, SessionError> {
-        self.inner.wait_for_key(&TouchKey::Entry(id)).await?;
-        self.inner.run_storage(move |s| s.get_entry(id)).await
+    pub fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>, SessionError> {
+        let entry = self.storage.get_entry(id)?;
+        if let Some(ref rec) = entry {
+            let seq = self.storage.get_entry_seq(id)?;
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.entries.insert(id, (rec.conversation_id, seq));
+            }
+        }
+        Ok(entry)
     }
 
-    pub async fn scan_entries(
+    pub fn scan_entries(
         &self,
         query: &EntryQuery,
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<EntryRecord>, SessionError> {
-        self.inner
-            .wait_for_key(&TouchKey::ConversationTail(query.conversation_id))
-            .await?;
-        let q = query.clone();
-        self.inner
-            .run_storage(move |s| s.scan_entries(&q, limit, cursor))
-            .await
+        Ok(self.storage.scan_entries(query, limit, cursor)?)
     }
 
-    pub async fn latest_active_head(
+    pub fn latest_active_head(
         &self,
         conversation_id: ConversationId,
     ) -> Result<Option<EntryId>, SessionError> {
-        self.inner
-            .wait_for_key(&TouchKey::ConversationTail(conversation_id))
-            .await?;
-        self.inner
-            .run_storage(move |s| {
-                let mut cursor = None;
-                loop {
-                    let page = s.scan_entries(
-                        &EntryQuery {
-                            conversation_id,
-                            min_entry_id: None,
-                            max_entry_id: None,
-                            order: ScanOrder::Descending,
-                        },
-                        128,
-                        cursor,
-                    )?;
-                    for entry in &page.items {
-                        if let Some(head) = entry.head {
-                            return Ok(Some(head));
-                        }
-                    }
-                    match page.next {
-                        Some(next) => cursor = Some(next),
-                        None => return Ok(None),
-                    }
-                }
-            })
-            .await
+        if !self.read_only_session
+            && let Some(head) = self.ws.conv_latest_head.get(&conversation_id)
+        {
+            return Ok(*head);
+        }
+        Ok(self.storage.latest_active_head(conversation_id)?)
     }
 
-    pub async fn task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
-        self.inner.wait_for_key(&TouchKey::Task(id)).await?;
-        self.inner.run_storage(move |s| s.get_task(id)).await
+    pub fn task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
+        if !self.read_only_session
+            && let Some(task) = self.ws.live_tasks.get(&id)
+        {
+            return Ok(Some(task.clone()));
+        }
+        let loaded = self.storage.get_task(id)?;
+        if let Some(ref rec) = loaded
+            && let Ok(mut cache) = self.cache.lock()
+        {
+            cache.tasks.insert(id, rec.clone());
+        }
+        Ok(loaded)
     }
 
-    pub async fn submission(
-        &self,
-        id: SubmissionId,
-    ) -> Result<Option<SubmissionRecord>, SessionError> {
-        self.inner.wait_for_key(&TouchKey::Submission(id)).await?;
-        self.inner.run_storage(move |s| s.get_submission(id)).await
+    pub fn submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>, SessionError> {
+        if !self.read_only_session
+            && let Some(sub) = self.ws.active_submissions.get(&id)
+        {
+            return Ok(Some(sub.clone()));
+        }
+        let loaded = self.storage.get_submission(id)?;
+        if let Some(ref rec) = loaded
+            && let Ok(mut cache) = self.cache.lock()
+        {
+            cache.submissions.insert(id, rec.clone());
+        }
+        Ok(loaded)
     }
 
-    pub async fn submission_by_request_id(
+    pub fn submission_by_request_id(
         &self,
         conversation_id: ConversationId,
         request_id: &str,
     ) -> Result<Option<SubmissionRecord>, SessionError> {
-        let req_owned = request_id.to_owned();
-        self.inner
-            .wait_for_key(&TouchKey::RequestId(conversation_id, req_owned.clone()))
-            .await?;
-        self.inner
-            .run_storage(move |s| s.get_submission_by_request_id(conversation_id, &req_owned))
-            .await
+        if !self.read_only_session {
+            for sub in self.ws.active_submissions.values() {
+                if sub.conversation_id == conversation_id
+                    && sub.request_id.as_deref() == Some(request_id)
+                {
+                    return Ok(Some(sub.clone()));
+                }
+            }
+        }
+        let loaded = self
+            .storage
+            .get_submission_by_request_id(conversation_id, request_id)?;
+        if let Some(ref rec) = loaded
+            && let Ok(mut cache) = self.cache.lock()
+        {
+            cache.submissions.insert(rec.id, rec.clone());
+        }
+        Ok(loaded)
     }
 
-    pub async fn find_doc(
+    pub fn find_doc(
         &self,
         address: &DocumentAddress,
     ) -> Result<Option<StoredDocument>, SessionError> {
-        let touch = TouchKey::DocumentAddress(address.clone());
-        self.inner.wait_for_key(&touch).await?;
-        self.record_touch(touch);
-        let deferred_val = {
-            let guard = self.inner.lock_state()?;
-            guard.check_open()?;
-            guard
-                .deferred_by_addr
-                .get(address)
-                .and_then(|id| guard.deferred_docs.get(id))
-                .map(|d| (d.id, d.version, Arc::clone(&d.current_value)))
-        };
-        let addr_owned = address.clone();
-        let mut stored = self
-            .inner
-            .run_storage(move |s| s.find_document_by_address(&addr_owned, DocumentPoint::Current))
-            .await?;
-        if let (Some(doc), Some((def_id, def_ver, def_val))) = (&mut stored, deferred_val)
-            && doc.record.id == def_id
-        {
-            doc.version = def_ver;
-            doc.value.clone_from(&(*def_val));
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.touched_deferred_addrs.insert(address.clone());
+        }
+        if !self.read_only_session {
+            if let Some(doc_id) = self.ws.deferred_by_addr.get(address)
+                && let Some(deferred) = self.ws.deferred.get(doc_id)
+                && let Some(hot) = self.ws.hot_docs.get(doc_id)
+            {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.touched_deferred_ids.insert(*doc_id);
+                }
+                let mut stored = hot.to_stored();
+                stored.version = deferred.version;
+                stored.value.clone_from(&deferred.current_value);
+                return Ok(Some(stored));
+            }
+            if let Some(mapped) = self.ws.addr_index.get(address) {
+                match mapped {
+                    Some(doc_id) => {
+                        if let Some(hot) = self.ws.hot_docs.get(doc_id) {
+                            return Ok((!hot.retired).then(|| hot.to_stored()));
+                        }
+                    }
+                    None => return Ok(None),
+                }
+            }
+        }
+
+        let stored = self
+            .storage
+            .find_document_by_address(address, DocumentPoint::Current)?;
+        if let Ok(mut cache) = self.cache.lock() {
+            match &stored {
+                Some(doc) => {
+                    let hot = HotDoc::from_stored(doc.clone(), self.now_ms);
+                    cache.docs_by_addr.insert(address.clone(), Some(hot.id));
+                    cache.docs_by_id.insert(hot.id, hot);
+                }
+                None => {
+                    cache.docs_by_addr.insert(address.clone(), None);
+                }
+            }
         }
         Ok(stored)
     }
 
-    pub fn write<R, F>(self, f: F) -> Result<CommitDecision<R>, SessionError>
-    where
-        F: FnOnce(&mut WriteTx<'tx>) -> Result<R, SessionError>,
-    {
-        let inner = self.inner;
-        let touched_keys = self.take_read_touched();
-        let counters = {
-            let guard = inner.lock_state()?;
-            guard.check_open()?;
-            guard.counters
-        };
-        let mut writer = WriteTx {
-            inner,
+    pub fn doc(&self, id: DocumentId) -> Result<Option<StoredDocument>, SessionError> {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.touched_deferred_ids.insert(id);
+        }
+        if !self.read_only_session {
+            if let Some(deferred) = self.ws.deferred.get(&id)
+                && let Some(hot) = self.ws.hot_docs.get(&id)
+            {
+                let mut stored = hot.to_stored();
+                stored.version = deferred.version;
+                stored.value.clone_from(&deferred.current_value);
+                return Ok(Some(stored));
+            }
+            if let Some(hot) = self.ws.hot_docs.get(&id) {
+                return Ok((!hot.retired).then(|| hot.to_stored()));
+            }
+        }
+
+        let stored = self.storage.get_document(id, DocumentPoint::Current)?;
+        if let Some(ref doc) = stored
+            && let Ok(mut cache) = self.cache.lock()
+        {
+            let hot = HotDoc::from_stored(doc.clone(), self.now_ms);
+            cache.docs_by_addr.insert(hot.address.clone(), Some(hot.id));
+            cache.docs_by_id.insert(hot.id, hot);
+        }
+        Ok(stored)
+    }
+
+    pub fn prepare_fork(
+        &self,
+        parent_id: ConversationId,
+        at_entry_id: EntryId,
+    ) -> Result<(), SessionError> {
+        if let Some(entry) = self.storage.get_entry(at_entry_id)? {
+            let seq = self.storage.get_entry_seq(at_entry_id)?;
+            if let Ok(mut cache) = self.cache.lock() {
+                cache
+                    .entries
+                    .insert(at_entry_id, (entry.conversation_id, seq));
+            }
+            let current_docs = self.storage.query_documents(&DocumentQuery {
+                scope: DocumentScopeKey::Conversation(parent_id),
+                at: DocumentPoint::Current,
+                kind: None,
+            })?;
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.fork_current_docs.insert(parent_id, current_docs);
+            }
+            if let Some(s) = seq {
+                let as_of_docs = self.storage.query_documents(&DocumentQuery {
+                    scope: DocumentScopeKey::Conversation(parent_id),
+                    at: DocumentPoint::At(s),
+                    kind: None,
+                })?;
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.fork_as_of_docs.insert((parent_id, s), as_of_docs);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_write_tx(self) -> WriteTx<'tx> {
+        let ws = self.ws;
+        let now_ms = self.now_ms;
+        let counters = ws.counters;
+        let prefetched = self.take_cache();
+        let touched_deferred_ids = prefetched.touched_deferred_ids.clone();
+        let touched_deferred_addrs = prefetched.touched_deferred_addrs.clone();
+
+        WriteTx {
+            ws,
+            prefetched,
+            now_ms,
             counters,
             actions: Vec::new(),
-            touched_keys,
+            touched_deferred_ids,
+            touched_deferred_addrs,
             staged_convs: BTreeMap::new(),
             staged_entries: BTreeMap::new(),
             staged_tasks: BTreeMap::new(),
@@ -217,46 +327,53 @@ impl<'tx> ReadTx<'tx> {
             created_docs: BTreeSet::new(),
             copied_sources: BTreeSet::new(),
             mutated_docs: BTreeSet::new(),
-        };
+            extra_failed_terminal_wait_targets: BTreeSet::new(),
+        }
+    }
+
+    pub fn write<R, F>(self, f: F) -> Result<CommitDecision<R>, SessionError>
+    where
+        F: FnOnce(&mut WriteTx<'tx>) -> Result<R, SessionError>,
+    {
+        let mut writer = self.into_write_tx();
         let output = f(&mut writer)?;
-        Ok(CommitDecision {
-            output,
-            actions: writer.actions,
-            touched_keys: writer.touched_keys,
-            next_counters: writer.counters,
-        })
+        Ok(writer.finish(output))
     }
 
     #[must_use]
     pub fn read_only<R>(self, output: R) -> CommitDecision<R> {
-        let inner = self.inner;
-        let touched_keys = self.take_read_touched();
-        let counters = inner
-            .state
-            .lock()
-            .map_or_else(|_| StorageCounters::default(), |g| g.counters);
+        let counters = self.ws.counters;
+        let prefetched = self.take_cache();
         CommitDecision {
             output,
             actions: Vec::new(),
-            touched_keys,
+            touched_deferred_ids: prefetched.touched_deferred_ids,
+            touched_deferred_addrs: prefetched.touched_deferred_addrs,
             next_counters: counters,
+            prefetched_docs: prefetched.docs_by_id,
+            prefetched_entries: prefetched.entries,
+            extra_failed_terminal_wait_targets: BTreeSet::new(),
         }
     }
 }
 
 pub struct WriteTx<'tx> {
-    inner: &'tx SessionInner,
+    ws: &'tx WorkingSet,
+    prefetched: PrefetchedReads,
+    now_ms: u64,
     counters: StorageCounters,
     actions: Vec<StagedAction>,
-    touched_keys: BTreeSet<TouchKey>,
+    touched_deferred_ids: BTreeSet<DocumentId>,
+    touched_deferred_addrs: BTreeSet<DocumentAddress>,
     staged_convs: BTreeMap<ConversationId, ConversationRecord>,
     staged_entries: BTreeMap<EntryId, EntryRecord>,
     staged_tasks: BTreeMap<TaskId, TaskRecord>,
     staged_submissions: BTreeMap<SubmissionId, SubmissionRecord>,
-    staged_docs: BTreeMap<DocumentId, CachedDoc>,
+    staged_docs: BTreeMap<DocumentId, HotDoc>,
     created_docs: BTreeSet<DocumentId>,
     copied_sources: BTreeSet<DocumentId>,
     mutated_docs: BTreeSet<DocumentId>,
+    extra_failed_terminal_wait_targets: BTreeSet<TaskId>,
 }
 
 impl std::fmt::Debug for WriteTx<'_> {
@@ -360,119 +477,66 @@ impl WriteTx<'_> {
             })
     }
 
-    fn conversation_exists(&self, id: ConversationId) -> Result<bool, SessionError> {
-        if self.staged_convs.contains_key(&id) {
-            return Ok(true);
-        }
-        Ok(self.inner.storage.get_conversation(id)?.is_some())
+    fn conversation_exists(&self, id: ConversationId) -> bool {
+        self.staged_convs.contains_key(&id) || self.ws.conversations.contains_key(&id)
     }
 
-    fn resolve_doc(&self, id: DocumentId) -> Result<CachedDoc, SessionError> {
+    fn resolve_doc(&self, id: DocumentId) -> Result<HotDoc, SessionError> {
         if let Some(staged) = self.staged_docs.get(&id) {
             return Ok(staged.clone());
         }
+        if let Some(deferred) = self.ws.deferred.get(&id)
+            && let Some(hot) = self.ws.hot_docs.get(&id)
         {
-            let guard = self.inner.lock_state()?;
-            if let Some(deferred) = guard.deferred_docs.get(&id)
-                && let Some(cached) = guard.doc_cache.get(&id)
-            {
-                let mut cloned = cached.clone();
-                cloned.value = Arc::clone(&deferred.current_value);
-                return Ok(cloned);
-            }
-            if let Some(cached) = guard.doc_cache.get(&id) {
-                return Ok(cached.clone());
-            }
+            let mut cloned = hot.clone();
+            cloned.value = Arc::clone(&deferred.current_value);
+            cloned.version = deferred.version;
+            return Ok(cloned);
         }
-        let Some(stored) = self
-            .inner
-            .storage
-            .get_document(id, DocumentPoint::Current)?
-        else {
-            return Err(SessionError::Refused(StorageRefusal::DocumentNotFound {
-                id,
-            }));
-        };
-        Ok(CachedDoc {
-            address: stored.record.address(),
-            scope: stored.record.scope,
-            version: stored.version,
-            value: Arc::new(stored.value),
-            deltas_since_base: stored.deltas_since_base,
-            retired: stored.record.retired_at.is_some(),
-            last_accessed_ms: self.inner.options.clock.now_ms(),
-        })
+        if let Some(hot) = self.ws.hot_docs.get(&id) {
+            return Ok(hot.clone());
+        }
+        if let Some(hot) = self.prefetched.docs_by_id.get(&id) {
+            return Ok(hot.clone());
+        }
+        Err(SessionError::Refused(StorageRefusal::DocumentNotFound {
+            id,
+        }))
     }
 
-    fn collect_all_conversations(&self) -> Result<Vec<ConversationRecord>, SessionError> {
-        let mut by_id: BTreeMap<ConversationId, ConversationRecord> = BTreeMap::new();
-        let mut cursor = None;
-        loop {
-            let page = self.inner.storage.scan_conversations(
-                &ConversationQuery::default(),
-                256,
-                cursor,
-            )?;
-            for conv in page.items {
-                by_id.insert(conv.id, conv);
-            }
-            match page.next {
-                Some(next_cur) => cursor = Some(next_cur),
-                None => break,
-            }
-        }
-        for (id, conv) in &self.staged_convs {
-            by_id.insert(*id, conv.clone());
-        }
-        Ok(by_id.into_values().collect())
-    }
-
-    fn collect_entries_for_chain(
+    fn entry_visible_in_chain(
         &self,
-        convs: &[ConversationRecord],
-        start: ConversationId,
-    ) -> Result<Vec<EntryRecord>, SessionError> {
-        let conv_map: BTreeMap<ConversationId, &ConversationRecord> =
-            convs.iter().map(|c| (c.id, c)).collect();
-        let mut chain_ids = Vec::new();
+        parent_id: ConversationId,
+        at_entry_id: EntryId,
+        entry_conv_id: ConversationId,
+    ) -> bool {
+        let mut chain: BTreeMap<ConversationId, Option<EntryId>> = BTreeMap::new();
         let mut visited = BTreeSet::new();
-        let mut cur = start;
-        while visited.insert(cur) {
-            chain_ids.push(cur);
-            if let Some(conv) = conv_map.get(&cur)
-                && let Some(ref parent) = conv.parent
-            {
-                cur = parent.conversation_id;
-            } else {
+        let mut cur_id = parent_id;
+        let mut cur_cap: Option<EntryId> = None;
+
+        while visited.insert(cur_id) {
+            chain.insert(cur_id, cur_cap);
+            let conv = self
+                .staged_convs
+                .get(&cur_id)
+                .or_else(|| self.ws.conversations.get(&cur_id));
+            let Some(conv) = conv else {
                 break;
-            }
+            };
+            let Some(ref parent) = conv.parent else {
+                break;
+            };
+            cur_cap = Some(match cur_cap {
+                Some(existing) => existing.min(parent.at),
+                None => parent.at,
+            });
+            cur_id = parent.conversation_id;
         }
 
-        let mut all_entries = Vec::new();
-        for cid in chain_ids {
-            let mut cursor = None;
-            loop {
-                let page = self.inner.storage.scan_entries(
-                    &EntryQuery {
-                        conversation_id: cid,
-                        min_entry_id: None,
-                        max_entry_id: None,
-                        order: ScanOrder::Ascending,
-                    },
-                    256,
-                    cursor,
-                )?;
-                all_entries.extend(page.items);
-                match page.next {
-                    Some(next_cur) => cursor = Some(next_cur),
-                    None => break,
-                }
-            }
-        }
-        for entry in self.staged_entries.values() {
-            all_entries.push(entry.clone());
-        }
-        Ok(all_entries)
+        chain
+            .get(&entry_conv_id)
+            .is_some_and(|cap| cap.is_none_or(|max_id| at_entry_id <= max_id))
     }
 
     fn validate_live_conversation_owner(
@@ -507,7 +571,7 @@ impl WriteTx<'_> {
 
     pub fn create_root_conversation(&mut self) -> Result<ConversationRecord, SessionError> {
         let id = ROOT_CONVERSATION_ID;
-        if self.conversation_exists(id)? {
+        if self.conversation_exists(id) {
             return Err(SessionError::Refused(
                 StorageRefusal::DuplicateConversationId { id },
             ));
@@ -521,7 +585,6 @@ impl WriteTx<'_> {
             owner: None,
         };
         self.staged_convs.insert(id, record.clone());
-        self.touched_keys.insert(TouchKey::Conversation(id));
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::Conversation {
                 value: record.clone(),
@@ -550,7 +613,6 @@ impl WriteTx<'_> {
             owner,
         };
         self.staged_convs.insert(id, record.clone());
-        self.touched_keys.insert(TouchKey::Conversation(id));
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::Conversation { value: record }),
             cache_insert: None,
@@ -565,7 +627,7 @@ impl WriteTx<'_> {
         at_entry_id: EntryId,
         ownership: ConversationOwnership,
     ) -> Result<ConversationId, SessionError> {
-        if !self.conversation_exists(parent_id)? {
+        if !self.conversation_exists(parent_id) {
             return Err(SessionError::ConversationNotFound { id: parent_id });
         }
         let owner = match ownership {
@@ -576,17 +638,32 @@ impl WriteTx<'_> {
             }
         };
 
-        let convs = self.collect_all_conversations()?;
-        let entries = self.collect_entries_for_chain(&convs, parent_id)?;
-        let visible = visible_entries(parent_id, &convs, &entries);
-        if !visible.iter().any(|e| e.id == at_entry_id) {
+        let entry_info: Option<(ConversationId, Option<Seq>)> =
+            if let Some(staged) = self.staged_entries.get(&at_entry_id) {
+                Some((staged.conversation_id, None))
+            } else if let Some(&(cid, seq)) = self.prefetched.entries.get(&at_entry_id) {
+                Some((cid, seq))
+            } else {
+                self.ws
+                    .entry_meta
+                    .get(&at_entry_id)
+                    .map(|&(cid, seq)| (cid, Some(seq)))
+            };
+
+        let Some((entry_conv_id, entry_seq)) = entry_info else {
+            return Err(SessionError::InvalidForkPoint {
+                conversation_id: parent_id,
+                entry_id: at_entry_id,
+            });
+        };
+        if !self.entry_visible_in_chain(parent_id, at_entry_id, entry_conv_id) {
             return Err(SessionError::InvalidForkPoint {
                 conversation_id: parent_id,
                 entry_id: at_entry_id,
             });
         }
 
-        let as_of_point = match self.inner.storage.get_entry_seq(at_entry_id)? {
+        let as_of_point = match entry_seq {
             Some(seq) => DocumentPoint::At(seq),
             None => DocumentPoint::Current,
         };
@@ -601,7 +678,6 @@ impl WriteTx<'_> {
             owner,
         };
         self.staged_convs.insert(child_id, record.clone());
-        self.touched_keys.insert(TouchKey::Conversation(child_id));
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::Conversation { value: record }),
             cache_insert: None,
@@ -612,28 +688,83 @@ impl WriteTx<'_> {
         Ok(child_id)
     }
 
+    fn collect_parent_docs_current(&self, parent_id: ConversationId) -> Vec<StoredDocument> {
+        if let Some(prefetched) = self.prefetched.fork_current_docs.get(&parent_id) {
+            return prefetched.clone();
+        }
+        let target_scope = DocumentScopeKey::Conversation(parent_id);
+        let mut by_id: BTreeMap<DocumentId, HotDoc> = BTreeMap::new();
+        for (id, hot) in &self.ws.hot_docs {
+            if hot.address.scope == target_scope {
+                let mut cloned = hot.clone();
+                if let Some(def) = self.ws.deferred.get(id) {
+                    cloned.version = def.version;
+                    cloned.value = Arc::clone(&def.current_value);
+                }
+                by_id.insert(*id, cloned);
+            }
+        }
+        for (id, staged) in &self.staged_docs {
+            if staged.address.scope == target_scope {
+                by_id.insert(*id, staged.clone());
+            }
+        }
+        by_id
+            .into_values()
+            .filter(|hot| !hot.retired)
+            .map(|hot| hot.to_stored())
+            .collect()
+    }
+
+    fn collect_parent_docs_as_of(
+        &self,
+        parent_id: ConversationId,
+        as_of_point: DocumentPoint,
+    ) -> Vec<StoredDocument> {
+        if let DocumentPoint::At(seq) = as_of_point
+            && let Some(prefetched) = self.prefetched.fork_as_of_docs.get(&(parent_id, seq))
+        {
+            return prefetched.clone();
+        }
+        let target_scope = DocumentScopeKey::Conversation(parent_id);
+        let mut by_id: BTreeMap<DocumentId, HotDoc> = BTreeMap::new();
+        for (id, hot) in &self.ws.hot_docs {
+            if hot.address.scope == target_scope {
+                by_id.insert(*id, hot.clone());
+            }
+        }
+        for (id, staged) in &self.staged_docs {
+            if staged.address.scope == target_scope {
+                by_id.insert(*id, staged.clone());
+            }
+        }
+        let mut out = Vec::new();
+        for hot in by_id.into_values() {
+            if let Some((ver, val)) = hot.snapshot_at(as_of_point) {
+                let mut stored = hot.to_stored();
+                stored.version = ver;
+                stored.value.clone_from(&val);
+                stored.deltas_since_base = 0;
+                out.push(stored);
+            }
+        }
+        out
+    }
+
     fn copy_fork_documents(
         &mut self,
         parent_id: ConversationId,
         child_id: ConversationId,
         as_of_point: DocumentPoint,
     ) -> Result<(), SessionError> {
-        let current_docs = self.inner.storage.query_documents(&DocumentQuery {
-            scope: DocumentScopeKey::Conversation(parent_id),
-            at: DocumentPoint::Current,
-            kind: None,
-        })?;
+        let current_docs = self.collect_parent_docs_current(parent_id);
         for doc in current_docs {
             if doc_should_copy_on_fork(&doc.record.scope) == Some(false) {
                 self.stage_doc_copy(&doc, child_id, DocumentPoint::Current)?;
             }
         }
 
-        let as_of_docs = self.inner.storage.query_documents(&DocumentQuery {
-            scope: DocumentScopeKey::Conversation(parent_id),
-            at: as_of_point,
-            kind: None,
-        })?;
+        let as_of_docs = self.collect_parent_docs_as_of(parent_id, as_of_point);
         for doc in as_of_docs {
             if doc_should_copy_on_fork(&doc.record.scope) == Some(true) {
                 self.stage_doc_copy(&doc, child_id, as_of_point)?;
@@ -674,19 +805,23 @@ impl WriteTx<'_> {
             }));
         }
         self.copied_sources.insert(source.record.id);
-        let cached = CachedDoc {
-            address: addr.clone(),
+        let value_arc = Arc::new(source.value.clone());
+        let cached = HotDoc {
+            id: new_id,
+            address: addr,
             scope: new_scope,
             version: source.version,
-            value: Arc::new(source.value.clone()),
+            value: value_arc,
             deltas_since_base: 0,
+            next_rev_idx: Some(1),
+            created_at: None,
+            retired_at: None,
             retired: false,
-            last_accessed_ms: self.inner.options.clock.now_ms(),
+            last_accessed_ms: self.now_ms,
+            rewind_history: Vec::new(),
         };
         self.staged_docs.insert(new_id, cached.clone());
         self.created_docs.insert(new_id);
-        self.touched_keys.insert(TouchKey::DocumentId(new_id));
-        self.touched_keys.insert(TouchKey::DocumentAddress(addr));
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::DocumentCopy {
                 record: create,
@@ -704,7 +839,7 @@ impl WriteTx<'_> {
         conversation_id: ConversationId,
         draft: EntryDraft,
     ) -> Result<EntryId, SessionError> {
-        if !self.conversation_exists(conversation_id)? {
+        if !self.conversation_exists(conversation_id) {
             return Err(SessionError::ConversationNotFound {
                 id: conversation_id,
             });
@@ -726,9 +861,6 @@ impl WriteTx<'_> {
             by_task_id: draft.by_task_id,
         };
         self.staged_entries.insert(id, record.clone());
-        self.touched_keys.insert(TouchKey::Entry(id));
-        self.touched_keys
-            .insert(TouchKey::ConversationTail(conversation_id));
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::Entry { value: record }),
             cache_insert: None,
@@ -749,24 +881,16 @@ impl WriteTx<'_> {
         if let Some(staged) = self.staged_tasks.get(&id) {
             return Ok(Some(staged.clone()));
         }
-        Ok(self.inner.storage.get_task(id)?)
+        if let Some(live) = self.ws.live_tasks.get(&id) {
+            return Ok(Some(live.clone()));
+        }
+        Ok(self.prefetched.tasks.get(&id).cloned())
     }
 
     pub fn collect_candidate_tasks(&self) -> Result<Vec<TaskRecord>, SessionError> {
-        let mut by_id: BTreeMap<TaskId, TaskRecord> = BTreeMap::new();
-        let mut cursor = None;
-        loop {
-            let page = self
-                .inner
-                .storage
-                .scan_tasks(&crate::TaskQuery::default(), 256, cursor)?;
-            for task in page.items {
-                by_id.insert(task.id, task);
-            }
-            match page.next {
-                Some(next_cur) => cursor = Some(next_cur),
-                None => break,
-            }
+        let mut by_id: BTreeMap<TaskId, TaskRecord> = self.ws.live_tasks.clone();
+        for (id, task) in &self.prefetched.tasks {
+            by_id.entry(*id).or_insert_with(|| task.clone());
         }
         for (id, task) in &self.staged_tasks {
             by_id.insert(*id, task.clone());
@@ -775,7 +899,32 @@ impl WriteTx<'_> {
     }
 
     pub fn collect_candidate_conversations(&self) -> Result<Vec<ConversationRecord>, SessionError> {
-        self.collect_all_conversations()
+        let mut by_id: BTreeMap<ConversationId, ConversationRecord> = self.ws.conversations.clone();
+        for (id, conv) in &self.staged_convs {
+            by_id.insert(*id, conv.clone());
+        }
+        Ok(by_id.into_values().collect())
+    }
+
+    pub(crate) fn failed_terminal_wait_targets(&self) -> &BTreeSet<TaskId> {
+        &self.ws.failed_terminal_wait_targets
+    }
+
+    pub(crate) fn record_failed_terminal_wait_target(&mut self, id: TaskId) {
+        self.extra_failed_terminal_wait_targets.insert(id);
+    }
+
+    pub(crate) fn finish<R>(self, output: R) -> CommitDecision<R> {
+        CommitDecision {
+            output,
+            actions: self.actions,
+            touched_deferred_ids: self.touched_deferred_ids,
+            touched_deferred_addrs: self.touched_deferred_addrs,
+            next_counters: self.counters,
+            prefetched_docs: self.prefetched.docs_by_id,
+            prefetched_entries: self.prefetched.entries,
+            extra_failed_terminal_wait_targets: self.extra_failed_terminal_wait_targets,
+        }
     }
 
     pub fn create_task(
@@ -786,7 +935,7 @@ impl WriteTx<'_> {
         initial_checkpoint: JsonValue,
         options: &crate::TaskCreateOptions,
     ) -> Result<TaskId, SessionError> {
-        if !self.conversation_exists(options.conversation_id)? {
+        if !self.conversation_exists(options.conversation_id) {
             return Err(SessionError::ConversationNotFound {
                 id: options.conversation_id,
             });
@@ -922,13 +1071,10 @@ impl WriteTx<'_> {
 
     pub fn retire_task_docs(&mut self, task_id: TaskId) -> Result<usize, SessionError> {
         let mut to_retire = BTreeSet::new();
-        let stored_docs = self.inner.storage.query_documents(&DocumentQuery {
-            scope: DocumentScopeKey::Task(task_id),
-            at: DocumentPoint::Current,
-            kind: None,
-        })?;
-        for doc in stored_docs {
-            to_retire.insert(doc.record.id);
+        if let Some(doc_ids) = self.ws.live_task_docs.get(&task_id) {
+            for &doc_id in doc_ids {
+                to_retire.insert(doc_id);
+            }
         }
         for (doc_id, cached) in &self.staged_docs {
             if cached.address.scope == DocumentScopeKey::Task(task_id) {
@@ -951,7 +1097,6 @@ impl WriteTx<'_> {
             self.counters.last_task_id = record.id.get();
         }
         self.staged_tasks.insert(record.id, record.clone());
-        self.touched_keys.insert(TouchKey::Task(record.id));
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::Task { value: record }),
             cache_insert: None,
@@ -979,11 +1124,16 @@ impl WriteTx<'_> {
                 return Ok(if cached.retired { None } else { Some(*doc_id) });
             }
         }
-        Ok(self
-            .inner
-            .storage
-            .find_document_by_address(address, DocumentPoint::Current)?
-            .map(|d| d.record.id))
+        if let Some(doc_id) = self.ws.deferred_by_addr.get(address) {
+            return Ok(Some(*doc_id));
+        }
+        if let Some(mapped) = self.ws.addr_index.get(address) {
+            return Ok(*mapped);
+        }
+        if let Some(mapped) = self.prefetched.docs_by_addr.get(address) {
+            return Ok(*mapped);
+        }
+        Ok(None)
     }
 
     pub fn latest_active_head(
@@ -999,40 +1149,22 @@ impl WriteTx<'_> {
                 best = Some((entry.id, head));
             }
         }
-        let mut cursor = None;
-        loop {
-            let page = self.inner.storage.scan_entries(
-                &EntryQuery {
-                    conversation_id,
-                    min_entry_id: None,
-                    max_entry_id: None,
-                    order: ScanOrder::Descending,
-                },
-                128,
-                cursor,
-            )?;
-            for entry in &page.items {
-                if let Some(head) = entry.head {
-                    if best.is_none_or(|(eid, _)| entry.id > eid) {
-                        best = Some((entry.id, head));
-                    }
-                    return Ok(best.map(|(_, h)| h));
-                }
-            }
-            match page.next {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
+        if let Some((_, head)) = best {
+            return Ok(Some(head));
         }
-        Ok(best.map(|(_, h)| h))
+        Ok(self
+            .ws
+            .conv_latest_head
+            .get(&conversation_id)
+            .copied()
+            .flatten())
     }
 
     pub fn read_candidate_doc(
         &mut self,
         address: &DocumentAddress,
     ) -> Result<Option<pcode_delta::JsonObject>, SessionError> {
-        self.touched_keys
-            .insert(TouchKey::DocumentAddress(address.clone()));
+        self.touched_deferred_addrs.insert(address.clone());
         for cached in self.staged_docs.values().rev() {
             if cached.address == *address {
                 return Ok(if cached.retired {
@@ -1042,19 +1174,25 @@ impl WriteTx<'_> {
                 });
             }
         }
+        if let Some(doc_id) = self.ws.deferred_by_addr.get(address)
+            && let Some(deferred) = self.ws.deferred.get(doc_id)
         {
-            let guard = self.inner.lock_state()?;
-            if let Some(doc_id) = guard.deferred_by_addr.get(address)
-                && let Some(deferred) = guard.deferred_docs.get(doc_id)
-            {
-                return Ok(Some((*deferred.current_value).clone()));
-            }
+            self.touched_deferred_ids.insert(*doc_id);
+            return Ok(Some((*deferred.current_value).clone()));
         }
-        Ok(self
-            .inner
-            .storage
-            .find_document_by_address(address, DocumentPoint::Current)?
-            .map(|d| d.value))
+        if let Some(Some(doc_id)) = self.ws.addr_index.get(address)
+            && let Some(hot) = self.ws.hot_docs.get(doc_id)
+            && !hot.retired
+        {
+            return Ok(Some((*hot.value).clone()));
+        }
+        if let Some(Some(doc_id)) = self.prefetched.docs_by_addr.get(address)
+            && let Some(hot) = self.prefetched.docs_by_id.get(doc_id)
+            && !hot.retired
+        {
+            return Ok(Some((*hot.value).clone()));
+        }
+        Ok(None)
     }
 
     pub fn read_candidate_submission(
@@ -1064,7 +1202,10 @@ impl WriteTx<'_> {
         if let Some(staged) = self.staged_submissions.get(&id) {
             return Ok(Some(staged.clone()));
         }
-        Ok(self.inner.storage.get_submission(id)?)
+        if let Some(active) = self.ws.active_submissions.get(&id) {
+            return Ok(Some(active.clone()));
+        }
+        Ok(self.prefetched.submissions.get(&id).cloned())
     }
 
     pub fn upsert_submission(&mut self, record: SubmissionRecord) -> Result<(), SessionError> {
@@ -1072,11 +1213,6 @@ impl WriteTx<'_> {
             self.counters.last_submission_id = record.id.get();
         }
         self.staged_submissions.insert(record.id, record.clone());
-        self.touched_keys.insert(TouchKey::Submission(record.id));
-        if let Some(ref req_id) = record.request_id {
-            self.touched_keys
-                .insert(TouchKey::RequestId(record.conversation_id, req_id.clone()));
-        }
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::Submission { value: record }),
             cache_insert: None,
@@ -1118,19 +1254,22 @@ impl WriteTx<'_> {
         };
         let addr = create.address();
         let initial_arc = Arc::new(spec.initial.clone());
-        let cached = CachedDoc {
-            address: addr.clone(),
+        let cached = HotDoc {
+            id,
+            address: addr,
             scope,
             version: spec.version,
             value: Arc::clone(&initial_arc),
             deltas_since_base: 0,
+            next_rev_idx: Some(1),
+            created_at: None,
+            retired_at: None,
             retired: false,
-            last_accessed_ms: self.inner.options.clock.now_ms(),
+            last_accessed_ms: self.now_ms,
+            rewind_history: Vec::new(),
         };
         self.staged_docs.insert(id, cached.clone());
         self.created_docs.insert(id);
-        self.touched_keys.insert(TouchKey::DocumentId(id));
-        self.touched_keys.insert(TouchKey::DocumentAddress(addr));
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::DocumentCreate {
                 record: create,
@@ -1175,9 +1314,8 @@ impl WriteTx<'_> {
             });
         }
 
-        self.touched_keys.insert(TouchKey::DocumentId(id));
-        self.touched_keys
-            .insert(TouchKey::DocumentAddress(doc.address.clone()));
+        self.touched_deferred_ids.insert(id);
+        self.touched_deferred_addrs.insert(doc.address.clone());
 
         let tracker = Tracker::new(JsonValue::Object((*doc.value).clone()));
         let mut draft = tracker.begin_change();
@@ -1198,6 +1336,7 @@ impl WriteTx<'_> {
         let mut updated_cache = doc.clone();
         updated_cache.version = spec.version;
         updated_cache.value = Arc::clone(&next_arc);
+        updated_cache.last_accessed_ms = self.now_ms;
         self.staged_docs.insert(id, updated_cache);
 
         self.actions.push(StagedAction::DocChange(StagedDocChange {
@@ -1231,12 +1370,12 @@ impl WriteTx<'_> {
             }));
         }
         doc.retired = true;
+        doc.last_accessed_ms = self.now_ms;
         let last_value = Arc::clone(&doc.value);
         let address = doc.address.clone();
         self.staged_docs.insert(id, doc.clone());
-        self.touched_keys.insert(TouchKey::DocumentId(id));
-        self.touched_keys
-            .insert(TouchKey::DocumentAddress(address.clone()));
+        self.touched_deferred_ids.insert(id);
+        self.touched_deferred_addrs.insert(address.clone());
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::DocumentRetire { id }),
             cache_insert: Some((id, doc)),

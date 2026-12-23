@@ -6,26 +6,25 @@ mod tools;
 
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    BoxFuture, CommitOptions, EntryDraft, EntryId, NextTaskState, Session, SessionError,
-    SubmissionStatus, TaskHandler, TaskOutcome, TaskRecord, TaskRuntime, WakeReason,
+    BoxFuture, CommitOptions, ConversationId, EntryId, NextTaskState, Session, SessionError,
+    TaskHandler, TaskId, TaskOutcome, TaskRecord, TaskRuntime, WakeReason,
 };
-use pcode_extension::{RunAnswerReason, RunCut, RunEnd, RunSummary};
+use pcode_extension::{RunAnswerReason, RunCut};
 use pcode_harness_domain::{
-    DOC_AGENT, DOC_LIVE, ENTRY_TOOL_RESULT, GenerationCheckpoint, LiveState, ModelMessage,
-    PrepareTrigger, RunFailure, RunStage, TASK_GENERATION, ToolCallBlock, ToolResultMessage,
-    live_doc_spec,
+    DOC_LIVE, GenerationCheckpoint, LiveState, ModelMessage, PrepareTrigger, RunStage,
+    TASK_GENERATION, ToolCallBlock,
 };
-use pcode_harness_public::{AgentState, HarnessSettings, RunFailureReason};
-use serde_json::json;
+use pcode_harness_public::{HarnessSettings, RunFailureReason};
 use std::sync::Arc;
 
-use crate::shared::doc_ops::{
-    convert_partial_stream_in_tx, encode_model_message, read_candidate_doc_typed, read_doc_typed,
-    write_doc_diff,
+use crate::shared::cleanup::{
+    ConcludeRunMode, ConcludeRunParams, ConcludedRun, conclude_active_run_in_tx,
 };
+use crate::shared::context_cache::ContextCache;
+use crate::shared::doc_ops::read_candidate_doc_typed;
 use crate::shared::model_types::{DeferredHandle, ModelCallOptions, ModelRef, Reporter};
+use crate::shared::run_end::{RunEndPort, run_on_run_end_hooks};
 
-use self::settle::{notify_run_end, settle_run_inputs_in_tx};
 use super::types::{GenerationExtensionPort, GenerationModelPort};
 
 pub struct GenerationTaskHandler {
@@ -34,6 +33,8 @@ pub struct GenerationTaskHandler {
     pub(super) extensions: Arc<dyn GenerationExtensionPort>,
     pub(super) settings: HarnessSettings,
     pub(super) reporter: Reporter,
+    pub(super) context_cache: ContextCache,
+    pub(super) run_end: Option<Arc<dyn RunEndPort>>,
 }
 
 impl std::fmt::Debug for GenerationTaskHandler {
@@ -54,13 +55,70 @@ impl GenerationTaskHandler {
         settings: HarnessSettings,
         reporter: Reporter,
     ) -> Self {
+        let context_cache = ContextCache::new(session.clone());
         Self {
             session,
             provider,
             extensions,
             settings,
             reporter,
+            context_cache,
+            run_end: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_context_cache(mut self, context_cache: ContextCache) -> Self {
+        self.context_cache = context_cache;
+        self
+    }
+
+    #[must_use]
+    pub fn with_run_end(mut self, run_end: Arc<dyn RunEndPort>) -> Self {
+        self.run_end = Some(run_end);
+        self
+    }
+
+    pub(super) async fn finish_staged_run_end(
+        &self,
+        task_id: TaskId,
+        result: Result<Option<ConcludedRun>, SessionError>,
+    ) -> Result<(), SessionError> {
+        match result {
+            Ok(Some(ConcludedRun {
+                conversation_id,
+                run_end,
+                agent,
+                ..
+            })) => {
+                if let Some(ref dispatcher) = self.run_end {
+                    dispatcher.spawn_staged(task_id);
+                } else {
+                    let resolved = self.extensions.resolve_agent(&agent);
+                    if !resolved.hooks.is_empty() {
+                        let ctx = self.extensions.run_end_context(conversation_id);
+                        run_on_run_end_hooks(&resolved.hooks, &run_end, &*ctx, &self.reporter)
+                            .await;
+                    }
+                }
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                if let Some(ref dispatcher) = self.run_end {
+                    dispatcher.discard_staged(task_id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn stage_concluded_hook(
+        &self,
+    ) -> Option<(Arc<dyn GenerationExtensionPort>, Arc<dyn RunEndPort>)> {
+        self.run_end
+            .as_ref()
+            .map(|port| (Arc::clone(&self.extensions), Arc::clone(port)))
     }
 
     pub(super) fn is_cut_off(&self, task: &TaskRecord) -> bool {
@@ -88,13 +146,18 @@ impl GenerationTaskHandler {
 
     async fn load_unstarted_calls(
         &self,
+        cid: ConversationId,
         assistant_eid: EntryId,
         pending_ids: &[String],
     ) -> Result<Vec<ToolCallBlock>, SessionError> {
         if pending_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(entry) = self.session.get_entry(assistant_eid).await? else {
+        let Some(entry) = self
+            .context_cache
+            .get_entry_cached(cid, assistant_eid)
+            .await?
+        else {
             return Ok(Vec::new());
         };
         let mut by_id = Vec::new();
@@ -172,53 +235,6 @@ impl GenerationTaskHandler {
     }
 }
 
-fn append_unstarted_abort_results(
-    w: &mut pcode_durable_engine::WriteTx<'_>,
-    cid: pcode_durable_engine::ConversationId,
-    tid: pcode_durable_engine::TaskId,
-    live: &LiveState,
-    unstarted: &[ToolCallBlock],
-) -> Result<Option<EntryId>, SessionError> {
-    let mut last_eid = None;
-    for call in unstarted {
-        let unoffered = live
-            .tools
-            .iter()
-            .find(|s| s.call_id == call.id)
-            .is_some_and(|s| s.unoffered);
-        let (code, text) = if unoffered {
-            (
-                "tool_unavailable",
-                format!("Tool `{}` is not available (tool_unavailable)", call.name),
-            )
-        } else {
-            ("aborted", format!("Tool `{}` was aborted", call.name))
-        };
-        let msg = ModelMessage::ToolResult(ToolResultMessage::text(
-            call.id.clone(),
-            call.name.clone(),
-            text.clone(),
-            true,
-        ));
-        let encoded = encode_model_message(&msg)?;
-        let eid = w.append_entry(
-            cid,
-            EntryDraft {
-                kind: ENTRY_TOOL_RESULT.to_owned(),
-                model: Some(vec![encoded]),
-                data: Some(json!({
-                    "diagnostics": [{ "severity": "error", "code": code, "message": text }]
-                })),
-                head: None,
-                edits: Vec::new(),
-                by_task_id: Some(tid),
-            },
-        )?;
-        last_eid = Some(eid);
-    }
-    Ok(last_eid)
-}
-
 const fn checkpoint_answer(cp: Option<&GenerationCheckpoint>) -> Option<EntryId> {
     match cp {
         Some(
@@ -235,6 +251,39 @@ const fn checkpoint_answer(cp: Option<&GenerationCheckpoint>) -> Option<EntryId>
             | GenerationCheckpoint::AfterTools { .. },
         )
         | None => None,
+    }
+}
+
+fn build_abort_conclude_mode(
+    stage: Option<RunStage>,
+    cp_answer: Option<EntryId>,
+    unstarted: &[ToolCallBlock],
+) -> ConcludeRunMode<'_> {
+    let answered_id = match stage {
+        Some(RunStage::Yielding { answer }) => Some(answer),
+        Some(RunStage::AfterRun) => cp_answer,
+        Some(RunStage::Active) | None => None,
+    };
+    match answered_id {
+        Some(answer) => ConcludeRunMode::Answered {
+            answer,
+            summary_reason: RunAnswerReason::Answer,
+            last: answer,
+            cut: Some(RunCut::Aborted),
+            apply_final_boundary: false,
+            convert_partial_stream: true,
+            partial_error: Some("aborted".to_owned()),
+            unstarted_abort_calls: unstarted,
+        },
+        None => ConcludeRunMode::Failed {
+            reason: RunFailureReason::Aborted,
+            detail: None,
+            last_hint: None,
+            set_run_failure: stage != Some(RunStage::AfterRun),
+            apply_after_failed_run: false,
+            convert_partial_stream: true,
+            unstarted_abort_calls: unstarted,
+        },
     }
 }
 
@@ -374,21 +423,46 @@ impl TaskHandler for GenerationTaskHandler {
                     assistant,
                     ref pending,
                     ..
-                }) => self.load_unstarted_calls(assistant, pending).await?,
+                }) => self.load_unstarted_calls(cid, assistant, pending).await?,
                 _ => Vec::new(),
             };
             let cp_answer = checkpoint_answer(parsed_cp.as_ref());
+            let settings = self.settings.clone();
             let now_ms = runtime.now_ms();
+            let stage_hook = self.stage_concluded_hook();
 
-            let run_end = runtime
+            let result = runtime
                 .commit_with_read(
                     CommitOptions::default(),
-                    async move |_tx, _cur| Ok(()),
-                    move |w, _cur, ()| {
-                        let run_end =
-                            commit_abort_in_tx(w, cid, tid, &unstarted, cp_answer, now_ms)?;
+                    move |tx, _cur| tx.latest_active_head(cid),
+                    move |w, _cur, fresh_head| {
+                        let mut active_start = fresh_head;
+                        let live: LiveState = read_candidate_doc_typed(w, cid, DOC_LIVE)?;
+                        let stage = live.run.as_ref().map(|r| r.stage);
+                        let mode = build_abort_conclude_mode(stage, cp_answer, &unstarted);
+                        let concluded = conclude_active_run_in_tx(
+                            w,
+                            ConcludeRunParams {
+                                conversation_id: cid,
+                                task_id: tid,
+                                require_matching_task_id: false,
+                                settings: &settings,
+                                active_start: &mut active_start,
+                                now_ms,
+                                mode,
+                            },
+                        )?;
+                        if let (Some(c), Some((ext, port))) = (&concluded, &stage_hook) {
+                            let hooks = ext.resolve_agent(&c.agent).hooks;
+                            port.stage_for_publish(
+                                tid,
+                                c.conversation_id,
+                                hooks,
+                                c.run_end.clone(),
+                            );
+                        }
                         Ok((
-                            run_end,
+                            concluded,
                             Some(NextTaskState::Terminal {
                                 outcome: TaskOutcome::Aborted {
                                     reason: Some("aborted".to_owned()),
@@ -398,87 +472,9 @@ impl TaskHandler for GenerationTaskHandler {
                         ))
                     },
                 )
-                .await?;
+                .await;
 
-            let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-            let resolved = self.extensions.resolve_agent(&agent);
-            let run_end_ctx = self.extensions.run_end_context(cid);
-            notify_run_end(&resolved, &run_end, &*run_end_ctx, &self.reporter).await;
-            Ok(())
+            self.finish_staged_run_end(tid, result).await
         })
     }
-}
-
-fn commit_abort_in_tx(
-    w: &mut pcode_durable_engine::WriteTx<'_>,
-    cid: pcode_durable_engine::ConversationId,
-    tid: pcode_durable_engine::TaskId,
-    unstarted: &[ToolCallBlock],
-    cp_answer: Option<EntryId>,
-    now_ms: u64,
-) -> Result<RunEnd, SessionError> {
-    let mut live: LiveState = read_candidate_doc_typed(w, cid, DOC_LIVE)?;
-    let partial_eid =
-        convert_partial_stream_in_tx(w, cid, tid, &mut live, Some("aborted".to_owned()))?;
-    let synth_last = append_unstarted_abort_results(w, cid, tid, &live, unstarted)?;
-    let stage = live.run.as_ref().map(|r| r.stage);
-    let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
-    let answered_id = match stage {
-        Some(RunStage::Yielding { answer }) => Some(answer),
-        Some(RunStage::AfterRun) => cp_answer,
-        Some(RunStage::Active) | None => None,
-    };
-
-    let run_end = if let Some(answer) = answered_id {
-        settle_run_inputs_in_tx(
-            w,
-            &mut live,
-            SubmissionStatus::Done,
-            Some(answer),
-            None,
-            now_ms,
-        )?;
-        RunEnd::Answered {
-            task_id: tid,
-            summary: RunSummary {
-                reason: RunAnswerReason::Answer,
-                first: first_entry.unwrap_or(answer),
-                answer,
-                last: synth_last.or(partial_eid).unwrap_or(answer).max(answer),
-            },
-            cut: Some(RunCut::Aborted),
-        }
-    } else {
-        let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
-        settle_run_inputs_in_tx(
-            w,
-            &mut live,
-            SubmissionStatus::Unanswered,
-            None,
-            Some(RunFailureReason::Aborted.as_str()),
-            now_ms,
-        )?;
-        if stage != Some(RunStage::AfterRun) {
-            live.run_failure = Some(RunFailure {
-                task_id: tid,
-                inputs: failed_inputs,
-                reason: RunFailureReason::Aborted,
-                detail: None,
-                first_entry,
-            });
-        }
-        RunEnd::Unanswered {
-            task_id: tid,
-            reason: RunFailureReason::Aborted.as_str().to_owned(),
-            detail: None,
-            first: first_entry,
-            last: synth_last.or(partial_eid).or(first_entry),
-        }
-    };
-
-    live.generation_message = None;
-    live.tools.clear();
-    live.nested_tools.clear();
-    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-    Ok(run_end)
 }

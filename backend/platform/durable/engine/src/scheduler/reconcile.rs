@@ -1,8 +1,7 @@
 use pcode_delta::JsonValue;
 use pcode_durable_core::{
-    AbortReason, ConversationRecord, SessionError, TaskBlockedReason, TaskEnvelopeData,
+    AbortReason, ActiveTaskGraph, SessionError, TaskBlockedReason, TaskEnvelopeData,
     TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, derive_cascade_marks,
-    derive_fail_fast_marks, has_live_ordinary_owned_work,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -59,21 +58,67 @@ pub(super) fn resolve_handler_for_task(
     }
 }
 
+pub(crate) fn drain_completing_ancestors(
+    w: &mut WriteTx<'_>,
+    now_ms: u64,
+    on_cleanup: Option<&TerminalCleanupFn>,
+) -> Result<bool, SessionError> {
+    let mut any_drained = false;
+    loop {
+        let graph = ActiveTaskGraph::from_records(
+            w.collect_candidate_tasks()?,
+            w.collect_candidate_conversations()?,
+        );
+        let drainable = graph.drainable_completing_tasks();
+        if drainable.is_empty() {
+            break;
+        }
+        for pid in drainable {
+            let Some(mut rec) = w.candidate_task(pid)? else {
+                continue;
+            };
+            let mut env = TaskEnvelopeData::from_record(&rec)?;
+            let TaskEnvelopeState::Completing { outcome } = env.state else {
+                continue;
+            };
+            let final_outcome = outcome.clone();
+            env.memos.clear();
+            env.state = TaskEnvelopeState::Terminal { outcome };
+            rec.ended_at = Some(now_ms);
+            env.write_into(&mut rec)?;
+            w.upsert_task(rec.clone())?;
+            let _retired = w.retire_task_docs(rec.id)?;
+            if matches!(
+                final_outcome,
+                TaskOutcome::Faulted { .. } | TaskOutcome::Orphaned { .. }
+            ) && let Some(cleanup) = on_cleanup
+            {
+                cleanup(w, &rec, &final_outcome)?;
+            }
+            any_drained = true;
+        }
+    }
+    Ok(any_drained)
+}
+
 pub(super) fn write_scheduler_outcome(
     w: &mut WriteTx<'_>,
     mut record: TaskRecord,
     outcome: TaskOutcome,
     now_ms: u64,
     on_cleanup: Option<&TerminalCleanupFn>,
-) -> Result<(), SessionError> {
+) -> Result<TaskRecord, SessionError> {
     let mut env = TaskEnvelopeData::from_record(&record)?;
     env.memos.clear();
-    let tasks = w.collect_candidate_tasks()?;
-    let convs = w.collect_candidate_conversations()?;
-    if has_live_ordinary_owned_work(record.id, &tasks, &convs) {
+    let graph = ActiveTaskGraph::from_records(
+        w.collect_candidate_tasks()?,
+        w.collect_candidate_conversations()?,
+    );
+    if graph.has_live_ordinary_owned_work(record.id) {
         env.state = TaskEnvelopeState::Completing { outcome };
         env.write_into(&mut record)?;
-        w.upsert_task(record)?;
+        w.upsert_task(record.clone())?;
+        Ok(record)
     } else {
         let final_outcome = outcome.clone();
         env.state = TaskEnvelopeState::Terminal { outcome };
@@ -88,8 +133,9 @@ pub(super) fn write_scheduler_outcome(
         {
             cleanup(w, &record, &final_outcome)?;
         }
+        let _drained = drain_completing_ancestors(w, now_ms, on_cleanup)?;
+        Ok(record)
     }
-    Ok(())
 }
 
 pub(super) async fn reconcile_on_open(
@@ -97,7 +143,7 @@ pub(super) async fn reconcile_on_open(
     on_cleanup: Option<TerminalCleanupFn>,
 ) -> Result<OpenReconcileSnapshot, SessionError> {
     let snapshot = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let tasks = w.collect_candidate_tasks()?;
                 let open_watermark_task_id = tasks.iter().map(|t| t.id).max();
@@ -139,7 +185,7 @@ pub(super) async fn mark_abandon_on_restart_tasks(
         return Ok((false, Vec::new()));
     }
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let tasks = w.collect_candidate_tasks()?;
                 let by_id: BTreeMap<_, _> = tasks.iter().map(|t| (t.id, t.clone())).collect();
@@ -180,7 +226,7 @@ pub(super) async fn mark_abandon_on_restart_tasks(
 
 pub(super) async fn close_running_tasks(session: &Session) -> Result<(), SessionError> {
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let tasks = w.collect_candidate_tasks()?;
                 for mut rec in tasks {
@@ -200,18 +246,6 @@ pub(super) async fn close_running_tasks(session: &Session) -> Result<(), Session
         .await
 }
 
-pub(super) fn needs_graph_reconcile(tasks: &[TaskRecord], convs: &[ConversationRecord]) -> bool {
-    if !derive_cascade_marks(tasks, convs).is_empty() {
-        return true;
-    }
-    if !derive_fail_fast_marks(tasks).is_empty() {
-        return true;
-    }
-    tasks.iter().any(|rec| {
-        rec.status == TaskStatus::Completing && !has_live_ordinary_owned_work(rec.id, tasks, convs)
-    })
-}
-
 pub(super) async fn reconcile_graph(
     session: &Session,
     on_cleanup: Option<TerminalCleanupFn>,
@@ -219,7 +253,7 @@ pub(super) async fn reconcile_graph(
     let now_ms = session.clock().now_ms();
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let tasks = w.collect_candidate_tasks()?;
                 let convs = w.collect_candidate_conversations()?;
@@ -245,7 +279,11 @@ pub(super) async fn reconcile_graph(
                     }
                 }
 
-                for tid in derive_fail_fast_marks(&tasks) {
+                let mut graph = ActiveTaskGraph::from_records(w.collect_candidate_tasks()?, convs);
+                for &tid in w.failed_terminal_wait_targets() {
+                    graph.mark_terminal_non_completed(tid);
+                }
+                for tid in graph.derive_fail_fast_marks() {
                     if let Some(mut rec) = w.candidate_task(tid)?
                         && !rec.abort_requested
                     {
@@ -260,25 +298,8 @@ pub(super) async fn reconcile_graph(
                     }
                 }
 
-                let updated_tasks = w.collect_candidate_tasks()?;
-                for rec in &updated_tasks {
-                    if rec.status != TaskStatus::Completing {
-                        continue;
-                    }
-                    if has_live_ordinary_owned_work(rec.id, &updated_tasks, &convs) {
-                        continue;
-                    }
-                    let env = TaskEnvelopeData::from_record(rec)?;
-                    if let TaskEnvelopeState::Completing { outcome } = env.state {
-                        write_scheduler_outcome(
-                            w,
-                            rec.clone(),
-                            outcome,
-                            now_ms,
-                            on_cleanup.as_ref(),
-                        )?;
-                        changed = true;
-                    }
+                if drain_completing_ancestors(w, now_ms, on_cleanup.as_ref())? {
+                    changed = true;
                 }
 
                 Ok((changed, newly_marked))

@@ -128,8 +128,8 @@ pub async fn abort_conversation(
     let include_background = matches!(scope, AbortScope::IncludeBackground);
 
     let (mut withdrawn, aborted_tasks) = session
-        .commit(CommitOptions::default(), async move |tx| {
-            let Some(_conv) = tx.conversation(conversation_id).await? else {
+        .commit(CommitOptions::default(), move |tx| {
+            let Some(_conv) = tx.conversation(conversation_id)? else {
                 return Err(SessionError::ConversationNotFound {
                     id: conversation_id,
                 });
@@ -238,7 +238,7 @@ pub async fn wait_for_conversation_idle(
     let session = scheduler.session();
     let mut commits = session.observe_commits()?;
     let mut tasks_by_id: BTreeMap<TaskId, TaskRecord> = session
-        .scan_all_tasks()
+        .scan_active_tasks()
         .await?
         .into_iter()
         .map(|t| (t.id, t))
@@ -283,7 +283,7 @@ pub async fn wait_for_session_idle(
     let session = scheduler.session();
     let mut commits = session.observe_commits()?;
     let mut tasks_by_id: BTreeMap<TaskId, TaskRecord> = session
-        .scan_all_tasks()
+        .scan_active_tasks()
         .await?
         .into_iter()
         .map(|t| (t.id, t))

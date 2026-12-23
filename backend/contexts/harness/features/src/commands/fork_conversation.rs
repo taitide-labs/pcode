@@ -13,7 +13,8 @@ pub async fn fork_conversation(
 ) -> Result<ConversationId, HarnessError> {
     let now_ms = session.clock().now_ms();
     let cid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
+            tx.prepare_fork(parent_id, at_entry_id)?;
             tx.write(move |w| {
                 let child_id = w.fork_conversation(parent_id, at_entry_id, ownership)?;
                 let has_agent = w

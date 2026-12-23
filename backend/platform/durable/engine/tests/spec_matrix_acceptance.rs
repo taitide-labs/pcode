@@ -766,7 +766,7 @@ impl TaskHandler for BarrierHandler {
 async fn seed_sleep_task_and_doc(session: &Session) -> (ConversationId, TaskId, DocumentId) {
     let doc_spec = latest_spec("app.concurrent");
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let tid = w.create_task(
@@ -825,7 +825,7 @@ async fn slow_disk_group_commit_preserves_concurrent_signal_and_abort_without_lo
     let (sig_res, abort_res, doc_a, doc_b) = tokio::join!(
         sched_sig.deliver_signal(tid, &sig_spec, "k1", json!({ "ok": true })),
         sched_abort.abort_task(tid),
-        s_doc_a.commit(CommitOptions::default(), async move |tx| {
+        s_doc_a.commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.change_doc(doc_id, &doc_spec_a, |c| {
                     if let Some(obj) = c.state_mut().as_object_mut() {
@@ -835,7 +835,7 @@ async fn slow_disk_group_commit_preserves_concurrent_signal_and_abort_without_lo
                 })
             })
         }),
-        s_doc_b.commit(CommitOptions::default(), async move |tx| {
+        s_doc_b.commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.change_doc(doc_id, &doc_spec_b, |c| {
                     if let Some(obj) = c.state_mut().as_object_mut() {
@@ -905,7 +905,7 @@ async fn panic_in_concurrent_task_handler_self_heals_to_faulted_and_wakes_parent
     let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
     let (panic_tid, parent_tid) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let opts = TaskCreateOptions {
@@ -962,12 +962,11 @@ async fn warm_cache_snapshot_and_deferred_streaming_perform_zero_storage_reads_a
 
     let spec = latest_spec("app.stream");
     let (cid, did) = session
-        .commit(CommitOptions::default(), async move |tx| {
-            let s = spec.clone();
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let did = w.create_doc(
-                    &s,
+                    &spec,
                     DocumentScope::Conversation {
                         conversation_id: cid,
                         policy: ConversationDocPolicy::Latest {
@@ -1003,7 +1002,7 @@ async fn warm_cache_snapshot_and_deferred_streaming_perform_zero_storage_reads_a
                 CommitOptions {
                     persistence: Persistence::Deferred { within_ms: 60_000 },
                 },
-                async move |tx| {
+                move |tx| {
                     tx.write(move |w| {
                         w.change_doc(did, &s, |c| {
                             if let Some(obj) = c.state_mut().as_object_mut() {
@@ -1056,7 +1055,7 @@ async fn active_task_graph_stays_bounded_and_completing_drains_across_220_lifecy
     let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
     let cid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await
@@ -1065,7 +1064,7 @@ async fn active_task_graph_stays_bounded_and_completing_drains_across_220_lifecy
     let mut parent_ids = Vec::with_capacity(220);
     for _ in 0..220usize {
         let tid = session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(move |w| {
                     w.create_task(
                         "app.parent",
@@ -1139,7 +1138,7 @@ async fn dropping_public_session_future_at_every_pending_yield_preserves_progres
         .expect("open session");
 
     let cid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await
@@ -1153,24 +1152,21 @@ async fn dropping_public_session_future_at_every_pending_yield_preserves_progres
 
     for poll_budget in 0..8usize {
         let s = session.clone();
-        let mut fut = Pin::from(Box::new(s.commit(
-            CommitOptions::default(),
-            async move |tx| {
-                tx.write(move |w| {
-                    w.append_entry(
-                        cid,
-                        EntryDraft {
-                            kind: "sys.user".to_owned(),
-                            model: None,
-                            data: Some(json!({ "budget": poll_budget })),
-                            head: None,
-                            edits: Vec::new(),
-                            by_task_id: None,
-                        },
-                    )
-                })
-            },
-        )));
+        let mut fut = Pin::from(Box::new(s.commit(CommitOptions::default(), move |tx| {
+            tx.write(move |w| {
+                w.append_entry(
+                    cid,
+                    EntryDraft {
+                        kind: "sys.user".to_owned(),
+                        model: None,
+                        data: Some(json!({ "budget": poll_budget })),
+                        head: None,
+                        edits: Vec::new(),
+                        by_task_id: None,
+                    },
+                )
+            })
+        })));
         for _ in 0..poll_budget {
             if matches!(fut.as_mut().poll(&mut cx), Poll::Ready(_)) {
                 break;
@@ -1181,7 +1177,7 @@ async fn dropping_public_session_future_at_every_pending_yield_preserves_progres
 
     let final_eid = tokio::time::timeout(
         Duration::from_secs(3),
-        session.commit(CommitOptions::default(), async move |tx| {
+        session.commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.append_entry(
                     cid,
@@ -1260,7 +1256,7 @@ async fn ref_model_append_entry(
         return Ok(());
     };
     let eid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.append_entry(
                     cid,
@@ -1294,7 +1290,7 @@ async fn apply_ref_model_op(
     match op {
         ModelOp::CreateConv => {
             let cid = session
-                .commit(CommitOptions::default(), async move |tx| {
+                .commit(CommitOptions::default(), move |tx| {
                     tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
                 })
                 .await
@@ -1313,7 +1309,7 @@ async fn apply_ref_model_op(
             }
             let spec = latest_spec("app.ref");
             let did = session
-                .commit(CommitOptions::default(), async move |tx| {
+                .commit(CommitOptions::default(), move |tx| {
                     tx.write(move |w| {
                         w.create_doc(
                             &spec,
@@ -1341,7 +1337,7 @@ async fn apply_ref_model_op(
             let doc_id = *did;
             let spec = latest_spec("app.ref");
             session
-                .commit(CommitOptions::default(), async move |tx| {
+                .commit(CommitOptions::default(), move |tx| {
                     tx.write(move |w| {
                         w.change_doc(doc_id, &spec, |c| {
                             if let Some(obj) = c.state_mut().as_object_mut() {
@@ -1363,7 +1359,7 @@ async fn apply_ref_model_op(
                 return Ok(());
             };
             session
-                .commit(CommitOptions::default(), async move |tx| {
+                .commit(CommitOptions::default(), move |tx| {
                     tx.write(move |w| w.retire_doc(did))
                 })
                 .await
@@ -1436,7 +1432,7 @@ proptest! {
 
 async fn run_crash_workload(session: &Session) -> bool {
     let cid_res = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await;
@@ -1445,7 +1441,7 @@ async fn run_crash_workload(session: &Session) -> bool {
     };
     for i in 0..4u32 {
         if session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(move |w| {
                     w.append_entry(
                         cid,
@@ -1510,7 +1506,7 @@ async fn crash_countdown_exhaustion_recovers_deterministically_with_integrity() 
         let reopened = Session::open(reopened_dyn, session_opts(Arc::new(SimClock::new(2_000))))
             .expect("reopen session");
         let new_cid = reopened
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
             })
             .await
@@ -1542,7 +1538,7 @@ async fn unified_scheduler_enforces_mode_conflict_and_four_step_close_without_re
     let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
     let tid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 w.create_task(
@@ -1573,7 +1569,7 @@ async fn unified_scheduler_enforces_mode_conflict_and_four_step_close_without_re
     assert!(matches!(outcome, TaskOutcome::Completed { .. }));
 
     let tid2 = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 w.create_task(

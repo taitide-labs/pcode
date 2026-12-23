@@ -2539,6 +2539,7 @@ dependencies = [
 name = "pcode-durable-engine"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "pcode-backend-core",
  "pcode-delta",
  "pcode-durable-core",

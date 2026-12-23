@@ -903,7 +903,7 @@ async fn builtin_restart_limit_preserves_answered_finish_phase() {
         .expect("create conv");
 
     let (gen_id, answer_eid) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let ans = ModelMessage::assistant(AssistantMessage {
                     provider: "default".to_owned(),
@@ -1018,7 +1018,7 @@ async fn create_conversation_patch_inheritance_and_cascading_abort() {
     .expect("create parent");
 
     let owner_tid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.create_task(
                     "ext.parent_worker",
@@ -1072,7 +1072,7 @@ async fn create_conversation_patch_inheritance_and_cascading_abort() {
     );
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 mutate_doc_in_tx::<LiveState, _, _>(w, child_cid, &live_doc_spec(), |live| {
                     live.run = Some(RunState::new_active(owner_tid, Vec::new(), None));
@@ -1200,10 +1200,9 @@ async fn incremental_conversation_view_watch_trims_window_and_session_usage_sums
         };
         let settings_ref = settings.clone();
         let _outcome = session
-            .commit(CommitOptions::default(), async move |tx| {
-                let prepared = prepare_admit(&tx, &settings_ref, parent_cid, draft)
-                    .await
-                    .expect("prepare_admit");
+            .commit(CommitOptions::default(), move |tx| {
+                let prepared =
+                    prepare_admit(&tx, &settings_ref, parent_cid, draft).expect("prepare_admit");
                 tx.write(move |w| Ok(commit_admit(w, prepared).expect("commit_admit")))
             })
             .await
@@ -1236,7 +1235,7 @@ async fn incremental_conversation_view_watch_trims_window_and_session_usage_sums
     );
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 mutate_doc_in_tx::<UsageState, _, _>(
                     w,

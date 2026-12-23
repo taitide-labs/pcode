@@ -149,7 +149,7 @@ async fn extension_commit_batch_crash_recovery_has_zero_duplicates_on_replay() {
         .expect("create conv");
     let task_id = h1
         .session()
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 w.create_task(
                     "ext.atomic.batch",
@@ -354,7 +354,7 @@ async fn extension_commit_batch_rejects_sys_prefix_forward_local_ref_and_duplica
         let _tid = env
             .harness
             .session()
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     w.create_task(
                         "ext.batch.acl",
@@ -498,7 +498,7 @@ async fn v1_golden_fixture_upgrades_cleanly_and_rejects_unknown_higher_version()
 
         let (v1_tid, v99_tid) = h1
             .session()
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     let v1_tid = w.create_task(
                         "ext.golden.job",

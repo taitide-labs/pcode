@@ -152,7 +152,17 @@ pub(crate) fn message_text(raw: &JsonValue) -> String {
         Ok(ModelMessage::User(u)) => u.text_content(),
         Ok(ModelMessage::Assistant(a)) => a.text_content(),
         Ok(ModelMessage::ToolResult(t)) => t.text_content(),
-        Ok(ModelMessage::System(s)) => s.content,
+        Ok(ModelMessage::System(s)) => {
+            if s.content.is_empty() {
+                s.sections
+                    .into_iter()
+                    .filter_map(|(_, val)| val)
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            } else {
+                s.content
+            }
+        }
         Ok(_) | Err(_) => raw
             .get("content")
             .and_then(JsonValue::as_str)

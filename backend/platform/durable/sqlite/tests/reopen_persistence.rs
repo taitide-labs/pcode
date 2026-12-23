@@ -45,7 +45,7 @@ async fn sqlite_session_allocates_globally_unique_monotonic_ids_across_reopens()
             checkpoint_when: Arc::new(|_, _, info| info.deltas_since_base >= 16),
         };
         let (cid, eid, did, tid, sid) = session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(move |w| {
                     let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                     let eid = w.append_entry(
@@ -106,7 +106,7 @@ async fn sqlite_session_allocates_globally_unique_monotonic_ids_across_reopens()
 
     let reopened = open_sqlite_session(&db_path, 2_000).expect("reopen sqlite session");
     let next_cid = reopened
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await

@@ -468,6 +468,7 @@ impl ExtensionRegistry {
             ..ResolvedAgent::default()
         };
 
+        let mut raw_tool_order: Vec<String> = Vec::new();
         let mut raw_tools: BTreeMap<String, Arc<dyn ToolHandler>> = BTreeMap::new();
         let mut section_order: Vec<String> = Vec::new();
         let mut section_map: BTreeMap<String, Arc<dyn PromptSectionHandler>> = BTreeMap::new();
@@ -478,6 +479,9 @@ impl ExtensionRegistry {
             }
             for tool in bundle.tools() {
                 let name = tool.descriptor().name;
+                if !raw_tools.contains_key(&name) {
+                    raw_tool_order.push(name.clone());
+                }
                 raw_tools.insert(name, tool);
             }
             for section in bundle.sections() {
@@ -496,7 +500,7 @@ impl ExtensionRegistry {
         }
 
         let wrapped_tools = self.apply_tool_wrappers(raw_tools, &selected);
-        classify_agent_tools(agent, wrapped_tools, &mut resolved);
+        classify_agent_tools(agent, &raw_tool_order, &wrapped_tools, &mut resolved);
         resolved.sections = self.apply_section_wrappers(section_order, section_map, &selected);
         resolved
     }
@@ -688,44 +692,101 @@ fn passes_filter(filter: Option<&SelectionFilter>, name: &str) -> bool {
     }
 }
 
-fn filter_explicitly_adds(filter: Option<&SelectionFilter>, name: &str) -> bool {
+fn explicit_filter_names(filter: Option<&SelectionFilter>) -> Vec<String> {
     match filter {
-        None => false,
-        Some(SelectionFilter::Exact(allow)) => allow.iter().any(|n| n == name),
-        Some(SelectionFilter::Patch { add, remove }) => {
-            add.iter().any(|n| n == name) && !remove.iter().any(|n| n == name)
-        }
+        None => Vec::new(),
+        Some(SelectionFilter::Exact(allow)) => allow.clone(),
+        Some(SelectionFilter::Patch { add, remove }) => add
+            .iter()
+            .filter(|name| !remove.iter().any(|r| r == *name))
+            .cloned()
+            .collect(),
     }
 }
 
 fn classify_agent_tools(
     agent: &AgentState,
-    wrapped_tools: BTreeMap<String, Arc<dyn ToolHandler>>,
+    tool_order: &[String],
+    wrapped_tools: &BTreeMap<String, Arc<dyn ToolHandler>>,
     resolved: &mut ResolvedAgent,
 ) {
-    for (name, tool) in wrapped_tools {
-        let desc = tool.descriptor();
-        if !passes_filter(agent.tools.as_ref(), &name) {
+    let unlocked_set: BTreeSet<&str> = agent.added_tools.iter().map(String::as_str).collect();
+
+    for name in tool_order {
+        let Some(tool) = wrapped_tools.get(name) else {
+            continue;
+        };
+        if !passes_filter(agent.tools.as_ref(), name) {
             continue;
         }
+        let desc = tool.descriptor();
         if desc.callers.contains(&ToolCaller::Tools) {
-            resolved.callable.insert(name.clone(), Arc::clone(&tool));
+            resolved.callable.insert(name.clone(), Arc::clone(tool));
         }
-        if desc.callers.contains(&ToolCaller::Model) {
-            let explicitly_enabled = agent.added_tools.iter().any(|n| n == &name)
-                || filter_explicitly_adds(agent.model_tools.as_ref(), &name)
-                || matches!(
-                    agent.tools.as_ref(),
-                    Some(SelectionFilter::Exact(allow)) if allow.iter().any(|n| n == &name)
-                );
-            let passes_model_filter = passes_filter(agent.model_tools.as_ref(), &name);
+        if desc.callers.contains(&ToolCaller::Model)
+            && passes_filter(agent.model_tools.as_ref(), name)
+            && !desc.deferred
+        {
+            resolved.tools.insert(name.clone(), Arc::clone(tool));
+        }
+    }
 
-            if passes_model_filter && (!desc.deferred || explicitly_enabled) {
-                resolved.tools.insert(name, tool);
-            } else if desc.deferred {
-                resolved.deferred.insert(name.clone());
-                resolved.deferred_descriptors.insert(name, desc);
-            }
+    let mut static_explicit = Vec::new();
+    if let Some(SelectionFilter::Exact(allow)) = agent.tools.as_ref() {
+        static_explicit.extend(allow.iter().cloned());
+    }
+    static_explicit.extend(explicit_filter_names(agent.model_tools.as_ref()));
+
+    for name in static_explicit {
+        if unlocked_set.contains(name.as_str()) || resolved.tools.get(&name).is_some() {
+            continue;
+        }
+        let Some(tool) = wrapped_tools.get(&name) else {
+            continue;
+        };
+        if !passes_filter(agent.tools.as_ref(), &name)
+            || !passes_filter(agent.model_tools.as_ref(), &name)
+        {
+            continue;
+        }
+        let desc = tool.descriptor();
+        if desc.callers.contains(&ToolCaller::Model) {
+            resolved.tools.insert(name, Arc::clone(tool));
+        }
+    }
+
+    for name in &agent.added_tools {
+        if resolved.tools.get(name).is_some() {
+            continue;
+        }
+        let Some(tool) = wrapped_tools.get(name) else {
+            continue;
+        };
+        if !passes_filter(agent.tools.as_ref(), name)
+            || !passes_filter(agent.model_tools.as_ref(), name)
+        {
+            continue;
+        }
+        let desc = tool.descriptor();
+        if desc.callers.contains(&ToolCaller::Model) {
+            resolved.tools.insert(name.clone(), Arc::clone(tool));
+        }
+    }
+
+    for name in tool_order {
+        if resolved.tools.get(name).is_some() {
+            continue;
+        }
+        let Some(tool) = wrapped_tools.get(name) else {
+            continue;
+        };
+        if !passes_filter(agent.tools.as_ref(), name) {
+            continue;
+        }
+        let desc = tool.descriptor();
+        if desc.callers.contains(&ToolCaller::Model) && desc.deferred {
+            resolved.deferred.insert(name.clone());
+            resolved.deferred_descriptors.insert(name.clone(), desc);
         }
     }
 }

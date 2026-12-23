@@ -1,6 +1,6 @@
 use pcode_durable_core::{
-    AbortReason, AbortScope, ConversationId, SessionError, TaskEnvelopeData, TaskId, TaskOutcome,
-    TaskStatus, has_live_ordinary_owned_work, ordinary_conversation_live_tasks,
+    AbortReason, AbortScope, ActiveTaskGraph, ConversationId, SessionError, TaskEnvelopeData,
+    TaskId, TaskOutcome, TaskStatus, ordinary_conversation_live_tasks,
 };
 
 use crate::CommitOptions;
@@ -24,17 +24,19 @@ pub(super) async fn abort_task(
 
     let result = inner
         .session
-        .commit(CommitOptions::default(), async move |tx| {
-            let Some(record) = tx.task(task_id).await? else {
+        .commit(CommitOptions::default(), move |tx| {
+            let Some(record) = tx.task(task_id)? else {
                 return Ok(tx.read_only(AbortTaskResult::NotFound));
             };
             if record.status == TaskStatus::Terminal {
                 return Ok(tx.read_only(AbortTaskResult::AlreadyTerminal));
             }
             tx.write(move |w| {
-                let tasks = w.collect_candidate_tasks()?;
-                let convs = w.collect_candidate_conversations()?;
-                let has_children = has_live_ordinary_owned_work(task_id, &tasks, &convs);
+                let graph = ActiveTaskGraph::from_records(
+                    w.collect_candidate_tasks()?,
+                    w.collect_candidate_conversations()?,
+                );
+                let has_children = graph.has_live_ordinary_owned_work(task_id);
                 let mut target = record;
                 let mut env = TaskEnvelopeData::from_record(&target)?;
                 let upgrading_from_restart =
@@ -53,7 +55,7 @@ pub(super) async fn abort_task(
                 {
                     env.write_into(&mut target)?;
                     w.upsert_task(target.clone())?;
-                    write_scheduler_outcome(
+                    let _settled = write_scheduler_outcome(
                         w,
                         target,
                         TaskOutcome::Orphaned {
@@ -96,8 +98,8 @@ pub(super) async fn abort_conversation(
     let include_background = matches!(scope, AbortScope::IncludeBackground);
     let (marked, reached) = inner
         .session
-        .commit(CommitOptions::default(), async move |tx| {
-            let Some(_conv) = tx.conversation(conversation_id).await? else {
+        .commit(CommitOptions::default(), move |tx| {
+            let Some(_conv) = tx.conversation(conversation_id)? else {
                 return Err(SessionError::ConversationNotFound {
                     id: conversation_id,
                 });

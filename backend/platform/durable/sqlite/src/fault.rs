@@ -125,6 +125,13 @@ impl Storage for FaultInjectingStorage {
         self.inner.scan_entries(query, limit, cursor)
     }
 
+    fn latest_active_head(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<EntryId>, StorageError> {
+        self.inner.latest_active_head(conversation_id)
+    }
+
     fn get_task(&self, id: TaskId) -> Result<Option<TaskRecord>, StorageError> {
         self.inner.get_task(id)
     }

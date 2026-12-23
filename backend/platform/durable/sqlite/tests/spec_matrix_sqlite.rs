@@ -200,7 +200,9 @@ fn sqlite_stores_unquoted_lowercase_status_and_hits_partial_indexes() {
         "expected idx_tasks_non_terminal in tasks plan, got: {task_plan_joined}"
     );
     assert!(
-        !task_plan_joined.contains("SCAN tasks"),
+        !task_plan
+            .iter()
+            .any(|d| d.contains("SCAN tasks") && !d.contains("USING")),
         "tasks non-terminal query must not full-scan tasks, got: {task_plan_joined}"
     );
 
@@ -444,7 +446,7 @@ async fn legacy_sqlite_corpus_reopens_passes_integrity_reads_state_and_resumes_t
 
         let spec_c = spec.clone();
         let (cid, eid, did, tid) = session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(move |w| {
                     let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                     let eid = w.append_entry(

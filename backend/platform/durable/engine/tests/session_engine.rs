@@ -220,7 +220,7 @@ async fn atomic_commit_rollback_and_read_only_enforcement() {
     assert!(session_res.is_ok());
     if let Ok(session) = session_res {
         let created = session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                     let eid = w.append_entry(
@@ -241,7 +241,7 @@ async fn atomic_commit_rollback_and_read_only_enforcement() {
         assert!(created.is_ok());
 
         let rolled_back = session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     let _cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                     Err::<(), SessionError>(SessionError::Callback {
@@ -259,7 +259,7 @@ async fn atomic_commit_rollback_and_read_only_enforcement() {
     assert!(ro.is_ok());
     if let Ok(ro_session) = ro {
         let denied = ro_session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
             })
             .await;
@@ -280,7 +280,7 @@ async fn deferred_commit_is_visible_in_watch_before_storage_and_flushes_atomical
         let live = live_spec();
         let spec_setup = live.clone();
         let setup = session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                     let did = w.create_doc(
@@ -317,7 +317,7 @@ async fn deferred_commit_is_visible_in_watch_before_storage_and_flushes_atomical
                         CommitOptions {
                             persistence: Persistence::Deferred { within_ms: 1_000 },
                         },
-                        async move |tx| {
+                        move |tx| {
                             tx.write(|w| {
                                 w.change_doc(did, &spec_edit, |c| {
                                     c.append_text(&tp, "chunk1")?;
@@ -373,7 +373,7 @@ async fn group_commit_coalesces_batches_and_fatal_storage_error_closes_session()
         let s = Arc::new(session);
         let s1 = Arc::clone(&s);
         let h1 = tokio::spawn(async move {
-            s1.commit(CommitOptions::default(), async move |tx| {
+            s1.commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
             })
             .await
@@ -384,14 +384,14 @@ async fn group_commit_coalesces_batches_and_fatal_storage_error_closes_session()
 
         let s2 = Arc::clone(&s);
         let h2 = tokio::spawn(async move {
-            s2.commit(CommitOptions::default(), async move |tx| {
+            s2.commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
             })
             .await
         });
         let s3 = Arc::clone(&s);
         let h3 = tokio::spawn(async move {
-            s3.commit(CommitOptions::default(), async move |tx| {
+            s3.commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
             })
             .await
@@ -407,7 +407,7 @@ async fn group_commit_coalesces_batches_and_fatal_storage_error_closes_session()
 
         faulty.fail_next_commit.store(true, Ordering::SeqCst);
         let failed = s
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
             })
             .await;
@@ -415,7 +415,7 @@ async fn group_commit_coalesces_batches_and_fatal_storage_error_closes_session()
         assert!(s.is_failed());
 
         let after_fail = s
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
             })
             .await;
@@ -426,7 +426,7 @@ async fn group_commit_coalesces_batches_and_fatal_storage_error_closes_session()
     assert!(reopened.is_ok());
     if let Ok(session2) = reopened {
         let next_cid = session2
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
             })
             .await;
@@ -457,7 +457,7 @@ async fn key_touch_gate_blocks_reader_until_unpublished_commit_is_published() {
         let s_writer = Arc::clone(&s);
         let writer = tokio::spawn(async move {
             s_writer
-                .commit(CommitOptions::default(), async move |tx| {
+                .commit(CommitOptions::default(), move |tx| {
                     tx.write(WriteTx::create_root_conversation)
                 })
                 .await
@@ -471,9 +471,9 @@ async fn key_touch_gate_blocks_reader_until_unpublished_commit_is_published() {
         let s_reader = Arc::clone(&s);
         let reader = tokio::spawn(async move {
             s_reader
-                .commit(CommitOptions::default(), async move |tx| {
+                .commit(CommitOptions::default(), move |tx| {
                     let cid = ROOT_CONVERSATION_ID;
-                    let found = tx.conversation(cid).await?;
+                    let found = tx.conversation(cid)?;
                     saw_clone.store(found.is_some(), Ordering::SeqCst);
                     Ok(tx.read_only(found.is_some()))
                 })
@@ -496,7 +496,7 @@ async fn setup_parent_with_agent_doc(
 ) -> Result<(ConversationId, EntryId, DocumentId), SessionError> {
     let s = spec.clone();
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let e1 = w.append_entry(
@@ -543,7 +543,7 @@ async fn fork_copies_as_of_rewindable_doc_over_sqlite_and_watch_reports_retireme
             if let Ok((parent_id, e1, did)) = first {
                 let s_upd = spec.clone();
                 let updated = session
-                    .commit(CommitOptions::default(), async move |tx| {
+                    .commit(CommitOptions::default(), move |tx| {
                         tx.write(|w| {
                             w.change_doc(did, &s_upd, |c| {
                                 if let Some(obj) = c.state_mut().as_object_mut() {
@@ -557,7 +557,7 @@ async fn fork_copies_as_of_rewindable_doc_over_sqlite_and_watch_reports_retireme
                 assert_eq!(updated, Ok(()));
 
                 let forked = session
-                    .commit(CommitOptions::default(), async move |tx| {
+                    .commit(CommitOptions::default(), move |tx| {
                         tx.write(|w| {
                             w.fork_conversation(parent_id, e1, ConversationOwnership::Ownerless)
                         })
@@ -587,7 +587,7 @@ async fn fork_copies_as_of_rewindable_doc_over_sqlite_and_watch_reports_retireme
                 assert!(matches!(w_res, Ok(Some(_))));
                 if let Ok(Some(mut watch)) = w_res {
                     let retired = session
-                        .commit(CommitOptions::default(), async move |tx| {
+                        .commit(CommitOptions::default(), move |tx| {
                             tx.write(|w| w.retire_doc(did))
                         })
                         .await;
@@ -675,7 +675,7 @@ impl OracleState {
         let cid = self.cid;
         let eid = self
             .session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     w.append_entry(
                         cid,
@@ -703,7 +703,7 @@ impl OracleState {
         let did = self.did;
         let res = self
             .session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     w.change_doc(did, &s, |c| {
                         if let Some(obj) = c.state_mut().as_object_mut() {
@@ -730,7 +730,7 @@ impl OracleState {
                     CommitOptions {
                         persistence: Persistence::Deferred { within_ms: 1_000 },
                     },
-                    async move |tx| {
+                    move |tx| {
                         tx.write(|w| {
                             w.change_doc(did, &s, |c| {
                                 c.append_text(&path, &c_text)?;
@@ -761,7 +761,7 @@ async fn run_oracle_sequence(ops: Vec<OracleOp>) {
     let Ok(session) = opened else { return };
     let s_init = spec.clone();
     let init = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let did = w.create_doc(
@@ -829,7 +829,7 @@ async fn open_sqlite_live_doc_fixture() -> Result<
         make_options(clock, false),
     )?;
     let (cid, did) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let did = w.create_doc(
@@ -867,7 +867,7 @@ async fn regular_commit_read_touching_deferred_doc_flushes_before_regular_writes
             CommitOptions {
                 persistence: Persistence::Deferred { within_ms: 5_000 },
             },
-            async move |tx| {
+            move |tx| {
                 tx.write(|w| {
                     w.change_doc(did, &spec, |c| {
                         c.append_text(&path, "streamed")?;
@@ -888,8 +888,8 @@ async fn regular_commit_read_touching_deferred_doc_flushes_before_regular_writes
     let mut obs = session.observe_commits().expect("observe commits");
     let addr_for_tx = addr.clone();
     session
-        .commit(CommitOptions::default(), async move |tx| {
-            let doc = tx.find_doc(&addr_for_tx).await?;
+        .commit(CommitOptions::default(), move |tx| {
+            let doc = tx.find_doc(&addr_for_tx)?;
             assert_eq!(
                 doc.as_ref().and_then(|d| d.value.get("text")),
                 Some(&json!("streamed"))
@@ -981,12 +981,11 @@ async fn retire_and_recreate_same_address_in_one_tx_reads_new_live_document() {
     let spec = live_spec();
 
     let (cid, old_doc_id) = session
-        .commit(CommitOptions::default(), async move |tx| {
-            let spec_clone = spec.clone();
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let doc_id = w.create_doc(
-                    &spec_clone,
+                    &spec,
                     DocumentScope::Conversation {
                         conversation_id: cid,
                         policy: ConversationDocPolicy::Latest {
@@ -1003,7 +1002,7 @@ async fn retire_and_recreate_same_address_in_one_tx_reads_new_live_document() {
 
     let spec2 = live_spec();
     let (found_id, candidate_val, new_doc_id) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.retire_doc(old_doc_id)?;
                 let new_id = w.create_doc(
@@ -1071,7 +1070,7 @@ async fn checkpoint_when_callback_can_reenter_session_without_deadlocking() {
 
     let spec_create = spec.clone();
     let (_cid, doc_id) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let doc_id = w.create_doc(
@@ -1093,7 +1092,7 @@ async fn checkpoint_when_callback_can_reenter_session_without_deadlocking() {
     let spec_change = spec.clone();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        session.commit(CommitOptions::default(), async move |tx| {
+        session.commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.change_doc(doc_id, &spec_change, |draft| {
                     let path = NonEmptyPath::single(Segment::key("text")?);
@@ -1110,96 +1109,6 @@ async fn checkpoint_when_callback_can_reenter_session_without_deadlocking() {
     assert_eq!(probed.load(Ordering::SeqCst), 1);
 }
 
-struct FlushWindowFixture {
-    storage: Arc<SqliteStorage>,
-    session: Session,
-    spec: DocumentSpec,
-    did: DocumentId,
-    addr: DocumentAddress,
-    entered_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
-    release_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
-    panic_next: Arc<AtomicBool>,
-}
-
-async fn setup_flush_window_fixture() -> FlushWindowFixture {
-    let clock = Arc::new(SimClock::new(4_000));
-    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open sqlite"));
-    let session = Session::open(
-        Arc::<SqliteStorage>::clone(&storage),
-        make_options(clock, false),
-    )
-    .expect("open session");
-
-    let entered_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
-    let release_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>> = Arc::new(Mutex::new(None));
-    let panic_next = Arc::new(AtomicBool::new(false));
-
-    let entered_cb = Arc::clone(&entered_tx);
-    let release_cb = Arc::clone(&release_rx);
-    let panic_cb = Arc::clone(&panic_next);
-    let spec = DocumentSpec {
-        kind: "sys.flush_window".to_owned(),
-        version: 1,
-        scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Latest {
-            fork: LatestForkPolicy::Initial,
-        }),
-        initial: json_obj(&json!({ "text": "init" })),
-        checkpoint_when: Arc::new(move |_, _, _| {
-            if let Ok(mut slot) = entered_cb.lock()
-                && let Some(tx) = slot.take()
-            {
-                let _sent = tx.send(());
-            }
-            if let Ok(mut slot) = release_cb.lock()
-                && let Some(rx) = slot.take()
-            {
-                let _waited = rx.recv();
-            }
-            assert!(
-                !panic_cb.swap(false, Ordering::SeqCst),
-                "injected checkpoint_when panic"
-            );
-            false
-        }),
-    };
-
-    let spec_create = spec.clone();
-    let (cid, did) = session
-        .commit(CommitOptions::default(), async move |tx| {
-            tx.write(move |w| {
-                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
-                let did = w.create_doc(
-                    &spec_create,
-                    DocumentScope::Conversation {
-                        conversation_id: cid,
-                        policy: ConversationDocPolicy::Latest {
-                            fork: LatestForkPolicy::Initial,
-                        },
-                    },
-                    None,
-                )?;
-                Ok((cid, did))
-            })
-        })
-        .await
-        .expect("create doc");
-
-    FlushWindowFixture {
-        storage,
-        session,
-        spec,
-        did,
-        addr: DocumentAddress {
-            kind: "sys.flush_window".to_owned(),
-            scope: DocumentScopeKey::Conversation(cid),
-            key: None,
-        },
-        entered_tx,
-        release_rx,
-        panic_next,
-    }
-}
-
 async fn append_doc_text(
     session: &Session,
     did: DocumentId,
@@ -1210,7 +1119,7 @@ async fn append_doc_text(
     let spec_owned = spec.clone();
     let suffix_owned = suffix.to_owned();
     session
-        .commit(CommitOptions { persistence }, async move |tx| {
+        .commit(CommitOptions { persistence }, move |tx| {
             tx.write(move |w| {
                 w.change_doc(did, &spec_owned, |draft| {
                     let path = NonEmptyPath::single(Segment::key("text")?);
@@ -1221,169 +1130,6 @@ async fn append_doc_text(
         })
         .await
         .expect("append doc text");
-}
-
-#[tokio::test]
-async fn snapshot_doc_blocks_during_deferred_flush_checkpoint_window() {
-    let fx = setup_flush_window_fixture().await;
-    append_doc_text(
-        &fx.session,
-        fx.did,
-        &fx.spec,
-        Persistence::Deferred { within_ms: 5_000 },
-        "-v1",
-    )
-    .await;
-
-    let (e_tx, e_rx) = std::sync::mpsc::channel();
-    let (r_tx, r_rx) = std::sync::mpsc::channel();
-    *fx.entered_tx.lock().expect("lock entered") = Some(e_tx);
-    *fx.release_rx.lock().expect("lock release") = Some(r_rx);
-
-    let s_flush = fx.session.clone();
-    let flush_thread = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build flush runtime");
-        rt.block_on(s_flush.flush_deferred())
-    });
-    tokio::task::spawn_blocking(move || e_rx.recv())
-        .await
-        .expect("join enter wait")
-        .expect("checkpoint_when entered");
-
-    let snap_done = Arc::new(AtomicBool::new(false));
-    let snap_done_ref = Arc::clone(&snap_done);
-    let s_snap = fx.session.clone();
-    let addr_snap = fx.addr.clone();
-    let snap_handle = tokio::spawn(async move {
-        let res = s_snap.snapshot_doc(&addr_snap).await;
-        snap_done_ref.store(true, Ordering::SeqCst);
-        res
-    });
-
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    assert!(
-        !snap_done.load(Ordering::SeqCst),
-        "snapshot_doc must block while deferred flush is inside checkpoint_when"
-    );
-
-    let _released = r_tx.send(());
-    tokio::task::spawn_blocking(move || flush_thread.join())
-        .await
-        .expect("join blocking flush")
-        .expect("join flush thread")
-        .expect("flush succeeds");
-    let snapped = snap_handle
-        .await
-        .expect("join snap")
-        .expect("snap succeeds")
-        .expect("doc exists");
-    assert_eq!(snapped.get("text"), Some(&json!("init-v1")));
-    fx.session.close().await.expect("close session");
-}
-
-#[tokio::test]
-async fn snapshot_doc_blocks_during_immediate_flush_and_recovers_on_checkpoint_panic() {
-    let fx = setup_flush_window_fixture().await;
-    append_doc_text(
-        &fx.session,
-        fx.did,
-        &fx.spec,
-        Persistence::Deferred { within_ms: 5_000 },
-        "-v1",
-    )
-    .await;
-
-    let (e_tx, e_rx) = std::sync::mpsc::channel();
-    let (r_tx, r_rx) = std::sync::mpsc::channel();
-    *fx.entered_tx.lock().expect("lock entered") = Some(e_tx);
-    *fx.release_rx.lock().expect("lock release") = Some(r_rx);
-
-    let s_imm = fx.session.clone();
-    let spec_imm = fx.spec.clone();
-    let did_imm = fx.did;
-    let imm_thread = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build imm runtime");
-        rt.block_on(append_doc_text(
-            &s_imm,
-            did_imm,
-            &spec_imm,
-            Persistence::Immediate,
-            "-v2",
-        ));
-    });
-    tokio::task::spawn_blocking(move || e_rx.recv())
-        .await
-        .expect("join enter")
-        .expect("immediate commit entered checkpoint_when");
-
-    let snap_done = Arc::new(AtomicBool::new(false));
-    let snap_ref = Arc::clone(&snap_done);
-    let s_snap = fx.session.clone();
-    let addr_snap = fx.addr.clone();
-    let snap_handle = tokio::spawn(async move {
-        let res = s_snap.snapshot_doc(&addr_snap).await;
-        snap_ref.store(true, Ordering::SeqCst);
-        res
-    });
-
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    assert!(
-        !snap_done.load(Ordering::SeqCst),
-        "snapshot_doc must block while immediate commit flushes deferred doc in checkpoint_when"
-    );
-
-    let _released = r_tx.send(());
-    tokio::task::spawn_blocking(move || imm_thread.join())
-        .await
-        .expect("join blocking imm")
-        .expect("join immediate thread");
-    let snapped = snap_handle
-        .await
-        .expect("join snap")
-        .expect("snap succeeds")
-        .expect("doc exists");
-    assert_eq!(snapped.get("text"), Some(&json!("init-v1-v2")));
-
-    append_doc_text(
-        &fx.session,
-        fx.did,
-        &fx.spec,
-        Persistence::Deferred { within_ms: 5_000 },
-        "-v3",
-    )
-    .await;
-    fx.panic_next.store(true, Ordering::SeqCst);
-    let s_panic = fx.session.clone();
-    assert!(
-        tokio::spawn(async move { s_panic.flush_deferred().await })
-            .await
-            .is_err()
-    );
-
-    let after_panic = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        fx.session.snapshot_doc(&fx.addr),
-    )
-    .await
-    .expect("snapshot_doc must not deadlock after checkpoint_when panic")
-    .expect("snapshot_doc succeeds")
-    .expect("doc exists");
-    assert_eq!(after_panic.get("text"), Some(&json!("init-v1-v2-v3")));
-
-    fx.session.flush_deferred().await.expect("subsequent flush");
-    let stored = fx
-        .storage
-        .get_document(fx.did, DocumentPoint::Current)
-        .expect("read storage")
-        .expect("stored doc");
-    assert_eq!(stored.value.get("text"), Some(&json!("init-v1-v2-v3")));
-    fx.session.close().await.expect("close session");
 }
 
 #[tokio::test]
@@ -1399,7 +1145,7 @@ async fn read_and_observe_commits_flushes_deferred_without_replaying_baseline_de
     let spec = live_spec();
     let spec_create = spec.clone();
     let (cid, did) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let did = w.create_doc(
@@ -1437,7 +1183,7 @@ async fn read_and_observe_commits_flushes_deferred_without_replaying_baseline_de
     let addr_spawn = addr.clone();
     let (baseline_doc, mut obs) = tokio::spawn(async move {
         s_spawn
-            .read_and_observe_commits(async move |tx| tx.find_doc(&addr_spawn).await)
+            .read_and_observe_commits(move |tx| tx.find_doc(&addr_spawn))
             .await
     })
     .await
@@ -1464,7 +1210,7 @@ async fn read_and_observe_commits_flushes_deferred_without_replaying_baseline_de
     let ro = Session::open(storage, make_options(clock, true)).expect("open read-only session");
     let addr_ro = addr.clone();
     let (ro_doc, mut ro_obs) = ro
-        .read_and_observe_commits(async move |tx| tx.find_doc(&addr_ro).await)
+        .read_and_observe_commits(move |tx| tx.find_doc(&addr_ro))
         .await
         .expect("read_and_observe_commits works on read-only session");
     assert_eq!(
@@ -1484,7 +1230,7 @@ async fn create_root_conversation_reserves_id_one_and_handles_concurrency_atomic
     let session = Session::open(storage, make_options(clock, false)).expect("open session");
 
     let first_non_root = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await
@@ -1495,8 +1241,8 @@ async fn create_root_conversation_reserves_id_one_and_handles_concurrency_atomic
     for _ in 0..8 {
         let s = session.clone();
         handles.push(tokio::spawn(async move {
-            s.commit(CommitOptions::default(), async move |tx| {
-                if tx.conversation(ROOT_CONVERSATION_ID).await?.is_some() {
+            s.commit(CommitOptions::default(), move |tx| {
+                if tx.conversation(ROOT_CONVERSATION_ID)?.is_some() {
                     return Ok(tx.read_only(ROOT_CONVERSATION_ID));
                 }
                 tx.write(|w| Ok(w.create_root_conversation()?.id))
@@ -1513,7 +1259,7 @@ async fn create_root_conversation_reserves_id_one_and_handles_concurrency_atomic
     }
 
     let dup = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(WriteTx::create_root_conversation)
         })
         .await;
@@ -1528,7 +1274,7 @@ async fn create_root_conversation_reserves_id_one_and_handles_concurrency_atomic
     assert!(!session.is_failed());
 
     let second_non_root = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await

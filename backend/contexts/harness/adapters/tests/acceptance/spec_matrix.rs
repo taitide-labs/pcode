@@ -526,59 +526,56 @@ async fn seed_and_measure_turn_reads(pair_count: usize) -> usize {
     let cid = harness.root().await.expect("root");
     harness
         .session()
-        .commit(
-            pcode_durable_engine::CommitOptions::default(),
-            async move |tx| {
-                tx.write(|w| {
-                    for i in 0..pair_count {
-                        let _u = w.append_entry(
-                            cid,
-                            EntryDraft {
-                                kind: ENTRY_USER.to_owned(),
-                                model: Some(vec![
-                                    ModelMessage::user_text(format!("seed-user-{i}"))
-                                        .to_json()
-                                        .expect("encode user"),
-                                ]),
-                                data: None,
-                                head: None,
-                                edits: Vec::new(),
-                                by_task_id: None,
-                            },
-                        )?;
-                        let _a = w.append_entry(
-                            cid,
-                            EntryDraft {
-                                kind: "sys.assistant".to_owned(),
-                                model: Some(vec![
-                                    ModelMessage::Assistant(AssistantMessage {
-                                        api: "scripted".to_owned(),
-                                        provider: "default".to_owned(),
-                                        model: "model".to_owned(),
-                                        content: vec![AssistantContentBlock::text(format!(
-                                            "seed-asst-{i}"
-                                        ))],
-                                        usage: ModelUsage::default(),
-                                        stop_reason: AssistantStopReason::Stop,
-                                        thinking_level: None,
-                                        deferred: None,
-                                        error_message: None,
-                                        duration_ms: None,
-                                    })
+        .commit(pcode_durable_engine::CommitOptions::default(), move |tx| {
+            tx.write(|w| {
+                for i in 0..pair_count {
+                    let _u = w.append_entry(
+                        cid,
+                        EntryDraft {
+                            kind: ENTRY_USER.to_owned(),
+                            model: Some(vec![
+                                ModelMessage::user_text(format!("seed-user-{i}"))
                                     .to_json()
-                                    .expect("encode assistant"),
-                                ]),
-                                data: None,
-                                head: None,
-                                edits: Vec::new(),
-                                by_task_id: None,
-                            },
-                        )?;
-                    }
-                    Ok(())
-                })
-            },
-        )
+                                    .expect("encode user"),
+                            ]),
+                            data: None,
+                            head: None,
+                            edits: Vec::new(),
+                            by_task_id: None,
+                        },
+                    )?;
+                    let _a = w.append_entry(
+                        cid,
+                        EntryDraft {
+                            kind: "sys.assistant".to_owned(),
+                            model: Some(vec![
+                                ModelMessage::Assistant(AssistantMessage {
+                                    api: "scripted".to_owned(),
+                                    provider: "default".to_owned(),
+                                    model: "model".to_owned(),
+                                    content: vec![AssistantContentBlock::text(format!(
+                                        "seed-asst-{i}"
+                                    ))],
+                                    usage: ModelUsage::default(),
+                                    stop_reason: AssistantStopReason::Stop,
+                                    thinking_level: None,
+                                    deferred: None,
+                                    error_message: None,
+                                    duration_ms: None,
+                                })
+                                .to_json()
+                                .expect("encode assistant"),
+                            ]),
+                            data: None,
+                            head: None,
+                            edits: Vec::new(),
+                            by_task_id: None,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+        })
         .await
         .expect("seed history entries");
 

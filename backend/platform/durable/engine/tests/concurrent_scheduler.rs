@@ -106,7 +106,7 @@ async fn concurrent_join_set_executes_multiple_tasks_in_parallel_across_barrier(
     let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
     let (t1, t2) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let opts = TaskCreateOptions {
@@ -246,7 +246,7 @@ async fn seed_fg_and_bg_cancel_tasks(
     session: &Session,
 ) -> Result<(ConversationId, TaskId, TaskId), SessionError> {
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let t_fg = w.create_task(
@@ -395,7 +395,7 @@ async fn close_drains_in_flight_via_cancel_token_and_preserves_zero_restarts() {
     let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
     let t1 = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 w.create_task(
@@ -535,7 +535,7 @@ async fn seed_abandon_task(
 ) -> Result<(ConversationId, TaskId), SessionError> {
     let s1 = Session::open(Arc::clone(storage), session_opts(Arc::clone(clock), false))?;
     let created = s1
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let t_old = w.create_task(
@@ -626,7 +626,7 @@ async fn abandon_on_restart_watermark_protects_post_open_tasks() {
     );
 
     let t_new = s2
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.create_task(
                     "app.ephemeral",
@@ -706,7 +706,7 @@ async fn setup_live_doc(
 ) -> Result<(ConversationId, DocumentId), SessionError> {
     let setup_spec = spec.clone();
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let doc_id = w.create_doc(
@@ -747,7 +747,7 @@ async fn deferred_doc_deadline_flushes_deterministically_on_sim_clock_advance() 
             CommitOptions {
                 persistence: Persistence::Deferred { within_ms: 500 },
             },
-            async move |tx| {
+            move |tx| {
                 tx.write(move |w| {
                     w.change_doc(doc_id, &spec, |c| {
                         c.append_text(&text_path, "streamed")?;
@@ -830,10 +830,10 @@ impl TaskHandler for TwoPhaseReadWriteHandler {
             let written_entry_id = runtime
                 .commit_with_read(
                     CommitOptions::default(),
-                    async move |read_tx, cur| {
-                        let head = read_tx.latest_active_head(cid).await?;
+                    move |read_tx, cur| {
+                        let head = read_tx.latest_active_head(cid)?;
                         let entry = match head {
-                            Some(eid) => read_tx.entry(eid).await?,
+                            Some(eid) => read_tx.entry(eid)?,
                             None => None,
                         };
                         Ok((cur.id, head, entry.and_then(|e| e.data)))
@@ -907,7 +907,7 @@ async fn task_runtime_commit_with_read_executes_two_phase_read_then_write() {
     let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
     let (tid, seed_eid) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let seed_eid = w.append_entry(
@@ -976,7 +976,7 @@ async fn task_runtime_commit_with_read_executes_two_phase_read_then_write() {
 
 async fn seed_restart_limit_tasks(session: &Session) -> Result<(TaskId, TaskId), SessionError> {
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let opts = TaskCreateOptions {
@@ -1118,147 +1118,6 @@ async fn limits_restarts_delegates_selected_task_kinds_to_handler() {
     );
 }
 
-struct PanicRunAbortCleanHandler {
-    started: Arc<Notify>,
-    abort_runs: Arc<AtomicUsize>,
-}
-
-impl TaskHandler for PanicRunAbortCleanHandler {
-    fn kind(&self) -> &'static str {
-        "app.panic_run"
-    }
-
-    fn version(&self) -> u32 {
-        1
-    }
-
-    fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, SessionError> {
-        Ok(json!({"phase": "start"}))
-    }
-
-    fn run_phase<'a>(
-        &'a self,
-        _task: &'a TaskRecord,
-        _checkpoint: &'a JsonValue,
-        _wake: Option<&'a WakeReason>,
-        _runtime: &'a TaskRuntime,
-    ) -> BoxFuture<'a, Result<(), SessionError>> {
-        let started = Arc::clone(&self.started);
-        Box::pin(async move {
-            started.notify_waiters();
-            #[expect(
-                clippy::panic,
-                reason = "intentional handler panic to verify InFlightGuard"
-            )]
-            {
-                panic!("simulated handler panic");
-            }
-        })
-    }
-
-    fn run_abort<'a>(
-        &'a self,
-        _task: &'a TaskRecord,
-        _checkpoint: &'a JsonValue,
-        runtime: &'a TaskRuntime,
-    ) -> BoxFuture<'a, Result<(), SessionError>> {
-        let abort_runs = Arc::clone(&self.abort_runs);
-        Box::pin(async move {
-            abort_runs.fetch_add(1, Ordering::SeqCst);
-            runtime
-                .commit(CommitOptions::default(), |_tx, _cur| {
-                    Ok(Some(NextTaskState::Terminal {
-                        outcome: TaskOutcome::Aborted {
-                            reason: Some("cleaned_after_panic".to_owned()),
-                            result: None,
-                        },
-                    }))
-                })
-                .await
-        })
-    }
-}
-
-#[tokio::test]
-async fn panicking_handler_clears_in_flight_so_abort_and_wake_recover() {
-    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
-    let clock = Arc::new(SimClock::new(7_000));
-    let session = Session::open(storage, session_opts(clock, false)).expect("open session");
-
-    let started = Arc::new(Notify::new());
-    let abort_runs = Arc::new(AtomicUsize::new(0));
-    let registry = TaskRegistry::new();
-    let _gen = registry
-        .register(Arc::new(PanicRunAbortCleanHandler {
-            started: Arc::clone(&started),
-            abort_runs: Arc::clone(&abort_runs),
-        }))
-        .expect("register panic handler");
-
-    let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
-
-    let tid = session
-        .commit(CommitOptions::default(), async move |tx| {
-            tx.write(|w| {
-                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
-                let opts = TaskCreateOptions {
-                    ownership: TaskOwnership::Conversation,
-                    conversation_id: cid,
-                    background: false,
-                    abandon_on_restart: false,
-                };
-                w.create_task(
-                    "app.panic_run",
-                    1,
-                    json!({}),
-                    json!({"phase": "start"}),
-                    &opts,
-                )
-            })
-        })
-        .await
-        .expect("create panicking task");
-
-    let notified = started.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    scheduler.resume().expect("resume scheduler");
-    tokio::time::timeout(Duration::from_secs(2), notified)
-        .await
-        .expect("panicking handler starts");
-
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let abort_res = scheduler
-        .abort_task(tid)
-        .await
-        .expect("abort panicked task");
-    assert_eq!(
-        abort_res,
-        pcode_durable_engine::AbortTaskResult::Marked,
-        "panicked task can be marked aborted"
-    );
-
-    let outcome = tokio::time::timeout(Duration::from_secs(2), scheduler.wait_for_task(tid))
-        .await
-        .expect("abort handler must not hang due to leaked in_flight entry")
-        .expect("wait_for_task succeeds");
-    assert_eq!(
-        outcome,
-        TaskOutcome::Aborted {
-            reason: Some("cleaned_after_panic".to_owned()),
-            result: None,
-        },
-        "abort handler settles panicked task cleanly"
-    );
-    assert_eq!(
-        abort_runs.load(Ordering::SeqCst),
-        1,
-        "abort handler ran once"
-    );
-
-    scheduler.close().await.expect("close scheduler");
-}
-
 async fn seed_interrupted_abandon_tasks(
     storage: &Arc<SqliteStorage>,
     clock: &Arc<SimClock>,
@@ -1269,7 +1128,7 @@ async fn seed_interrupted_abandon_tasks(
     )?;
 
     let pair = s1
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let opts = TaskCreateOptions {

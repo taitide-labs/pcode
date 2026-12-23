@@ -58,8 +58,8 @@ pub async fn start_compaction(
     instructions: Option<String>,
 ) -> Result<TaskId, HarnessError> {
     let task_id = session
-        .commit(CommitOptions::default(), async move |tx| {
-            let Some(_conv) = tx.conversation(conversation_id).await? else {
+        .commit(CommitOptions::default(), move |tx| {
+            let Some(_conv) = tx.conversation(conversation_id)? else {
                 return Err(SessionError::ConversationNotFound {
                     id: conversation_id,
                 });

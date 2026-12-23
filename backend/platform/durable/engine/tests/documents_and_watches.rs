@@ -60,10 +60,7 @@ async fn document_retention_evicts_unobserved_idle_docs_while_preserving_watched
     let deferred_spec = latest_spec("app.deferred");
 
     let (cid, _idle_id, _watched_id, deferred_id) = session
-        .commit(CommitOptions::default(), async move |tx| {
-            let s1 = idle_spec.clone();
-            let s2 = watched_spec.clone();
-            let s3 = deferred_spec.clone();
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let scope = DocumentScope::Conversation {
@@ -72,9 +69,9 @@ async fn document_retention_evicts_unobserved_idle_docs_while_preserving_watched
                         fork: LatestForkPolicy::Initial,
                     },
                 };
-                let d1 = w.create_doc(&s1, scope.clone(), None)?;
-                let d2 = w.create_doc(&s2, scope.clone(), None)?;
-                let d3 = w.create_doc(&s3, scope, None)?;
+                let d1 = w.create_doc(&idle_spec, scope.clone(), None)?;
+                let d2 = w.create_doc(&watched_spec, scope.clone(), None)?;
+                let d3 = w.create_doc(&deferred_spec, scope, None)?;
                 Ok((cid, d1, d2, d3))
             })
         })
@@ -94,7 +91,7 @@ async fn document_retention_evicts_unobserved_idle_docs_while_preserving_watched
             CommitOptions {
                 persistence: Persistence::Deferred { within_ms: 60_000 },
             },
-            async move |tx| {
+            move |tx| {
                 tx.write(move |w| {
                     w.change_doc(deferred_id, &d_spec, |c| {
                         if let Some(obj) = c.state_mut().as_object_mut() {
@@ -134,12 +131,11 @@ async fn document_watch_coalesces_bursts_and_falls_back_to_replace_past_max_pend
 
     let spec = latest_spec("app.stream");
     let (cid, doc_id) = session
-        .commit(CommitOptions::default(), async move |tx| {
-            let s = spec.clone();
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let doc_id = w.create_doc(
-                    &s,
+                    &spec,
                     DocumentScope::Conversation {
                         conversation_id: cid,
                         policy: ConversationDocPolicy::Latest {
@@ -169,7 +165,7 @@ async fn document_watch_coalesces_bursts_and_falls_back_to_replace_past_max_pend
                 CommitOptions {
                     persistence: Persistence::Deferred { within_ms: 1_000 },
                 },
-                async move |tx| {
+                move |tx| {
                     tx.write(move |w| {
                         w.change_doc(doc_id, &s, |c| {
                             if let Some(obj) = c.state_mut().as_object_mut() {
@@ -227,7 +223,7 @@ async fn push_overflow_ops(
             CommitOptions {
                 persistence: Persistence::Deferred { within_ms: 1_000 },
             },
-            async move |tx| {
+            move |tx| {
                 tx.write(move |w| {
                     w.change_doc(doc_id, &s, |c| {
                         if let Some(obj) = c.state_mut().as_object_mut() {
@@ -259,12 +255,11 @@ async fn fork_and_mutate_same_source_doc_in_same_tx_is_rejected() {
 
     let spec = rewindable_spec("app.cfg");
     let (cid, doc_id, eid) = session
-        .commit(CommitOptions::default(), async move |tx| {
-            let s = spec.clone();
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let doc_id = w.create_doc(
-                    &s,
+                    &spec,
                     DocumentScope::Conversation {
                         conversation_id: cid,
                         policy: ConversationDocPolicy::Rewindable {
@@ -292,7 +287,7 @@ async fn fork_and_mutate_same_source_doc_in_same_tx_is_rejected() {
 
     let spec2 = rewindable_spec("app.cfg");
     let res = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let _child = w.fork_conversation(cid, eid, ConversationOwnership::Ownerless)?;
                 w.change_doc(doc_id, &spec2, |c| {
@@ -323,7 +318,7 @@ async fn document_creation_rejects_empty_or_nul_identity_text() {
     .expect("open session");
 
     let cid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await
@@ -331,7 +326,7 @@ async fn document_creation_rejects_empty_or_nul_identity_text() {
 
     let bad_kind = latest_spec("bad\0kind");
     let res1 = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.create_doc(
                     &bad_kind,
@@ -350,7 +345,7 @@ async fn document_creation_rejects_empty_or_nul_identity_text() {
 
     let ok_kind = latest_spec("app.keyed");
     let res2 = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.create_doc(
                     &ok_kind,

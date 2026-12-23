@@ -174,7 +174,7 @@ async fn effect_sandwich_memo_first_writer_wins_and_task_doc_retires_on_terminal
         let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
         let created = session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                     let tid = w.create_task(
@@ -482,7 +482,7 @@ async fn structured_concurrency_fail_fast_and_bottom_up_abort_order() {
         let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
         let ids = session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                     let t_ff = w.create_task(
@@ -642,7 +642,7 @@ impl TaskHandler for AskPersonHandler {
 
 async fn spawn_ask_tasks(session: &Session) -> Result<(TaskId, TaskId, TaskId), SessionError> {
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let opts = TaskCreateOptions {
@@ -818,8 +818,8 @@ async fn simulate_one_crash_round(
 ) {
     if let Ok(sess) = Session::open(Arc::clone(storage), session_opts(Arc::clone(clock))) {
         let marked = sess
-            .commit(CommitOptions::default(), async move |tx| {
-                let rec = tx.task(t_crash).await?;
+            .commit(CommitOptions::default(), move |tx| {
+                let rec = tx.task(t_crash)?;
                 tx.write(move |w| {
                     if let Some(mut r) = rec {
                         let mut env = TaskEnvelopeData::from_record(&r)?;
@@ -872,7 +872,7 @@ async fn dst_crash_restarts_hit_limit_and_blocked_abort_orphans_with_cleanup() {
     let s1 = Session::open(Arc::clone(&storage), session_opts(Arc::clone(&clock)))
         .expect("open session");
     let (t_crash, t_missing) = s1
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let opts = TaskCreateOptions {

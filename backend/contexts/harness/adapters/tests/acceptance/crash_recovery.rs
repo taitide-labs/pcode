@@ -318,7 +318,7 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
 
         let ephemeral_tid = harness
             .session()
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(move |w| {
                     w.create_task(
                         "ext.ephemeral",

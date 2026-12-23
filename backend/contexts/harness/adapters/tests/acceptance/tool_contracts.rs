@@ -680,25 +680,22 @@ async fn reloading_extension_without_previous_task_kind_unregisters_stale_handle
         let tid = env
             .harness
             .session()
-            .commit(
-                pcode_durable_engine::CommitOptions::default(),
-                async move |tx| {
-                    tx.write(|w| {
-                        w.create_task(
-                            "ext.removable.job",
-                            1,
-                            json!({}),
-                            json!({ "phase": "init" }),
-                            &pcode_durable_engine::TaskCreateOptions {
-                                ownership: pcode_durable_engine::TaskOwnership::Conversation,
-                                conversation_id: cid,
-                                background: true,
-                                abandon_on_restart: false,
-                            },
-                        )
-                    })
-                },
-            )
+            .commit(pcode_durable_engine::CommitOptions::default(), move |tx| {
+                tx.write(|w| {
+                    w.create_task(
+                        "ext.removable.job",
+                        1,
+                        json!({}),
+                        json!({ "phase": "init" }),
+                        &pcode_durable_engine::TaskCreateOptions {
+                            ownership: pcode_durable_engine::TaskOwnership::Conversation,
+                            conversation_id: cid,
+                            background: true,
+                            abandon_on_restart: false,
+                        },
+                    )
+                })
+            })
             .await
             .expect("seed durable task");
 
@@ -949,25 +946,22 @@ async fn extension_task_handler_migrate_upgrades_v1_task_to_v2_and_completes() {
         let tid = env
             .harness
             .session()
-            .commit(
-                pcode_durable_engine::CommitOptions::default(),
-                async move |tx| {
-                    tx.write(|w| {
-                        w.create_task(
-                            "ext.migratable.job",
-                            1,
-                            json!({ "job": "upgrade" }),
-                            json!({ "v": 1 }),
-                            &pcode_durable_engine::TaskCreateOptions {
-                                ownership: pcode_durable_engine::TaskOwnership::Conversation,
-                                conversation_id: cid,
-                                background: true,
-                                abandon_on_restart: false,
-                            },
-                        )
-                    })
-                },
-            )
+            .commit(pcode_durable_engine::CommitOptions::default(), move |tx| {
+                tx.write(|w| {
+                    w.create_task(
+                        "ext.migratable.job",
+                        1,
+                        json!({ "job": "upgrade" }),
+                        json!({ "v": 1 }),
+                        &pcode_durable_engine::TaskCreateOptions {
+                            ownership: pcode_durable_engine::TaskOwnership::Conversation,
+                            conversation_id: cid,
+                            background: true,
+                            abandon_on_restart: false,
+                        },
+                    )
+                })
+            })
             .await
             .expect("seed v1 task");
 

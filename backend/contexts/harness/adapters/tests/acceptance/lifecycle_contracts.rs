@@ -239,7 +239,7 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_and_merges_patch() 
         let owner_tid = env
             .harness
             .session()
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     w.create_task(
                         "ext.owner",

@@ -40,7 +40,7 @@ pub async fn create_conversation(
 ) -> Result<ConversationId, HarnessError> {
     let now_ms = session.clock().now_ms();
     let cid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| create_conversation_in_tx(w, ownership, agent_patch.as_ref(), now_ms))
         })
         .await?;
@@ -51,8 +51,8 @@ pub async fn ensure_root_conversation(session: &Session) -> Result<ConversationI
     let read_only = session.is_read_only();
     let now_ms = session.clock().now_ms();
     let cid = session
-        .commit(CommitOptions::default(), async move |tx| {
-            if tx.conversation(ROOT_CONVERSATION_ID).await?.is_some() {
+        .commit(CommitOptions::default(), move |tx| {
+            if tx.conversation(ROOT_CONVERSATION_ID)?.is_some() {
                 return Ok(tx.read_only(ROOT_CONVERSATION_ID));
             }
             if read_only {

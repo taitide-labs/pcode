@@ -137,6 +137,34 @@ pub trait Storage: Send + Sync {
         cursor: Option<Cursor>,
     ) -> Result<Page<EntryRecord>, StorageError>;
 
+    fn latest_active_head(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<EntryId>, StorageError> {
+        let mut cursor = None;
+        loop {
+            let page = self.scan_entries(
+                &EntryQuery {
+                    conversation_id,
+                    min_entry_id: None,
+                    max_entry_id: None,
+                    order: ScanOrder::Descending,
+                },
+                128,
+                cursor,
+            )?;
+            for entry in &page.items {
+                if let Some(head) = entry.head {
+                    return Ok(Some(head));
+                }
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(None),
+            }
+        }
+    }
+
     fn get_task(&self, id: TaskId) -> Result<Option<TaskRecord>, StorageError>;
 
     fn scan_tasks(

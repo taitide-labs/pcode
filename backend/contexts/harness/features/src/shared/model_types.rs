@@ -99,6 +99,21 @@ impl Reporter {
             extension: None,
         });
     }
+
+    pub fn emit_task_faulted(
+        &self,
+        conversation_id: Option<ConversationId>,
+        task_id: Option<TaskId>,
+        message: impl Into<String>,
+    ) {
+        self.emit(HarnessReport {
+            kind: ReportKind::TaskFaulted,
+            message: message.into(),
+            conversation_id,
+            task_id,
+            extension: None,
+        });
+    }
 }
 
 impl fmt::Debug for Reporter {
@@ -110,9 +125,67 @@ impl fmt::Debug for Reporter {
 }
 
 #[derive(Clone, Default)]
+pub struct OrderedTools {
+    entries: Vec<(String, Arc<dyn ToolHandler>)>,
+}
+
+impl OrderedTools {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn insert(&mut self, name: String, tool: Arc<dyn ToolHandler>) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &name) {
+            *existing = tool;
+        } else {
+            self.entries.push((name, tool));
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn ToolHandler>> {
+        self.entries.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Arc<dyn ToolHandler>> {
+        self.entries.iter().map(|(_, v)| v)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<dyn ToolHandler>)> {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl fmt::Debug for OrderedTools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.entries.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("OrderedTools")
+            .field("names", &names)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ResolvedAgent {
     pub generation: u64,
-    pub tools: BTreeMap<String, Arc<dyn ToolHandler>>,
+    pub tools: OrderedTools,
     pub callable: BTreeMap<String, Arc<dyn ToolHandler>>,
     pub deferred: BTreeSet<String>,
     pub deferred_descriptors: BTreeMap<String, ToolDescriptor>,

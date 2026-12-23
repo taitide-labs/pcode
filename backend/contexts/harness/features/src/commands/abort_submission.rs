@@ -17,8 +17,8 @@ pub async fn abort_submission(
 ) -> Result<AbortSubmissionResult, HarnessError> {
     let now_ms = session.clock().now_ms();
     session
-        .commit(CommitOptions::default(), async move |tx| {
-            let Some(sub) = tx.submission(submission_id).await? else {
+        .commit(CommitOptions::default(), move |tx| {
+            let Some(sub) = tx.submission(submission_id)? else {
                 return Ok(tx.read_only(AbortSubmissionResult::NotFound));
             };
             match sub.status {

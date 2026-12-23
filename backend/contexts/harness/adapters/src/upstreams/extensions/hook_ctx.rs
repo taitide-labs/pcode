@@ -316,7 +316,7 @@ impl<'a> ScopedTaskContext<'a> {
             }
             let tasks = self
                 .session
-                .scan_all_tasks()
+                .scan_active_tasks()
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))?;
             let convs = self
@@ -334,7 +334,7 @@ impl<'a> ScopedTaskContext<'a> {
             if !progressed {
                 let tasks_after = self
                     .session
-                    .scan_all_tasks()
+                    .scan_active_tasks()
                     .await
                     .map_err(|err| ExtensionError::execution(err.to_string()))?;
                 let convs_after = self

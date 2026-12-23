@@ -73,11 +73,11 @@ fn validate_draft(draft: &SubmitDraft) -> Result<(), HarnessError> {
     }
 }
 
-async fn latest_active_head_in_chain(
+fn latest_active_head_in_chain(
     tx: &ReadTx<'_>,
     start: &ConversationRecord,
 ) -> Result<Option<EntryId>, SessionError> {
-    if let Some(head) = tx.latest_active_head(start.id).await? {
+    if let Some(head) = tx.latest_active_head(start.id)? {
         return Ok(Some(head));
     }
     let mut visited = BTreeSet::new();
@@ -96,18 +96,16 @@ async fn latest_active_head_in_chain(
         bound = effective_max;
         let mut cursor = None;
         loop {
-            let page = tx
-                .scan_entries(
-                    &EntryQuery {
-                        conversation_id: parent.conversation_id,
-                        min_entry_id: None,
-                        max_entry_id: effective_max,
-                        order: ScanOrder::Descending,
-                    },
-                    128,
-                    cursor,
-                )
-                .await?;
+            let page = tx.scan_entries(
+                &EntryQuery {
+                    conversation_id: parent.conversation_id,
+                    min_entry_id: None,
+                    max_entry_id: effective_max,
+                    order: ScanOrder::Descending,
+                },
+                128,
+                cursor,
+            )?;
             for entry in &page.items {
                 if let Some(head) = entry.head {
                     return Ok(Some(head));
@@ -119,8 +117,7 @@ async fn latest_active_head_in_chain(
             }
         }
         current_parent = tx
-            .conversation(parent.conversation_id)
-            .await?
+            .conversation(parent.conversation_id)?
             .and_then(|c| c.parent);
     }
     Ok(None)
@@ -186,7 +183,7 @@ impl PreparedAdmission {
     }
 }
 
-pub async fn prepare_admit(
+pub fn prepare_admit(
     tx: &ReadTx<'_>,
     settings: &HarnessSettings,
     conversation_id: ConversationId,
@@ -194,13 +191,13 @@ pub async fn prepare_admit(
 ) -> Result<PreparedAdmission, HarnessError> {
     validate_draft(&draft)?;
     let expected_kind = draft_kind(&draft)?;
-    let Some(conv) = tx.conversation(conversation_id).await? else {
+    let Some(conv) = tx.conversation(conversation_id)? else {
         return Err(HarnessError::Session(SessionError::ConversationNotFound {
             id: conversation_id,
         }));
     };
     if let Some(req_id) = draft_request_id(&draft)
-        && let Some(existing) = tx.submission_by_request_id(conversation_id, req_id).await?
+        && let Some(existing) = tx.submission_by_request_id(conversation_id, req_id)?
     {
         if SubmissionKind::parse(&existing.kind) != Some(expected_kind) {
             return Err(HarnessError::RequestIdConflict {
@@ -218,7 +215,7 @@ pub async fn prepare_admit(
         });
     }
 
-    let active_start = latest_active_head_in_chain(tx, &conv).await?;
+    let active_start = latest_active_head_in_chain(tx, &conv)?;
     Ok(PreparedAdmission {
         inner: PreparedAdmissionInner::Ready(Box::new(ReadyAdmission {
             conversation_id,
@@ -285,8 +282,8 @@ pub async fn submit(
     let settings_owned = settings.clone();
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
-            let prepared = match prepare_admit(&tx, &settings_owned, conversation_id, draft).await {
+        .commit(CommitOptions::default(), move |tx| {
+            let prepared = match prepare_admit(&tx, &settings_owned, conversation_id, draft) {
                 Ok(p) => p.with_now_ms(now_ms),
                 Err(HarnessError::Session(err)) => return Err(err),
                 Err(err) => return Ok(tx.read_only(Err(err))),
