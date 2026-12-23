@@ -1,10 +1,12 @@
-# `pcode-extension` 版本化扩展契约设计
+# `pcode-extension` 版本化扩展契约规格
 
-## 背景与定位
+> 概念总览见 [架构总览](/docs/explanation/architecture.md)，开发实践见 [扩展开发指南](/docs/guides/extensions.md)。
+
+## 定位
 
 编码工具、审批策略、子代理编排、MCP 聚合与延迟工具检索都属于高变更频率的业务能力。将它们写进编排内核会让内核被具体工具和运行环境锁死；若允许扩展直接依赖内核内部类型，内核的任何重构都会击穿全部扩展，也无法向独立进程或沙箱隔离演进。
 
-`contracts/extension`（包名 `pcode-extension`）是 `Harness` 与外部扩展之间唯一的零 I/O 纯协议编译期边界（决策见 [ADR-0003](/docs/adr/0003-versioned-extension-contract.md)）。模型消息、工具声明、用量与多供应商路由正交收敛在独立协议包 [pcode-model](/contracts/model/DESIGN.md) 中（决策见 [ADR-0006](/docs/adr/0006-orthogonal-model-protocol-contract.md)），基础标识、纯记录 DTO 与协作取消令牌收敛在 `contracts/core` 中。依赖 DAG 严格单向为 `contracts/delta -> contracts/core -> contracts/model -> contracts/extension`，扩展源码严禁导入任何后端内核或基础设施 Crate。
+`contracts/extension`（包名 `pcode-extension`）是 `Harness` 与外部扩展之间唯一的零 I/O 纯协议编译期边界（决策见 [ADR-0003](/docs/adr/0003-versioned-extension-contract.md)）。模型消息、工具声明、用量与多供应商路由正交收敛在独立协议包 [pcode-model](./model-contract.md) 中（决策见 [ADR-0006](/docs/adr/0006-orthogonal-model-protocol-contract.md)），基础标识、纯记录 DTO 与协作取消令牌收敛在 `contracts/core` 中。依赖 DAG 严格单向为 `contracts/delta -> contracts/core -> contracts/model -> contracts/extension`，扩展源码严禁导入任何后端内核或基础设施 Crate。
 
 ## 持久化、命名空间与 SemVer 锁定
 
@@ -27,7 +29,7 @@
   - 提供默认透传的 `prepare_arguments(&self, raw: JsonObject) -> JsonObject` 参数规范化钩子、`subject(&self, arguments, outcome: Option<&ToolSubjectOutcome>) -> Option<JsonObject>` 结构化摘要提取函数与 `cancel` 中止清理钩子。
 - **系统提示段（`PromptSectionHandler`）**：单扩展内键唯一；保留键 `instructions` 永远渲染在末尾且不受装饰器作用；`tagged(&self)` 默认返回 `true`；`render(&self, input: &PromptInput, ctx: &dyn HookContext)` 接收 `AgentSnapshot`、`shown_sections` 与 `latest_entry_id`。
 - **装饰器（`wrap_tool` / `wrap_section`）**：纯函数，用于叠加审计、改写等横切逻辑。禁止篡改目标名称；`CompositeParkGuard` 阻止外层包装器伪造底层工具未返回的挂起状态。
-- **强类型生命周期钩子（`ExtensionHooks`）**：直接基于 `pcode-model` 四块多模态消息与 `pcode-contracts-core` 记录 DTO 签名（执行顺序与容错语义见 [Harness 设计](/backend/contexts/harness/DESIGN.md)）：
+- **强类型生命周期钩子（`ExtensionHooks`）**：直接基于 `pcode-model` 四块多模态消息与 `pcode-contracts-core` 记录 DTO 签名（执行顺序与容错语义见 [Harness 编排规格](./harness.md)）：
   - `before_request(Vec<ModelMessage>, &dyn HookContext)`
   - `before_provider_request(&ModelInfo, JsonValue, &dyn HookContext)`（经 `ModelCallOptions::on_payload` 作用于厂商原生线级请求载荷）
   - `after_response(&AssistantMessage, &dyn HookContext)`

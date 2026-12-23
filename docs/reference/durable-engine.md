@@ -1,14 +1,10 @@
-# `Durable` 持久提交线与结构化并发引擎设计
+# `Durable` 持久提交线与结构化并发引擎规格
 
-## 1. 背景与定位
+> 概念阐释见 [持久执行模型](/docs/explanation/durable-execution.md) 与 [架构总览](/docs/explanation/architecture.md)。
 
-长周期有状态工作流同时面临三类底层持久化难题：
+## 1. 定位
 
-1. **崩溃撕裂**：转录记录、状态文档、提交账本与并发任务强关联，分散落盘会在任意崩溃点留下悬挂任务或半成品状态。
-2. **吞吐与一致性冲突**：串行等盘会锁死多会话并发，而无序流水线会让后续事务读到尚未落盘的脏数据。
-3. **长寿命任务崩溃恢复**：父子并发任务、休眠定时、信号等待与中止排空在进程重启后必须确定性收敛。
-
-`Durable`（位于 `backend/platform/durable`）作为业务无关的共享平台引擎（见 [ADR-0004](../../../docs/adr/0004-extract-durable-platform-engine.md) 与 [spec.yaml](./spec.yaml)），向下屏蔽 SQLite 单写持久化细节，向上提供单写原子提交线、增量文档观察与六态结构化并发任务调度。
+`Durable`（位于 `backend/platform/durable`）作为业务无关的共享平台引擎（见 [ADR-0004](/docs/adr/0004-extract-durable-platform-engine.md) 与 [spec.yaml](/backend/platform/durable/spec.yaml)），向下屏蔽 SQLite 单写持久化细节，向上提供单写原子提交线、增量文档观察与六态结构化并发任务调度。
 
 ## 2. 分层与边界
 
@@ -28,8 +24,8 @@ flowchart TB
 
 - **纯 DTO 归属 `contracts/core`**：`EntryRecord`、`EntryDraft`、`EntryHead`、`ContextEdit`、`ScanOrder`、`EntryPageQuery`、`Cursor`、`Page`、`SubmissionStatus`、`TaskRecord`、`TaskStatus`、`AbortScope` 与 `CancelToken` 均由 `contracts/core` 唯一定义；`durable/core` 原样 `pub use` 并补充存储端口 Trait 与内部任务信封状态机，避免纯协议包反向依赖后端 Crate。
 - **`backend/platform/core` 基础原语**：提供带 `sleep_until(deadline_ms)` 的 `Clock` Trait（`SystemClock` 与虚拟时钟 `SimClock` 双实现）、基于 `checked_add(1)` 的 `MonotonicCounter`（拒绝以 `saturating_add` 掩盖单调序号溢出），以及基于 `tokio::sync::watch` 的 `WatchCancelHandle` / `WatchCancelSignal` 实现（驱动 `contracts/core` 的零 `tokio` `CancelToken`）。
-- **`durable/engine`**：承载单写提交线（`Session`）、消费式两阶段事务（[ADR-0002](../../../docs/adr/0002-two-phase-typestate-transaction.md)）、后台 `Deferred` 定时刷盘、文档增量观察（`DocumentWatch`）与双模六态任务调度器（`TaskScheduler`）。
-- **`durable/sqlite`**：单一 SQLite 存储适配器（[ADR-0005](../../../docs/adr/0005-single-sqlite-storage-backend.md)），生产使用文件数据库，测试与确定性仿真使用 `SQLite :memory:` 叠加薄故障注入装饰器。
+- **`durable/engine`**：承载单写提交线（`Session`）、消费式两阶段事务（[ADR-0002](/docs/adr/0002-two-phase-typestate-transaction.md)）、后台 `Deferred` 定时刷盘、文档增量观察（`DocumentWatch`）与双模六态任务调度器（`TaskScheduler`）。
+- **`durable/sqlite`**：单一 SQLite 存储适配器（[ADR-0005](/docs/adr/0005-single-sqlite-storage-backend.md)），生产使用文件数据库，测试与确定性仿真使用 `SQLite :memory:` 叠加薄故障注入装饰器。
 - **单写约束**：同一个 SQLite 数据库文件同一时刻仅允许一个活跃写 `Session` 实例；只读观察实例须以 `read_only: true` 打开。
 
 ---
@@ -47,7 +43,7 @@ flowchart TB
 
 ### 3.2 状态文档、懒迁移与分叉原子复制
 
-状态文档以严格 JSON 落盘，增量与折叠协议复用 [pcode-delta 设计](../../../contracts/delta/DESIGN.md)：
+状态文档以严格 JSON 落盘，增量与折叠协议复用 [pcode-delta 协议规格](./delta-protocol.md)：
 
 | 维度 | 取值 | 规则说明 |
 | --- | --- | --- |

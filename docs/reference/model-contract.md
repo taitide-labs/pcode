@@ -1,6 +1,8 @@
-# `pcode-model` 正交模型协议契约设计
+# `pcode-model` 正交模型协议契约规格
 
-## 背景与定位
+> 概念总览见 [架构总览](/docs/explanation/architecture.md)，接入实践见 [自定义模型提供方指南](/docs/guides/model-providers.md)。
+
+## 定位
 
 多供应商模型接入、原生请求载荷改写、推理块流式落盘与上下文窗口自适应压缩共同依赖一套稳定、零 I/O 的模型协议。`contracts/model`（包名 `pcode-model`）是全仓唯一的模型协议单一真相源（决策见 [ADR-0006](/docs/adr/0006-orthogonal-model-protocol-contract.md)），严格保持无网络栈、无异步运行时与无后端内部依赖。
 

@@ -1,15 +1,10 @@
-# `Harness` 持久代理编排设计
+# `Harness` 持久代理编排规格
 
-## 1. 背景与定位
+> 概念阐释见 [架构总览](/docs/explanation/architecture.md)、[持久执行模型](/docs/explanation/durable-execution.md) 与 [上下文与缓存模型](/docs/explanation/context-and-caching.md)。
 
-长周期编码代理在持久提交线与任务调度之上，仍面临四类业务编排难题：
+## 1. 定位
 
-1. **输入并发与落位撕裂**：代理推理期间持续涌入用户插话、追问、纯展示写与会话重置，必须在确定的原子边界决定排队、插队、升级与撤回。
-2. **上下文膨胀与缓存击穿**：长对话终会触顶，物理删改历史破坏回溯，而中途无谓重写系统提示或工具声明会击穿上游提示前缀缓存。
-3. **非幂等副作用重放**：工具审批门禁挂起与真实工具执行跨越进程崩溃边界，需要显式隔离无副作用阶段与副作用域。
-4. **内核与外部协议耦合**：编码工具、审批策略、子代理与多供应商模型传输协议必须正交外置演进，不能写死在编排内核里。
-
-`Harness`（位于 `backend/contexts/harness`）构建在 [Durable 平台引擎](../../platform/durable/DESIGN.md) 之上，收口代理收件箱编排、上下文派生、扩展流水线、三内置自动化工作流与增量只读视图（统一语言与不变量清单见 [context.yaml](./context.yaml)，增量协议见 [pcode-delta 设计](../../../contracts/delta/DESIGN.md)，模型协议见 [pcode-model 设计](../../../contracts/model/DESIGN.md)，扩展纯协议边界见 [pcode-extension 设计](../../../contracts/extension/DESIGN.md)）。
+`Harness`（位于 `backend/contexts/harness`）构建在 [Durable 平台引擎](./durable-engine.md) 之上，收口代理收件箱编排、上下文派生、扩展流水线、三内置自动化工作流与增量只读视图（统一语言与不变量清单见 [context.yaml](/backend/contexts/harness/context.yaml)，增量协议见 [pcode-delta](./delta-protocol.md)，模型协议见 [pcode-model](./model-contract.md)，扩展纯协议边界见 [pcode-extension](./extension-contract.md)）。
 
 ## 2. 架构边界与装配分层
 
@@ -34,10 +29,10 @@ flowchart TB
     Sqlite --> DurableCore
 ```
 
-- **正交协议层**：模型供应商抽象与动态热注册 `ModelRouter` 位于独立零 I/O 包 `contracts/model`（[ADR-0006](../../../docs/adr/0006-orthogonal-model-protocol-contract.md)）；扩展契约与声明式提交批位于 `contracts/extension`（[ADR-0003](../../../docs/adr/0003-versioned-extension-contract.md)）；纯值记录 DTO 与零 `tokio` 异步 `CancelToken` 位于 `contracts/core` 并由 `durable/core` 原样重导出。
+- **正交协议层**：模型供应商抽象与动态热注册 `ModelRouter` 位于独立零 I/O 包 `contracts/model`（[ADR-0006](/docs/adr/0006-orthogonal-model-protocol-contract.md)）；扩展契约与声明式提交批位于 `contracts/extension`（[ADR-0003](/docs/adr/0003-versioned-extension-contract.md)）；纯值记录 DTO 与零 `tokio` 异步 `CancelToken` 位于 `contracts/core` 并由 `durable/core` 原样重导出。
 - **SQLite 依赖收口**：`pcode-durable-sqlite` 仅在最外层 `backend/runtime` 装配，不进入 `harness/adapters` 常规依赖，保持 `Harness` 编排层与具体存储实现解耦。
 - **保留命名空间**：所有内置条目、文档、任务与信号键统一保留 `sys.` 前缀，外部扩展不得占用。
-- **纯领域隔离**：`harness/domain` 仅依赖纯契约与 `durable/core` 纯记录模型，严禁引入 `tokio`、`Session` 或外部 I/O（见 [ADR-0004](../../../docs/adr/0004-extract-durable-platform-engine.md)）。
+- **纯领域隔离**：`harness/domain` 仅依赖纯契约与 `durable/core` 纯记录模型，严禁引入 `tokio`、`Session` 或外部 I/O（见 [ADR-0004](/docs/adr/0004-extract-durable-platform-engine.md)）。
 - **固定切片目录约定与只读守卫**：简单切片采用单文件，复杂目录切片固定使用 `types.rs`、`workflow.rs`、`handler.rs`（复杂阶段下沉至 `handler/<phase>.rs`）。`read_only: true` 打开时，`reconcile_on_open()` 跳过恢复写入，所有写与推进入口返回 `ReadOnlySession`，`wake()` 恒不活跃。
 
 ---
@@ -46,7 +41,7 @@ flowchart TB
 
 所有外部输入统一建模为 `SubmitDraft`：`Input`（内容升级为多模态 `Vec<UserContentBlock>`，默认落为 `sys.user`）、`Write`（追加条目、`head` 或 `edits`）与 `Continue`（空闲续跑）：
 
-- **两阶段事务内准入（`prepare_admit` / `commit_admit`）**：遵循 Rust 两阶段消费式 Typestate（[ADR-0002](../../../docs/adr/0002-two-phase-typestate-transaction.md)），外部调用方与 `ExtensionCommitBatch` 在 `ReadTx` 阶段调用 `prepare_admit` 完成草稿校验、会话存在检查、`RequestId` 幂等去重与 `active_start` 链上预读（消除事务外读取导致的 TOCTOU 竞态），再在 `WriteTx` 阶段调用 `commit_admit` 结合批内前序写入的 `staged_head` 原子落位。
+- **两阶段事务内准入（`prepare_admit` / `commit_admit`）**：遵循 Rust 两阶段消费式 Typestate（[ADR-0002](/docs/adr/0002-two-phase-typestate-transaction.md)），外部调用方与 `ExtensionCommitBatch` 在 `ReadTx` 阶段调用 `prepare_admit` 完成草稿校验、会话存在检查、`RequestId` 幂等去重与 `active_start` 链上预读（消除事务外读取导致的 TOCTOU 竞态），再在 `WriteTx` 阶段调用 `commit_admit` 结合批内前序写入的 `staged_head` 原子落位。
 - **幂等与句柄**：同会话重复 `RequestId` 返回既有 `Submission` 且不二次入队；跨类型复用同 `RequestId` 拒绝。`wait_submission` 采用先订阅 `observe_commits()` 后读取状态的方式消除丢失唤醒，非只读暂停态自动触发调度驱动。`abort_submission` 对 `Queued` 原子撤回，已落位返 `AlreadyPlaced`，终态返 `Settled`。
 - **繁忙定义与排队**：会话是否繁忙唯一由会话文档 `sys.live`（`Latest + Initial`）中 `run` 状态决定（含等待 `after_run` 期间）。`WhenBusy::Reject` 报 `ConversationBusy`；`WhenIdle::Reject` 在空闲（含收件箱 `sys.inbox` 非空时）报 `ConversationIdle`。
 - **纯展示写快路径与空闲非空队列**：无 `model`/`head`/`edits` 的纯展示 `Write`，只要队列前方无未落位 `reset`，无论忙闲直接落盘结案；前方有 `reset` 则排在其后。空闲但 `sys.inbox` 非空时，新 `Input`、非纯展示 `Write` 与 `Continue` 均排在已有排队项之后，并在同提交执行 `Final` 边界（`Continue` 承接 `run_failure.first`）。
