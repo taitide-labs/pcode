@@ -1,3 +1,4 @@
+use pcode_backend_core::MonotonicCounter;
 use pcode_delta::{JsonObject, Op, PendingOps};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -79,8 +80,9 @@ pub(super) enum EngineLifecycle {
 pub(super) struct EngineState {
     pub(super) lifecycle: EngineLifecycle,
     pub(super) flusher_running: bool,
-    pub(super) next_batch_id: u64,
-    pub(super) next_close_listener_id: u64,
+    pub(super) deferred_timer_running: bool,
+    pub(super) next_batch_id: MonotonicCounter,
+    pub(super) next_close_listener_id: MonotonicCounter,
     pub(super) counters: StorageCounters,
     pub(super) pending_batches: VecDeque<QueuedCommit>,
     pub(super) in_flight_keys: BTreeMap<u64, BTreeSet<TouchKey>>,
@@ -125,10 +127,20 @@ impl EngineState {
         }
     }
 
-    pub(super) fn alloc_batch_id(&mut self) -> u64 {
-        let id = self.next_batch_id;
-        self.next_batch_id = self.next_batch_id.saturating_add(1);
-        id
+    pub(super) fn alloc_batch_id(&mut self) -> Result<u64, SessionError> {
+        self.next_batch_id
+            .next_id()
+            .map_err(|err| SessionError::CounterOverflow {
+                detail: format!("commit batch id overflow: {err}"),
+            })
+    }
+
+    pub(super) fn alloc_close_listener_id(&mut self) -> Result<u64, SessionError> {
+        self.next_close_listener_id
+            .next_id()
+            .map_err(|err| SessionError::CounterOverflow {
+                detail: format!("close listener id overflow: {err}"),
+            })
     }
 
     pub(super) fn key_is_unpublished(&self, key: &TouchKey) -> bool {
@@ -206,6 +218,7 @@ pub(super) struct SessionInner {
     pub(super) line_lock: tokio::sync::Mutex<()>,
     pub(super) state: Mutex<EngineState>,
     pub(super) flush_notify: Arc<Notify>,
+    pub(super) deferred_timer_notify: Arc<Notify>,
 }
 
 impl SessionInner {
@@ -221,8 +234,9 @@ impl SessionInner {
             state: Mutex::new(EngineState {
                 lifecycle: EngineLifecycle::Open,
                 flusher_running: false,
-                next_batch_id: 1,
-                next_close_listener_id: 1,
+                deferred_timer_running: false,
+                next_batch_id: MonotonicCounter::new(0),
+                next_close_listener_id: MonotonicCounter::new(0),
                 counters,
                 pending_batches: VecDeque::new(),
                 in_flight_keys: BTreeMap::new(),
@@ -236,6 +250,7 @@ impl SessionInner {
                 close_listeners_fired: false,
             }),
             flush_notify: Arc::new(Notify::new()),
+            deferred_timer_notify: Arc::new(Notify::new()),
         }
     }
 

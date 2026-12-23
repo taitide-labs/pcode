@@ -19,12 +19,30 @@ fn tid(raw: u64) -> TaskId {
     TaskId::new(raw).unwrap_or_else(|| TaskId::new(1).unwrap_or_else(|| unreachable!()))
 }
 
+#[derive(Clone, Copy, Default)]
+struct TaskFlags {
+    background: bool,
+    abort_requested: bool,
+}
+
+const ORDINARY: TaskFlags = TaskFlags {
+    background: false,
+    abort_requested: false,
+};
+const BACKGROUND: TaskFlags = TaskFlags {
+    background: true,
+    abort_requested: false,
+};
+const ABORTED: TaskFlags = TaskFlags {
+    background: false,
+    abort_requested: true,
+};
+
 fn mk_task(
     id: u64,
     conv: u64,
     owner: Option<u64>,
-    background: bool,
-    abort_requested: bool,
+    flags: TaskFlags,
     envelope: &TaskEnvelopeData,
 ) -> TaskRecord {
     let mut rec = TaskRecord {
@@ -36,8 +54,8 @@ fn mk_task(
         status: envelope.state.status(),
         state_data: json!({}),
         owner_task_id: owner.map(tid),
-        background,
-        abort_requested,
+        background: flags.background,
+        abort_requested: flags.abort_requested,
         restarts: 0,
         started_at: None,
         ended_at: None,
@@ -86,11 +104,11 @@ fn ownership_traversal_crosses_owned_conversations_and_stops_at_background_bound
     ];
     let p = pending_env();
     let tasks = vec![
-        mk_task(1, 1, None, false, false, &p),
-        mk_task(2, 1, Some(1), false, false, &p),
-        mk_task(3, 2, None, false, false, &p),
-        mk_task(4, 2, None, true, false, &p),
-        mk_task(5, 2, Some(4), false, false, &p),
+        mk_task(1, 1, None, ORDINARY, &p),
+        mk_task(2, 1, Some(1), ORDINARY, &p),
+        mk_task(3, 2, None, ORDINARY, &p),
+        mk_task(4, 2, None, BACKGROUND, &p),
+        mk_task(5, 2, Some(4), ORDINARY, &p),
     ];
 
     let owned = ordinary_owned_live_tasks(tid(1), &tasks, &convs);
@@ -136,10 +154,10 @@ fn wait_cycle_detection_catches_direct_mutual_and_ownership_cycles_while_allowin
         abandon_on_restart: false,
     };
     let tasks = vec![
-        mk_task(1, 1, None, false, false, &p),
-        mk_task(2, 1, Some(1), false, false, &p),
-        mk_task(3, 1, None, false, false, &w_env),
-        mk_task(4, 2, None, true, false, &p),
+        mk_task(1, 1, None, ORDINARY, &p),
+        mk_task(2, 1, Some(1), ORDINARY, &p),
+        mk_task(3, 1, None, ORDINARY, &w_env),
+        mk_task(4, 2, None, BACKGROUND, &p),
     ];
 
     assert!(detect_wait_cycle(tid(1), &[tid(1)], &tasks, &convs).is_some());
@@ -183,12 +201,12 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
         abandon_on_restart: false,
     };
     let tasks = vec![
-        mk_task(1, 1, None, false, true, &parent_env),
-        mk_task(2, 1, Some(1), false, false, &p),
-        mk_task(3, 1, None, false, false, &completing_ok_env),
-        mk_task(4, 1, Some(3), false, false, &p),
-        mk_task(5, 1, None, false, false, &completing_failed_env),
-        mk_task(6, 1, Some(5), false, false, &p),
+        mk_task(1, 1, None, ABORTED, &parent_env),
+        mk_task(2, 1, Some(1), ORDINARY, &p),
+        mk_task(3, 1, None, ORDINARY, &completing_ok_env),
+        mk_task(4, 1, Some(3), ORDINARY, &p),
+        mk_task(5, 1, None, ORDINARY, &completing_failed_env),
+        mk_task(6, 1, Some(5), ORDINARY, &p),
     ];
     let marks = derive_cascade_marks(&tasks, &convs);
     assert_eq!(
@@ -214,16 +232,16 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
         result: None,
     });
     let ff_marks = derive_fail_fast_marks(&[
-        mk_task(10, 1, None, false, false, &ff_waiter_env),
-        mk_task(11, 1, Some(10), false, false, &ff_failed_env),
-        mk_task(12, 1, Some(10), false, false, &p),
+        mk_task(10, 1, None, ORDINARY, &ff_waiter_env),
+        mk_task(11, 1, Some(10), ORDINARY, &ff_failed_env),
+        mk_task(12, 1, Some(10), ORDINARY, &p),
     ]);
     assert_eq!(ff_marks, vec![tid(12)]);
 
     let aborted_waiter_marks = derive_fail_fast_marks(&[
-        mk_task(10, 1, None, false, true, &ff_waiter_env),
-        mk_task(11, 1, Some(10), false, false, &ff_failed_env),
-        mk_task(12, 1, Some(10), false, false, &p),
+        mk_task(10, 1, None, ABORTED, &ff_waiter_env),
+        mk_task(11, 1, Some(10), ORDINARY, &ff_failed_env),
+        mk_task(12, 1, Some(10), ORDINARY, &p),
     ]);
     assert_eq!(aborted_waiter_marks, []);
 }
@@ -316,9 +334,9 @@ fn wait_policy_and_host_wake_reflect_parked_and_blocked_tasks() {
 
     let wake_parked = compute_wake(
         &[
-            mk_task(1, 1, None, false, false, &sleep_future_env),
-            mk_task(2, 1, None, false, false, &sleep_sig_only_env),
-            mk_task(3, 1, None, false, false, &p),
+            mk_task(1, 1, None, ORDINARY, &sleep_future_env),
+            mk_task(2, 1, None, ORDINARY, &sleep_sig_only_env),
+            mk_task(3, 1, None, ORDINARY, &p),
         ],
         &convs,
         &blocked,
@@ -337,11 +355,10 @@ fn wait_policy_and_host_wake_reflect_parked_and_blocked_tasks() {
         20,
         1,
         None,
-        false,
-        false,
+        ORDINARY,
         &terminal_env(TaskOutcome::Completed { result: json!(1) }),
     );
-    let live2 = mk_task(21, 1, None, false, false, &p);
+    let live2 = mk_task(21, 1, None, ORDINARY, &p);
     assert_eq!(
         evaluate_wait_wakeup(
             &[tid(20), tid(21)],
@@ -370,7 +387,7 @@ fn detect_wait_cycle_handles_20000_deep_ownership_chain_without_stack_overflow()
     let mut tasks = Vec::with_capacity(usize::try_from(depth).expect("fits usize"));
     for i in 1..=depth {
         let owner = if i == 1 { None } else { Some(i - 1) };
-        tasks.push(mk_task(i, 1, owner, false, false, &p));
+        tasks.push(mk_task(i, 1, owner, ORDINARY, &p));
     }
 
     let cycle = detect_wait_cycle(tid(depth), &[tid(1)], &tasks, &convs);

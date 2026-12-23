@@ -16,7 +16,8 @@ pub use document::{
 pub use entries::visible_entries;
 pub use error::{SessionError, StorageError, StorageRefusal};
 pub use pcode_contracts_core::{
-    BoxFuture, ConversationId, DocumentId, EntryId, ROOT_CONVERSATION_ID, Seq, SubmissionId, TaskId,
+    AbortScope, BoxFuture, CancelSignal, CancelToken, ConversationId, DocumentId, EntryId,
+    EntryPageQuery, ROOT_CONVERSATION_ID, Seq, SubmissionId, SubmissionNotify, TaskId,
 };
 pub use records::{
     ContextEdit, ConversationOwner, ConversationOwnership, ConversationParent, ConversationRecord,

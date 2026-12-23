@@ -2444,12 +2444,19 @@ dependencies = [
 [[package]]
 name = "pcode-backend-core"
 version = "0.1.0"
+dependencies = [
+ "pcode-contracts-core",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "pcode-backend-infra"
 version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
+ "pcode-contracts-core",
+ "tokio",
 ]
 
 [[package]]

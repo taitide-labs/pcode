@@ -76,6 +76,118 @@ impl std::fmt::Debug for Session {
     }
 }
 
+struct DeferredTimerGuard {
+    inner: Arc<SessionInner>,
+    disarmed: bool,
+}
+
+impl DeferredTimerGuard {
+    const fn new(inner: Arc<SessionInner>) -> Self {
+        Self {
+            inner,
+            disarmed: false,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for DeferredTimerGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.state.lock() {
+            guard.deferred_timer_running = false;
+        }
+    }
+}
+
+fn ensure_deferred_timer(inner: &Arc<SessionInner>) -> Result<(), SessionError> {
+    let should_spawn = {
+        let mut guard = inner.lock_state()?;
+        if !guard.is_open() || guard.deferred_docs.is_empty() || guard.deferred_timer_running {
+            false
+        } else {
+            guard.deferred_timer_running = true;
+            true
+        }
+    };
+    if should_spawn {
+        let runner = Arc::clone(inner);
+        drop(tokio::spawn(async move {
+            run_deferred_timer(runner).await;
+        }));
+    }
+    inner.deferred_timer_notify.notify_one();
+    Ok(())
+}
+
+async fn run_deferred_timer(inner: Arc<SessionInner>) {
+    let mut timer_guard = DeferredTimerGuard::new(Arc::clone(&inner));
+    loop {
+        let notified = inner.deferred_timer_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let earliest = {
+            let Ok(mut guard) = inner.state.lock() else {
+                return;
+            };
+            if !guard.is_open() || guard.deferred_docs.is_empty() {
+                guard.deferred_timer_running = false;
+                timer_guard.disarm();
+                return;
+            }
+            guard
+                .deferred_docs
+                .values()
+                .map(|doc| doc.deadline_ms)
+                .min()
+        };
+
+        let Some(deadline_ms) = earliest else {
+            continue;
+        };
+
+        tokio::select! {
+            () = inner.options.clock.sleep_until(deadline_ms) => {}
+            () = notified => {
+                continue;
+            }
+        }
+
+        let now_ms = inner.options.clock.now_ms();
+        if now_ms < deadline_ms {
+            continue;
+        }
+
+        let line_guard = inner.line_lock.lock().await;
+        let staged = stage_deferred_flush_locked(&inner, Some(now_ms));
+        match staged {
+            Ok(Some(done_rx)) => {
+                if flusher::ensure_flusher(&inner).is_err() {
+                    drop(line_guard);
+                    return;
+                }
+                drop(line_guard);
+                if !matches!(done_rx.await, Ok(Ok(()))) {
+                    return;
+                }
+            }
+            Ok(None) => {
+                drop(line_guard);
+            }
+            Err(_) => {
+                drop(line_guard);
+                return;
+            }
+        }
+    }
+}
+
 fn content_from_pending(
     version: u32,
     current_value: &JsonObject,
@@ -406,11 +518,88 @@ fn prepare_deferred_flush_unlocked(deferred_list: Vec<DeferredDoc>) -> Vec<Prepa
         .collect()
 }
 
+fn stage_deferred_flush_locked(
+    inner: &SessionInner,
+    due_at_ms: Option<u64>,
+) -> Result<Option<oneshot::Receiver<Result<(), SessionError>>>, SessionError> {
+    let deferred_list: Vec<DeferredDoc> = {
+        let mut guard = inner.lock_state()?;
+        guard.check_open()?;
+        if inner.options.read_only {
+            return Err(SessionError::ReadOnlySession);
+        }
+        if guard.deferred_docs.is_empty() {
+            return Ok(None);
+        }
+        match due_at_ms {
+            None => {
+                let list = std::mem::take(&mut guard.deferred_docs)
+                    .into_values()
+                    .collect();
+                guard.deferred_by_addr.clear();
+                list
+            }
+            Some(now_ms) => {
+                let due_ids: Vec<crate::DocumentId> = guard
+                    .deferred_docs
+                    .iter()
+                    .filter_map(|(id, doc)| (doc.deadline_ms <= now_ms).then_some(*id))
+                    .collect();
+                if due_ids.is_empty() {
+                    return Ok(None);
+                }
+                let mut list = Vec::with_capacity(due_ids.len());
+                for id in due_ids {
+                    if let Some(doc) = guard.deferred_docs.remove(&id) {
+                        let _removed = guard.deferred_by_addr.remove(&doc.address);
+                        list.push(doc);
+                    }
+                }
+                list
+            }
+        }
+    };
+
+    let prepared = prepare_deferred_flush_unlocked(deferred_list);
+
+    let mut guard = inner.lock_state()?;
+    guard.check_open()?;
+    let mut writes = Vec::with_capacity(prepared.len());
+    let mut touched = BTreeSet::new();
+    for item in prepared {
+        if let Some(cached) = guard.doc_cache.get_mut(&item.id) {
+            cached.deltas_since_base = item.next_deltas;
+        }
+        touched.insert(TouchKey::DocumentId(item.id));
+        touched.insert(TouchKey::DocumentAddress(item.address));
+        writes.push(StorageWrite::DocumentChange {
+            id: item.id,
+            content: item.content,
+        });
+    }
+
+    let (done_tx, done_rx) = oneshot::channel();
+    let batch_id = guard.alloc_batch_id()?;
+    guard.in_flight_keys.insert(batch_id, touched);
+    guard.pending_batches.push_back(QueuedCommit {
+        batch_id,
+        writes,
+        watch_updates: Vec::new(),
+        done_tx,
+    });
+    Ok(Some(done_rx))
+}
+
 impl Session {
     pub fn open(storage: Arc<dyn Storage>, options: SessionOptions) -> Result<Self, SessionError> {
         let counters = storage.next_counters()?;
         let inner = Arc::new(SessionInner::new(storage, options, counters));
         Ok(Self { inner })
+    }
+
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.inner.options.read_only
     }
 
     pub async fn commit<R, F>(&self, options: CommitOptions, callback: F) -> Result<R, SessionError>
@@ -446,6 +635,7 @@ impl Session {
                 }
                 let _ = guard.evict_idle_docs(now_ms, self.inner.options.document_retention_ms);
             }
+            ensure_deferred_timer(&self.inner)?;
             drop(line_guard);
             return Ok(decision.output);
         }
@@ -490,7 +680,7 @@ impl Session {
             }
             guard.counters = decision.next_counters;
             let _ = guard.evict_idle_docs(now_ms, self.inner.options.document_retention_ms);
-            let batch_id = guard.alloc_batch_id();
+            let batch_id = guard.alloc_batch_id()?;
             guard
                 .in_flight_keys
                 .insert(batch_id, decision.touched_keys.clone());
@@ -597,8 +787,7 @@ impl Session {
             listener();
             return Ok(0);
         }
-        let id = guard.next_close_listener_id;
-        guard.next_close_listener_id = guard.next_close_listener_id.saturating_add(1);
+        let id = guard.alloc_close_listener_id()?;
         guard.close_listeners.insert(id, listener);
         Ok(id)
     }
@@ -631,58 +820,60 @@ impl Session {
         Ok(CommitObservation::new(rx))
     }
 
-    fn stage_deferred_flush_locked(
+    pub(crate) async fn snapshot_tasks_and_observe(
         &self,
-    ) -> Result<Option<oneshot::Receiver<Result<(), SessionError>>>, SessionError> {
-        let deferred_list: Vec<DeferredDoc> = {
-            let mut guard = self.inner.lock_state()?;
-            guard.check_open()?;
-            if guard.deferred_docs.is_empty() {
-                return Ok(None);
-            }
-            if self.inner.options.read_only {
-                return Err(SessionError::ReadOnlySession);
-            }
-            let list = std::mem::take(&mut guard.deferred_docs)
-                .into_values()
-                .collect();
-            guard.deferred_by_addr.clear();
-            list
-        };
-
-        let prepared = prepare_deferred_flush_unlocked(deferred_list);
-
-        let mut guard = self.inner.lock_state()?;
-        guard.check_open()?;
-        let mut writes = Vec::with_capacity(prepared.len());
-        let mut touched = BTreeSet::new();
-        for item in prepared {
-            if let Some(cached) = guard.doc_cache.get_mut(&item.id) {
-                cached.deltas_since_base = item.next_deltas;
-            }
-            touched.insert(TouchKey::DocumentId(item.id));
-            touched.insert(TouchKey::DocumentAddress(item.address));
-            writes.push(StorageWrite::DocumentChange {
-                id: item.id,
-                content: item.content,
-            });
-        }
-
-        let (done_tx, done_rx) = oneshot::channel();
-        let batch_id = guard.alloc_batch_id();
-        guard.in_flight_keys.insert(batch_id, touched);
-        guard.pending_batches.push_back(QueuedCommit {
-            batch_id,
-            writes,
-            watch_updates: Vec::new(),
-            done_tx,
-        });
-        Ok(Some(done_rx))
+    ) -> Result<
+        (
+            Vec<crate::TaskRecord>,
+            Vec<crate::ConversationRecord>,
+            CommitObservation,
+        ),
+        SessionError,
+    > {
+        let line_guard = self.inner.line_lock.lock().await;
+        self.inner.check_open()?;
+        self.inner.wait_for_all_published().await?;
+        let obs = self.observe_commits()?;
+        let (tasks, convs) = self
+            .inner
+            .run_storage(|s| {
+                let mut tasks = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = s.scan_tasks(&crate::TaskQuery::default(), 256, cursor)?;
+                    tasks.extend(page.items);
+                    match page.next {
+                        Some(next_cur) => cursor = Some(next_cur),
+                        None => break,
+                    }
+                }
+                let mut convs = Vec::new();
+                let mut conv_cursor = None;
+                loop {
+                    let page = s.scan_conversations(
+                        &crate::ConversationQuery::default(),
+                        256,
+                        conv_cursor,
+                    )?;
+                    convs.extend(page.items);
+                    match page.next {
+                        Some(next_cur) => conv_cursor = Some(next_cur),
+                        None => break,
+                    }
+                }
+                Ok((tasks, convs))
+            })
+            .await?;
+        drop(line_guard);
+        Ok((tasks, convs, obs))
     }
 
     pub async fn flush_deferred(&self) -> Result<(), SessionError> {
+        if self.inner.options.read_only {
+            return Err(SessionError::ReadOnlySession);
+        }
         let line_guard = self.inner.line_lock.lock().await;
-        let Some(done_rx) = self.stage_deferred_flush_locked()? else {
+        let Some(done_rx) = stage_deferred_flush_locked(&self.inner, None)? else {
             drop(line_guard);
             return Ok(());
         };
@@ -703,7 +894,7 @@ impl Session {
             let guard = self.inner.lock_state()?;
             guard.is_open() && !self.inner.options.read_only
         };
-        if should_flush && let Some(done_rx) = self.stage_deferred_flush_locked()? {
+        if should_flush && let Some(done_rx) = stage_deferred_flush_locked(&self.inner, None)? {
             flusher::ensure_flusher(&self.inner)?;
             match done_rx.await {
                 Ok(Ok(())) => {}
@@ -732,6 +923,7 @@ impl Session {
             guard.gate_notify.notify_waiters();
             listeners
         };
+        self.inner.deferred_timer_notify.notify_waiters();
         drop(line_guard);
         for listener in listeners {
             listener();
@@ -850,4 +1042,5 @@ impl Session {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Session>();
+    assert_send_sync::<ReadTx<'static>>();
 };
