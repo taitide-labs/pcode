@@ -1,28 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+pub use pcode_contracts_core::{Cursor, Page, ScanOrder};
+
 use crate::{
     ConversationId, ConversationRecord, DocumentAddress, DocumentContent, DocumentCreate,
     DocumentId, DocumentPoint, DocumentScopeKey, EntryId, EntryRecord, Seq, StorageError,
     StorageRefusal, StoredDocument, SubmissionId, SubmissionRecord, SubmissionStatus, TaskId,
     TaskRecord, TaskStatus,
 };
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ScanOrder {
-    #[default]
-    Ascending,
-    Descending,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Cursor(pub u64);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub next: Option<Cursor>,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConversationQuery {

@@ -1,0 +1,430 @@
+use pcode_contracts_core::{BoxFuture, CancelToken};
+use pcode_delta::{JsonObject, JsonValue};
+use pcode_model::{
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, CacheRetention, DeferredHandle,
+    ModelCallOptions, ModelCost, ModelInfo, ModelInputModality, ModelMessage, ModelProvider,
+    ModelProviderError, ModelRef, ModelRequest, ModelResponse, ModelRouter, ModelStreamEvent,
+    ModelToolDeclaration, ModelUsage, ParsedMessage, SystemMessage, ThinkingBlock,
+    ToolResultContentBlock, ToolResultMessage, UserContentBlock,
+};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+struct StubProvider {
+    info: ModelInfo,
+    tag: String,
+    captured_payload: Arc<Mutex<Option<JsonValue>>>,
+}
+
+impl ModelProvider for StubProvider {
+    fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+        if model_id == self.info.model_id {
+            Some(self.info.clone())
+        } else {
+            None
+        }
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        options: &'a ModelCallOptions,
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
+        Box::pin(async move {
+            if options.cancel.is_cancelled() {
+                return Err(ModelProviderError::Cancelled);
+            }
+            let wire = json!({
+                "model": request.model.model_id,
+                "tag": self.tag,
+            });
+            let final_payload = match options.on_payload {
+                Some(ref transform) => transform(&self.info, wire).await?,
+                None => wire,
+            };
+            if let Ok(mut guard) = self.captured_payload.lock() {
+                *guard = Some(final_payload);
+            }
+            Ok(ModelResponse {
+                message: AssistantMessage {
+                    api: self.info.api.clone(),
+                    provider: self.info.provider.clone(),
+                    model: self.info.model_id.clone(),
+                    content: vec![
+                        AssistantContentBlock::thinking("reasoning step"),
+                        AssistantContentBlock::text(format!("reply-from-{}", self.tag)),
+                    ],
+                    usage: ModelUsage {
+                        input_tokens: 100,
+                        output_tokens: 25,
+                        cache_read_tokens: 40,
+                        cache_write_tokens: 10,
+                        cache_write_1h_tokens: Some(5),
+                        reasoning_tokens: Some(12),
+                        total_tokens: 175,
+                        cost: ModelCost {
+                            input: 0.001,
+                            output: 0.002,
+                            cache_read: 0.0001,
+                            cache_write: 0.0002,
+                            total: 0.0033,
+                            total_from_provider: true,
+                        },
+                    },
+                    stop_reason: AssistantStopReason::Stop,
+                    thinking_level: Some("medium".to_owned()),
+                    deferred: None,
+                    error_message: None,
+                    duration_ms: Some(42),
+                },
+            })
+        })
+    }
+}
+
+#[test]
+fn model_messages_roundtrip_all_four_block_types_and_preserve_order() {
+    let sys = ModelMessage::System(SystemMessage {
+        content: "base prompt".to_owned(),
+        sections: vec![
+            ("zeta".to_owned(), Some("first".to_owned())),
+            ("alpha".to_owned(), Some("second".to_owned())),
+            ("removed".to_owned(), None),
+        ],
+        tools_added: vec![ModelToolDeclaration {
+            name: "read".to_owned(),
+            description: "Read a file".to_owned(),
+            parameters_schema: json!({ "type": "object" }),
+        }],
+        tools_removed: vec!["legacy".to_owned()],
+    });
+    let sys_json = sys.to_json().expect("serialize system message");
+    assert_eq!(
+        ModelMessage::from_json(&sys_json).expect("deserialize system message"),
+        sys
+    );
+
+    let user = ModelMessage::user(vec![
+        UserContentBlock::text("inspect image"),
+        UserContentBlock::image("aGVsbG8=", "image/png"),
+    ]);
+    let user_json = user.to_json().expect("serialize user message");
+    assert_eq!(
+        ModelMessage::from_json(&user_json).expect("deserialize user message"),
+        user
+    );
+
+    let mut args = JsonObject::new();
+    args.insert("path".to_owned(), JsonValue::String("README.md".to_owned()));
+    let assistant = ModelMessage::assistant(AssistantMessage {
+        api: "anthropic-messages".to_owned(),
+        provider: "anthropic".to_owned(),
+        model: "claude-sonnet".to_owned(),
+        content: vec![
+            AssistantContentBlock::Thinking(ThinkingBlock {
+                thinking: "plan".to_owned(),
+                thinking_signature: Some("sig-1".to_owned()),
+                redacted: false,
+            }),
+            AssistantContentBlock::text("calling read"),
+            AssistantContentBlock::tool_call("call-1", "read", args),
+        ],
+        usage: ModelUsage::default(),
+        stop_reason: AssistantStopReason::ToolUse,
+        thinking_level: Some("high".to_owned()),
+        deferred: Some(DeferredHandle {
+            provider: "anthropic".to_owned(),
+            model_id: "claude-sonnet".to_owned(),
+            api: "anthropic-messages".to_owned(),
+            id: "batch-1".to_owned(),
+            expires_at: Some(9_999),
+            poll_after_ms: Some(1_000),
+            data: None,
+        }),
+        error_message: None,
+        duration_ms: Some(120),
+    });
+    let assistant_json = assistant.to_json().expect("serialize assistant");
+    assert_eq!(
+        ModelMessage::from_json(&assistant_json).expect("deserialize assistant"),
+        assistant
+    );
+
+    let tool_res = ModelMessage::ToolResult(ToolResultMessage {
+        tool_call_id: "call-1".to_owned(),
+        tool_name: "read".to_owned(),
+        content: vec![
+            ToolResultContentBlock::text("file contents"),
+            ToolResultContentBlock::image("imgdata", "image/jpeg"),
+        ],
+        details: Some(json!({ "bytes": 13 })),
+        usage: None,
+        is_error: false,
+        duration_ms: Some(5),
+    });
+    let tool_json = tool_res.to_json().expect("serialize tool result");
+    assert_eq!(
+        ModelMessage::from_json(&tool_json).expect("deserialize tool result"),
+        tool_res
+    );
+}
+
+#[test]
+fn parsed_message_excludes_assistant_without_model_identity_or_failed_stop_reason() {
+    let missing_model = AssistantMessage {
+        model: String::new(),
+        stop_reason: AssistantStopReason::Stop,
+        ..AssistantMessage::default()
+    };
+    assert!(missing_model.is_excluded_from_context());
+    assert!(
+        ParsedMessage::from_message(&ModelMessage::assistant(missing_model))
+            .is_excluded_assistant()
+    );
+
+    let aborted = AssistantMessage {
+        model: "claude-sonnet".to_owned(),
+        stop_reason: AssistantStopReason::Aborted,
+        ..AssistantMessage::default()
+    };
+    assert!(aborted.is_excluded_from_context());
+    assert!(ParsedMessage::from_message(&ModelMessage::assistant(aborted)).is_excluded_assistant());
+
+    let valid = AssistantMessage {
+        model: "claude-sonnet".to_owned(),
+        stop_reason: AssistantStopReason::Stop,
+        ..AssistantMessage::default()
+    };
+    assert!(!valid.is_excluded_from_context());
+    assert!(!ParsedMessage::from_message(&ModelMessage::assistant(valid)).is_excluded_assistant());
+}
+
+#[test]
+fn model_ref_parse_and_usage_accumulation_work() {
+    let parsed = ModelRef::parse("anthropic/claude-sonnet").expect("valid ref");
+    assert_eq!(parsed.provider, "anthropic");
+    assert_eq!(parsed.model_id, "claude-sonnet");
+    assert_eq!(parsed.to_string(), "anthropic/claude-sonnet");
+    assert_eq!(ModelRef::parse("no-slash"), None);
+    assert_eq!(ModelRef::parse("/missing-provider"), None);
+    assert_eq!(ModelRef::parse("missing-model/"), None);
+
+    let mut total = ModelUsage::default();
+    total += ModelUsage {
+        input_tokens: 10,
+        output_tokens: 20,
+        cache_read_tokens: 3,
+        cache_write_tokens: 4,
+        cache_write_1h_tokens: Some(2),
+        reasoning_tokens: Some(7),
+        total_tokens: 37,
+        cost: ModelCost {
+            input: 1.0,
+            output: 2.0,
+            cache_read: 0.1,
+            cache_write: 0.2,
+            total: 3.3,
+            total_from_provider: true,
+        },
+    };
+    assert!(
+        total.cost.total_from_provider,
+        "default zero accumulator must inherit total_from_provider from first provider cost"
+    );
+    total += ModelUsage {
+        input_tokens: 5,
+        output_tokens: 6,
+        cache_read_tokens: 1,
+        cache_write_tokens: 2,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: Some(3),
+        total_tokens: 14,
+        cost: ModelCost::default(),
+    };
+    assert_eq!(total.input_tokens, 15, "input_tokens sum");
+    assert_eq!(total.output_tokens, 26, "output_tokens sum");
+    assert_eq!(total.cache_write_1h_tokens, Some(2), "1h cache sum");
+    assert_eq!(total.reasoning_tokens, Some(10), "reasoning sum");
+    assert_eq!(total.total_tokens, 51, "total_tokens sum");
+    assert!(
+        total.cost.total_from_provider,
+        "adding default zero cost must preserve total_from_provider"
+    );
+
+    total += ModelUsage {
+        cost: ModelCost {
+            input: 0.2,
+            output: 0.3,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            total: 0.5,
+            total_from_provider: true,
+        },
+        ..ModelUsage::default()
+    };
+    assert!(
+        total.cost.total_from_provider,
+        "summing two provider costs must keep total_from_provider true"
+    );
+
+    total += ModelUsage {
+        cost: ModelCost {
+            input: 0.1,
+            output: 0.1,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            total: 0.2,
+            total_from_provider: false,
+        },
+        ..ModelUsage::default()
+    };
+    assert!(
+        !total.cost.total_from_provider,
+        "mixing non-zero computed cost must clear total_from_provider"
+    );
+
+    let mut zero_plus_zero = ModelCost::default();
+    zero_plus_zero += ModelCost::default();
+    assert!(
+        !zero_plus_zero.total_from_provider,
+        "zero plus zero remains false"
+    );
+
+    let mut computed = ModelCost {
+        total: 1.0,
+        total_from_provider: false,
+        ..ModelCost::default()
+    };
+    computed += ModelCost {
+        total: 2.0,
+        total_from_provider: true,
+        ..ModelCost::default()
+    };
+    assert!(
+        !computed.total_from_provider,
+        "computed cost plus provider cost remains false"
+    );
+}
+
+fn stub_model_info() -> ModelInfo {
+    ModelInfo {
+        api: "anthropic-messages".to_owned(),
+        provider: "anthropic".to_owned(),
+        model_id: "claude".to_owned(),
+        context_window: 200_000,
+        max_output_tokens: 8_192,
+        supports_reasoning: true,
+        input_modalities: vec![ModelInputModality::Text, ModelInputModality::Image],
+    }
+}
+
+#[tokio::test]
+async fn model_router_supports_dynamic_register_override_streaming_and_on_payload() {
+    assert_send_sync::<ModelRouter>();
+
+    let router = ModelRouter::new();
+    let info = stub_model_info();
+    let model_ref = info.model_ref();
+    let captured = Arc::new(Mutex::new(None));
+
+    let v1 = Arc::new(StubProvider {
+        info: info.clone(),
+        tag: "v1".to_owned(),
+        captured_payload: Arc::clone(&captured),
+    });
+    assert!(
+        router
+            .register("anthropic", v1)
+            .expect("register v1")
+            .is_none()
+    );
+    assert_eq!(
+        router.model_info(&model_ref).expect("model_info"),
+        Some(info.clone())
+    );
+
+    let v2 = Arc::new(StubProvider {
+        info,
+        tag: "v2".to_owned(),
+        captured_payload: Arc::clone(&captured),
+    });
+    assert!(
+        router
+            .register("anthropic", v2)
+            .expect("override with v2")
+            .is_some()
+    );
+
+    let mut req = ModelRequest::new(model_ref.clone(), vec![ModelMessage::user_text("hi")]);
+    req.cache_retention = Some(CacheRetention::Short);
+
+    let opts = ModelCallOptions {
+        cancel: CancelToken::never(),
+        on_payload: Some(Arc::new(|model_info, mut payload| {
+            let api = model_info.api.clone();
+            Box::pin(async move {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("injectedApi".to_owned(), JsonValue::String(api));
+                }
+                Ok(payload)
+            })
+        })),
+    };
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = Arc::clone(&events);
+    let response = router
+        .complete_streaming(
+            &req,
+            &opts,
+            Arc::new(move |ev| {
+                let sink_events = Arc::clone(&sink_events);
+                Box::pin(async move {
+                    if let Ok(mut guard) = sink_events.lock() {
+                        guard.push(ev);
+                    }
+                })
+            }),
+        )
+        .await
+        .expect("streaming completion succeeds");
+
+    assert_eq!(response.message.text_content(), "reply-from-v2");
+    let observed_payload = captured
+        .lock()
+        .expect("lock captured payload")
+        .clone()
+        .expect("payload captured");
+    assert_eq!(
+        observed_payload
+            .get("injectedApi")
+            .and_then(JsonValue::as_str),
+        Some("anthropic-messages")
+    );
+
+    let recorded_events = events.lock().expect("lock events").clone();
+    assert_eq!(
+        recorded_events,
+        vec![
+            ModelStreamEvent::ThinkingDelta {
+                delta: "reasoning step".to_owned()
+            },
+            ModelStreamEvent::TextDelta {
+                delta: "reply-from-v2".to_owned()
+            },
+        ]
+    );
+
+    assert!(
+        router
+            .unregister("anthropic")
+            .expect("unregister")
+            .is_some()
+    );
+    assert!(matches!(
+        router.resolve(&model_ref),
+        Err(ModelProviderError::ProviderNotFound { .. })
+    ));
+}

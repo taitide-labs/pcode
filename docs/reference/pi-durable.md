@@ -1,10 +1,10 @@
 # `pi-durable` 参考基线与设计权衡对照
 
-本文档属于**设计之外的外部参考记录**，不影响任何模块自身 `DESIGN.md` 的独立可读性。其唯一用途是锁定本仓参考 `pi-durable` 时的精确提交基线，并记录已完成的刻意取舍；当未来 `pi-durable` 演进时，维护者可直接对照 `baseline..HEAD` 差异与下表的重估触发条件做增量吸收，避免反复重做架构推演或误将已否决包袱带回本仓。
+本文档属于**设计之外的外部参考记录**，不影响任何规格文档的独立可读性。其唯一用途是锁定本仓参考 `pi-durable` 时的精确提交基线，并记录已完成的刻意取舍；当未来 `pi-durable` 演进时，维护者可直接对照 `baseline..HEAD` 差异与下表的重估触发条件做增量吸收，避免反复重做架构推演或误将已否决包袱带回本仓。
 
 ## 参考基线
 
-- **仓库**：`https://github.com/earendil-works/pi`（子包 `packages/durable/`）
+- **仓库**：[earendil-works/pi](https://github.com/earendil-works/pi)（子包 `packages/durable/`）
 - **仓库基线提交**：`44c44ee2188c2ff9de33e815408415327e336918`（2026-12-22）
 - **`packages/durable` 最近变更提交**：`f41a711ad8dd6557a47e2389a58b5990dd1ead6a`（2026-12-21）
 - **主要对照材料**：
@@ -15,7 +15,7 @@
 
 ## 同构采纳的语义基线
 
-以下核心持久与并发语义与该基线保持概念同构，对应设计见 [Durable 引擎设计](../../backend/platform/durable/DESIGN.md)、[Harness 设计](../../backend/contexts/harness/DESIGN.md)、[pcode-delta 设计](../../contracts/delta/DESIGN.md) 与 [pcode-extension 设计](../../contracts/extension/DESIGN.md)：
+以下核心持久与并发语义与该基线保持概念同构，对应规格见 [Durable 引擎规格](./durable-engine.md)、[Harness 编排规格](./harness.md)、[pcode-delta 协议规格](./delta-protocol.md)、[pcode-model 协议规格](./model-contract.md) 与 [pcode-extension 契约规格](./extension-contract.md)：
 
 | 维度 | `pi-durable` 源码位置 | 本仓对应归属 |
 | --- | --- | --- |
@@ -35,7 +35,7 @@
 | 扩展接入边界 | 同包内直接传 JS 扩展对象与闭包 | 独立纯协议包 `contracts/extension`，持久化只认 `(name, version)` 与严格 JSON（[ADR-0003](/docs/adr/0003-versioned-extension-contract.md)） | 不回退；上游新增工具/钩子能力时先映射为纯协议类型再落内核 |
 | 保留命名空间 | 品牌前缀 `pi.*` | 单一无品牌中性前缀 `sys.*` | 不回退；上游新增的 `pi.<name>` 统一映射为 `sys.<name>` |
 | 增量操作序列化标签 | 单字母元组码 `r`/`s`/`d`/`a`/`t`/`p`/`m` | 完整小写动词 `replace`/`set`/`delete`/`append`/`truncate`/`splice`/`permute`（[ADR-0001](/docs/adr/0001-shared-json-delta-contract.md)） | 仅当实测证明 SQLite JSON 增量体积构成真实瓶颈或需跨实现线级互通时重估 |
-| 存储后端矩阵 | `Memory`、`SQLite`（含无 Savepoint 适配）、`JSONL`、`IndexedDB`、`Chord Store` | 统一维护单一 `SQLite` 后端（生产使用文件数据库，测试与仿真使用 `SQLite :memory:` 叠加故障注入装饰器，见 [ADR-0005](../adr/0005-single-sqlite-storage-backend.md)） | 仅当本仓明确扩展至浏览器离线存储、无 Savepoint 云端运行时或实测大规模仿真出现明确性能瓶颈时按需新增适配器 |
+| 存储后端矩阵 | `Memory`、`SQLite`（含无 Savepoint 适配）、`JSONL`、`IndexedDB`、`Chord Store` | 统一维护单一 `SQLite` 后端（生产使用文件数据库，测试与仿真使用 `SQLite :memory:` 叠加故障注入装饰器，见 [ADR-0005](/docs/adr/0005-single-sqlite-storage-backend.md)） | 仅当本仓明确扩展至浏览器离线存储、无 Savepoint 云端运行时或实测大规模仿真出现明确性能瓶颈时按需新增适配器 |
 | 状态订阅机制 | 异步 `Watch` + 提交线同步 `observe_*` 与 `publishing()` 作用域（适配 Chord 信号图） | 仅提供异步 `Watch`，提交线发布期零外部同步回调 | 仅当本地响应式 UI 实测异步 `Watch` 引发不可接受的帧撕裂且能静态保证回调无重入时重估 |
 | 宿主环境与定时器 | 抽象 Node `ExecutionEnv`、支持 Serverless 拒绝后台 `setTimer` | 不内置宿主进程/文件系统抽象，通过统一 `Clock` Port 调度 | 仅当引入短生命周期无状态宿主时重估 |
 | 遥测与外围能力 | 内置遥测词表；同仓附带内置编码工具、`images`、`codemode`、`tool-search`、`ConversationTranscript` | 内核仅留 `on_report` 9 类结构化故障报告；全部外围能力留在外置扩展或客户端层 | 内核永不吸收具体工具与沙箱；遥测词表待真实可观测需求明确后再独立评估 |
@@ -46,7 +46,7 @@
 
 1. 查看增量：`git log f41a711ad8dd6557a47e2389a58b5990dd1ead6a..HEAD -- packages/durable/docs/ packages/durable/src/session/ packages/durable/src/harness/`。
 2. 归类每项变更：
-   - **正确性与崩溃恢复修复**（命中“同构采纳的语义基线”）：同步补入本仓 `DESIGN.md`、黑盒测试与实现。
+   - **正确性与崩溃恢复修复**（命中“同构采纳的语义基线”）：同步补入 `docs/reference/` 对应规格文档、黑盒测试与实现。
    - **新的通用内核原语或扩展使能能力**：检查是否可零侵入映射到 `contracts/extension`，按需更新设计。
    - **JS 运行时、多云存储、Chord 同步或外围工具变更**（命中“刻意偏离清单”）：确认未触发重估条件后直接跳过，不重新争论。
 3. 完成吸收后，更新本文件的基线提交 SHA 与对照表。

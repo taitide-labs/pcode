@@ -12,6 +12,9 @@ use pcode_durable_core::{
 use pcode_durable_sqlite::SqliteStorage;
 use serde_json::json;
 
+#[global_allocator]
+static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
+
 fn main() {
     divan::main();
 }

@@ -1,14 +1,16 @@
+use pcode_contracts_core::{Cursor, EntryPageQuery, Page};
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
-    ConversationDocPolicy, ConversationId, DocumentAddress, DocumentScope, DocumentScopeKey,
-    DocumentSpec, EntryDraft, EntryId, EntryQuery, EntryRecord, LatestForkPolicy,
-    RewindableForkPolicy, ScanOrder, Session, SessionError, SubmissionId, SubmissionRecord,
-    SubmissionStatus, TaskCreateOptions, TaskId, TaskOwnership, WriteTx, visible_entries,
+    CommitOptions, ConversationDocPolicy, ConversationId, ConversationRecord, DocumentAddress,
+    DocumentScope, DocumentScopeKey, DocumentSpec, EntryDraft, EntryId, EntryQuery, EntryRecord,
+    LatestForkPolicy, ReadTx, RewindableForkPolicy, ScanOrder, Session, SessionError, SubmissionId,
+    SubmissionRecord, SubmissionStatus, TaskCreateOptions, TaskId, TaskOwnership, WriteTx,
+    visible_entries,
 };
 use pcode_harness_domain::{
-    AssistantStopReason, DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT,
-    ENTRY_USER, GenerationCheckpoint, InboxState, LiveState, ModelMessage, PrepareTrigger,
-    ProviderState, TASK_GENERATION, UsageCounters, UsageState, agent_doc_spec, inbox_doc_spec,
+    DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT, ENTRY_USER,
+    GenerationCheckpoint, InboxState, LiveState, ModelMessage, ModelUsage, PrepareTrigger,
+    ProviderState, TASK_GENERATION, UsageState, UserContentBlock, agent_doc_spec, inbox_doc_spec,
     live_doc_spec, provider_doc_spec, submission_settled_signal_spec, usage_doc_spec,
 };
 use pcode_harness_public::{AgentState, SubmissionNotify};
@@ -16,7 +18,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[must_use]
 pub fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> DocumentAddress {
@@ -27,20 +28,31 @@ pub fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> DocumentAdd
     }
 }
 
-static SESSION_UUID_SEQ: AtomicU64 = AtomicU64::new(1);
+pub(crate) fn encode_model_message(msg: &ModelMessage) -> Result<JsonValue, SessionError> {
+    msg.to_json().map_err(|err| SessionError::InvalidTaskState {
+        detail: format!("failed to encode model message: {err}"),
+    })
+}
 
 fn mint_provider_session_id(now_ms: u64, conversation_id: ConversationId) -> String {
-    let seq = SESSION_UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cid = conversation_id.get();
     let ts_hi = (now_ms >> 16) & 0xffff_ffff;
     let ts_lo = now_ms & 0xffff;
-    let ver_rand_a = 0x7000 | ((seq ^ conversation_id.get()) & 0x0fff);
-    let var_rand_b = 0x8000 | ((conversation_id.get().wrapping_mul(2_654_435_761) ^ seq) & 0x3fff);
-    let node = (conversation_id.get() << 24)
-        ^ (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0xffff_ffff_ffff);
-    format!(
-        "{ts_hi:08x}-{ts_lo:04x}-{ver_rand_a:04x}-{var_rand_b:04x}-{:012x}",
-        node & 0xffff_ffff_ffff
-    )
+    let ver = 0x7000 | ((cid >> 48) & 0x0fff);
+    let var = 0x8000 | ((cid >> 60) & 0x000f);
+    let node = cid & 0xffff_ffff_ffff;
+    format!("{ts_hi:08x}-{ts_lo:04x}-{ver:04x}-{var:04x}-{node:012x}")
+}
+
+pub(crate) fn model_usage_is_non_empty(usage: ModelUsage) -> bool {
+    usage.input_tokens > 0
+        || usage.output_tokens > 0
+        || usage.cache_read_tokens > 0
+        || usage.cache_write_tokens > 0
+        || usage.total_tokens > 0
+        || usage.cache_write_1h_tokens.unwrap_or(0) > 0
+        || usage.reasoning_tokens.unwrap_or(0) > 0
+        || usage.cost.total > 0.0
 }
 
 pub(crate) fn convert_partial_stream_in_tx(
@@ -48,23 +60,33 @@ pub(crate) fn convert_partial_stream_in_tx(
     conversation_id: ConversationId,
     task_id: TaskId,
     live: &mut LiveState,
+    error_message: Option<String>,
 ) -> Result<Option<EntryId>, SessionError> {
     let Some(partial) = live.generation_message.take() else {
         return Ok(None);
     };
-    if partial.content.is_empty() {
+    if partial.is_empty() {
         return Ok(None);
     }
-    let msg = ModelMessage::Assistant {
-        stop_reason: AssistantStopReason::Aborted,
-        content: partial.content,
-        tool_calls: Vec::new(),
+    let assistant = partial.into_aborted_assistant(error_message);
+    let usage = assistant.usage;
+    let model_key = if assistant.provider.is_empty() {
+        assistant.model.clone()
+    } else if assistant.model.is_empty() {
+        assistant.provider.clone()
+    } else {
+        format!("{}/{}", assistant.provider, assistant.model)
     };
+    if !model_key.is_empty() && model_usage_is_non_empty(usage) {
+        record_model_usage_in_tx(w, conversation_id, &model_key, usage)?;
+    }
+    let msg = ModelMessage::assistant(assistant);
+    let encoded = encode_model_message(&msg)?;
     let eid = w.append_entry(
         conversation_id,
         EntryDraft {
             kind: ENTRY_ASSISTANT.to_owned(),
-            model: Some(vec![msg.to_json()]),
+            model: Some(vec![encoded]),
             data: None,
             head: None,
             edits: Vec::new(),
@@ -265,6 +287,206 @@ pub(crate) fn active_range_start_from_visible(visible: &[EntryRecord]) -> Option
     visible.iter().rev().find_map(|e| e.head)
 }
 
+#[must_use]
+pub(crate) fn merge_active_head(
+    current: Option<EntryId>,
+    candidate: Option<EntryId>,
+) -> Option<EntryId> {
+    match (current, candidate) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+pub(crate) async fn build_fork_segments(
+    tx: &ReadTx<'_>,
+    start: &ConversationRecord,
+) -> Result<Vec<(ConversationId, Option<EntryId>)>, SessionError> {
+    let mut segments = Vec::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(start.id);
+    segments.push((start.id, None));
+
+    let mut current_parent = start.parent.clone();
+    let mut bound: Option<EntryId> = None;
+    while let Some(parent) = current_parent {
+        if !visited.insert(parent.conversation_id) {
+            break;
+        }
+        let effective_max = match bound {
+            Some(prev) => Some(prev.min(parent.at)),
+            None => Some(parent.at),
+        };
+        bound = effective_max;
+        segments.push((parent.conversation_id, effective_max));
+        current_parent = tx
+            .conversation(parent.conversation_id)
+            .await?
+            .and_then(|c| c.parent);
+    }
+    Ok(segments)
+}
+
+fn min_optional_entry_id(a: Option<EntryId>, b: Option<EntryId>) -> Option<EntryId> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+fn max_optional_entry_id(a: Option<EntryId>, b: Option<EntryId>) -> Option<EntryId> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+async fn scan_segment_into(
+    tx: &ReadTx<'_>,
+    query: &EntryQuery,
+    target_len: usize,
+    out: &mut Vec<EntryRecord>,
+) -> Result<(), SessionError> {
+    let mut cursor = None;
+    while out.len() < target_len {
+        let remaining = target_len.saturating_sub(out.len());
+        let page = tx.scan_entries(query, remaining.min(256), cursor).await?;
+        out.extend(page.items);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+async fn scan_visible_entries_page_in_read_tx(
+    tx: &ReadTx<'_>,
+    conversation_id: ConversationId,
+    query: &EntryPageQuery,
+) -> Result<Page<EntryRecord>, SessionError> {
+    let Some(conversation) = tx.conversation(conversation_id).await? else {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+        });
+    };
+    let (effective_min, effective_max) = match (query.order, query.cursor) {
+        (ScanOrder::Ascending, Some(Cursor(raw))) => {
+            let Some(next_min) = raw.checked_add(1).and_then(EntryId::new) else {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next: None,
+                });
+            };
+            (
+                max_optional_entry_id(query.min_entry_id, Some(next_min)),
+                query.max_entry_id,
+            )
+        }
+        (ScanOrder::Descending, Some(Cursor(raw))) => {
+            let Some(next_max) = raw.checked_sub(1).and_then(EntryId::new) else {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next: None,
+                });
+            };
+            (
+                query.min_entry_id,
+                min_optional_entry_id(query.max_entry_id, Some(next_max)),
+            )
+        }
+        (_, None) => (query.min_entry_id, query.max_entry_id),
+    };
+    if let (Some(min_id), Some(max_id)) = (effective_min, effective_max)
+        && min_id > max_id
+    {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+        });
+    }
+
+    let segments = build_fork_segments(tx, &conversation).await?;
+    let probe_limit = query.limit.saturating_add(1);
+    let mut items = Vec::with_capacity(probe_limit.min(256));
+
+    match query.order {
+        ScanOrder::Ascending => {
+            for &(cid, cap) in segments.iter().rev() {
+                if items.len() >= probe_limit {
+                    break;
+                }
+                let seg_max = min_optional_entry_id(effective_max, cap);
+                if let (Some(min_id), Some(max_id)) = (effective_min, seg_max)
+                    && min_id > max_id
+                {
+                    continue;
+                }
+                let seg_query = EntryQuery {
+                    conversation_id: cid,
+                    min_entry_id: effective_min,
+                    max_entry_id: seg_max,
+                    order: ScanOrder::Ascending,
+                };
+                scan_segment_into(tx, &seg_query, probe_limit, &mut items).await?;
+            }
+        }
+        ScanOrder::Descending => {
+            for &(cid, cap) in &segments {
+                if items.len() >= probe_limit {
+                    break;
+                }
+                let seg_max = min_optional_entry_id(effective_max, cap);
+                if let (Some(min_id), Some(max_id)) = (effective_min, seg_max)
+                    && min_id > max_id
+                {
+                    continue;
+                }
+                let seg_query = EntryQuery {
+                    conversation_id: cid,
+                    min_entry_id: effective_min,
+                    max_entry_id: seg_max,
+                    order: ScanOrder::Descending,
+                };
+                scan_segment_into(tx, &seg_query, probe_limit, &mut items).await?;
+            }
+        }
+    }
+
+    let has_more = items.len() > query.limit;
+    if has_more {
+        items.truncate(query.limit);
+    }
+    let next = if has_more {
+        items.last().map(|entry| Cursor(entry.id.get()))
+    } else {
+        None
+    };
+    Ok(Page { items, next })
+}
+
+pub async fn scan_visible_entries_page(
+    session: &Session,
+    conversation_id: ConversationId,
+    query: &EntryPageQuery,
+) -> Result<Page<EntryRecord>, SessionError> {
+    if query.limit == 0 {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+        });
+    }
+    let query_owned = query.clone();
+    session
+        .commit(CommitOptions::default(), async move |tx| {
+            let page =
+                scan_visible_entries_page_in_read_tx(&tx, conversation_id, &query_owned).await?;
+            Ok(tx.read_only(page))
+        })
+        .await
+}
+
 pub(crate) fn extract_notify(data: &JsonValue) -> Option<SubmissionNotify> {
     data.get("notify")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -314,19 +536,18 @@ pub(crate) fn settle_submission(
 pub(crate) fn append_user_input_entry(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
-    content: &str,
+    content: Vec<UserContentBlock>,
     entry_kind: Option<String>,
     entry_data: Option<JsonValue>,
     by_task_id: Option<TaskId>,
 ) -> Result<EntryId, SessionError> {
-    let msg = ModelMessage::User {
-        content: content.to_owned(),
-    };
+    let msg = ModelMessage::user(content);
+    let encoded = encode_model_message(&msg)?;
     w.append_entry(
         conversation_id,
         EntryDraft {
             kind: entry_kind.unwrap_or_else(|| ENTRY_USER.to_owned()),
-            model: Some(vec![msg.to_json()]),
+            model: Some(vec![encoded]),
             data: entry_data,
             head: None,
             edits: Vec::new(),
@@ -363,33 +584,34 @@ pub(crate) fn record_model_usage_in_tx(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
     model_key: &str,
-    input_tokens: u64,
-    output_tokens: u64,
+    model_usage: ModelUsage,
 ) -> Result<(), SessionError> {
     let key = model_key.to_owned();
     mutate_doc_in_tx::<UsageState, _, _>(w, conversation_id, &usage_doc_spec(), move |usage| {
-        let entry = usage.models.entry(key).or_default();
-        *entry += UsageCounters {
-            input_tokens,
-            output_tokens,
-            calls: 1,
-        };
+        usage.record_model(&key, model_usage);
         Ok(())
     })
 }
 
-pub(crate) async fn read_builtin_docs_map(
-    session: &Session,
+pub(crate) fn record_tool_usage_in_tx(
+    w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
-) -> Result<BTreeMap<String, JsonObject>, SessionError> {
-    let mut docs = BTreeMap::new();
-    for kind in [DOC_AGENT, DOC_LIVE, DOC_INBOX, DOC_PROVIDER, DOC_USAGE] {
-        let addr = conv_doc_addr(conversation_id, kind);
-        if let Some(snap) = session.snapshot_doc(&addr).await? {
-            docs.insert(kind.to_owned(), (*snap).clone());
-        }
-    }
-    Ok(docs)
+    tool_name: &str,
+    tool_usage: ModelUsage,
+) -> Result<(), SessionError> {
+    let key = tool_name.to_owned();
+    mutate_doc_in_tx::<UsageState, _, _>(w, conversation_id, &usage_doc_spec(), move |usage| {
+        usage.record_tool(&key, tool_usage);
+        Ok(())
+    })
+}
+
+pub(crate) const BUILTIN_DOC_KINDS: [&str; 5] =
+    [DOC_AGENT, DOC_LIVE, DOC_INBOX, DOC_PROVIDER, DOC_USAGE];
+
+#[must_use]
+pub(crate) fn is_builtin_doc_kind(kind: &str) -> bool {
+    BUILTIN_DOC_KINDS.contains(&kind)
 }
 
 pub(crate) fn read_candidate_live_and_inbox(
@@ -399,4 +621,15 @@ pub(crate) fn read_candidate_live_and_inbox(
     let live: LiveState = read_candidate_doc_typed(w, conversation_id, DOC_LIVE)?;
     let inbox: InboxState = read_candidate_doc_typed(w, conversation_id, DOC_INBOX)?;
     Ok((live, inbox))
+}
+
+pub(crate) fn json_object_from_value(value: JsonValue) -> Option<JsonObject> {
+    match value {
+        JsonValue::Object(map) => Some(map),
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Number(_)
+        | JsonValue::String(_)
+        | JsonValue::Array(_) => None,
+    }
 }

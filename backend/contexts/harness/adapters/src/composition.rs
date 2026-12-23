@@ -1,29 +1,32 @@
 use crate::upstreams::ExtensionRegistry;
-use crate::upstreams::model::{ModelPortAdapter, ModelProvider};
+use crate::upstreams::model::{IntoModelRouter, ModelPortAdapter, ModelRouter};
 use pcode_backend_core::Clock;
+use pcode_contracts_core::AbortScope;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    ConversationId, ConversationOwnership, DocumentWatch, EntryId, ROOT_CONVERSATION_ID, Session,
-    SessionOptions, SignalDeliveryResult, SignalSpec, Storage, SubmissionId, SubmissionRecord,
-    SubmissionStatus, TaskId, TaskOutcome, TaskRecord, Wake,
+    ConversationId, ConversationOwnership, DocumentWatch, EntryId, OnWakeFn, SchedulerOptions,
+    Session, SessionError, SessionOptions, SignalDeliveryResult, SignalSpec, Storage, StorageWrite,
+    SubmissionId, SubmissionRecord, SubmissionStatus, TaskId, TaskOutcome, TaskRecord,
+    TaskRegistry, TaskScheduler, Wake, WatchEnd,
 };
-use pcode_durable_engine::{OnWakeFn, SchedulerOptions, TaskRegistry, TaskScheduler};
 use pcode_extension::{ExtensionBundle, HarnessReport};
 use pcode_harness_domain::{
     BuiltinTaskKind, DerivedContext, HarnessError, ToolCheckpoint, UsageState,
 };
 use pcode_harness_features::{
     CompactionExtensionPort, CompactionModelPort, CompactionTaskHandler, GenerationExtensionPort,
-    GenerationModelPort, GenerationTaskHandler, ToolExtensionPort, ToolTaskHandler,
-    cleanup_scheduler_terminal, commands, is_tool_abandon_exempt, queries, streams,
+    GenerationModelPort, GenerationTaskHandler, Reporter, ToolExtensionPort, ToolTaskHandler,
+    cleanup_scheduler_terminal, commands, is_tool_abandon_exempt, queries,
+    scheduler_limits_restarts, streams,
 };
 use pcode_harness_public::{
-    AgentState, CompactionReason, ConversationAbortResult, ConversationView, ConversationWindow,
-    HarnessSettings, SubmitDraft, SubmitOutcome, TaskGraph,
+    AgentPatch, AgentState, CompactionReason, ConversationAbortResult, ConversationView,
+    ConversationWindow, HarnessSettings, SubmitDraft, SubmitOutcome, TaskGraph,
 };
 use std::sync::Arc;
 
 pub use pcode_harness_features::commands::AbortSubmissionResult;
+pub use pcode_harness_features::streams::ConversationViewWatch;
 
 pub type OnReportFn = Arc<dyn Fn(HarnessReport) + Send + Sync>;
 
@@ -47,8 +50,9 @@ pub struct Harness {
     session: Session,
     scheduler: TaskScheduler,
     extensions: ExtensionRegistry,
+    models: ModelRouter,
     settings: HarnessSettings,
-    on_report: Option<OnReportFn>,
+    reporter: Reporter,
 }
 
 impl std::fmt::Debug for Harness {
@@ -56,6 +60,8 @@ impl std::fmt::Debug for Harness {
         f.debug_struct("Harness")
             .field("settings", &self.settings)
             .field("extensions", &self.extensions)
+            .field("models", &self.models)
+            .field("reporter", &self.reporter)
             .finish_non_exhaustive()
     }
 }
@@ -69,13 +75,13 @@ impl Harness {
     pub fn open(
         storage: Arc<dyn Storage>,
         clock: Arc<dyn Clock>,
-        provider: Arc<dyn ModelProvider>,
+        models: impl IntoModelRouter,
         settings: HarnessSettings,
     ) -> Result<Self, HarnessError> {
         Self::open_with_options(
             storage,
             clock,
-            provider,
+            models,
             settings,
             HarnessHostOptions::default(),
         )
@@ -84,10 +90,12 @@ impl Harness {
     pub fn open_with_options(
         storage: Arc<dyn Storage>,
         clock: Arc<dyn Clock>,
-        provider: Arc<dyn ModelProvider>,
+        models: impl IntoModelRouter,
         settings: HarnessSettings,
         host: HarnessHostOptions,
     ) -> Result<Self, HarnessError> {
+        let model_router = models.into_model_router(&settings.default_model.provider)?;
+        let reporter = Reporter::new(host.on_report);
         let session = Session::open(
             storage,
             SessionOptions {
@@ -98,9 +106,14 @@ impl Harness {
             },
         )?;
         let task_registry = TaskRegistry::new();
-        let extensions =
-            ExtensionRegistry::new(session.clone(), task_registry.clone(), settings.clone());
-        let model_adapter = Arc::new(ModelPortAdapter::new(provider));
+        let extensions = ExtensionRegistry::new(
+            session.clone(),
+            task_registry.clone(),
+            settings.clone(),
+            Some(model_router.clone()),
+            reporter.clone(),
+        );
+        let model_adapter = Arc::new(ModelPortAdapter::new(model_router.clone()));
         let gen_model: Arc<dyn GenerationModelPort> =
             Arc::<ModelPortAdapter>::clone(&model_adapter);
         let comp_model: Arc<dyn CompactionModelPort> = model_adapter;
@@ -108,84 +121,121 @@ impl Harness {
         let tool_ext: Arc<dyn ToolExtensionPort> = Arc::new(extensions.clone());
         let comp_ext: Arc<dyn CompactionExtensionPort> = Arc::new(extensions.clone());
 
-        task_registry.register(Arc::new(GenerationTaskHandler::new(
+        let _gen_gen = task_registry.register(Arc::new(GenerationTaskHandler::new(
             session.clone(),
             gen_model,
             gen_ext,
             settings.clone(),
-        )));
-        task_registry.register(Arc::new(ToolTaskHandler::new(
+            reporter.clone(),
+        )))?;
+        let _tool_gen = task_registry.register(Arc::new(ToolTaskHandler::new(
             session.clone(),
             tool_ext,
             settings.clone(),
-        )));
-        task_registry.register(Arc::new(CompactionTaskHandler::new(
+            reporter.clone(),
+        )))?;
+        let _comp_gen = task_registry.register(Arc::new(CompactionTaskHandler::new(
             session.clone(),
             comp_model,
             comp_ext,
             settings.clone(),
-        )));
+            reporter.clone(),
+        )))?;
 
         let scheduler = TaskScheduler::new(
             session.clone(),
             task_registry,
             SchedulerOptions {
                 restart_limit: settings.restart_limit,
+                limits_restarts: Some(Arc::new(scheduler_limits_restarts)),
                 on_wake: host.on_wake,
                 on_terminal_cleanup: Some(Arc::new(cleanup_scheduler_terminal)),
                 is_abandon_exempt: Some(Arc::new(is_tool_abandon_exempt)),
             },
         );
+        extensions.attach_scheduler(scheduler.clone());
+
         Ok(Self {
             session,
             scheduler,
             extensions,
+            models: model_router,
             settings,
-            on_report: host.on_report,
+            reporter,
         })
     }
 
-    pub fn report(&self, report: HarnessReport) {
-        if let Some(ref cb) = self.on_report {
-            cb(report);
+    fn ensure_writable(&self) -> Result<(), HarnessError> {
+        if self.session.is_read_only() {
+            return Err(HarnessError::Session(SessionError::ReadOnlySession));
         }
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn models(&self) -> &ModelRouter {
+        &self.models
+    }
+
+    pub fn report(&self, report: HarnessReport) {
+        self.reporter.emit(report);
     }
 
     pub async fn root(&self) -> Result<ConversationId, HarnessError> {
-        if self
-            .session()
-            .get_conversation(ROOT_CONVERSATION_ID)
-            .await?
-            .is_some()
-        {
-            return Ok(ROOT_CONVERSATION_ID);
-        }
-        self.create_conversation(ConversationOwnership::Ownerless, None)
-            .await
+        commands::ensure_root_conversation(&self.session).await
     }
 
     pub async fn inspect(&self) -> Result<TaskGraph, HarnessError> {
         self.task_graph().await
     }
 
+    pub fn resume(&self) -> Result<(), HarnessError> {
+        self.ensure_writable()?;
+        Ok(self.scheduler.resume()?)
+    }
+
     pub async fn wait_submission(
         &self,
         submission_id: SubmissionId,
     ) -> Result<SubmissionRecord, HarnessError> {
+        let mut commits = self.session.observe_commits()?;
+        let Some(rec) = self.session.get_submission(submission_id).await? else {
+            return Err(HarnessError::Session(SessionError::SubmissionNotFound {
+                id: submission_id,
+            }));
+        };
+        if matches!(
+            rec.status,
+            SubmissionStatus::Done | SubmissionStatus::Unanswered
+        ) {
+            return Ok(rec);
+        }
+
+        if !self.session.is_read_only() && !self.scheduler.is_running() {
+            self.scheduler.resume()?;
+        }
+
         loop {
-            let Some(rec) = self.session.get_submission(submission_id).await? else {
-                return Err(HarnessError::Session(
-                    pcode_durable_engine::SessionError::SubmissionNotFound { id: submission_id },
-                ));
-            };
-            if matches!(
-                rec.status,
-                SubmissionStatus::Done | SubmissionStatus::Unanswered
-            ) {
-                return Ok(rec);
-            }
-            if !self.scheduler.step_once().await? {
-                return Ok(rec);
+            match commits.next_commit().await {
+                Ok(publication) => {
+                    for write in publication.writes {
+                        if let StorageWrite::Submission { value } = write
+                            && value.id == submission_id
+                            && matches!(
+                                value.status,
+                                SubmissionStatus::Done | SubmissionStatus::Unanswered
+                            )
+                        {
+                            return Ok(value);
+                        }
+                    }
+                }
+                Err(WatchEnd::Ended | WatchEnd::Stopped) => {
+                    return Err(HarnessError::Session(SessionError::SessionClosed));
+                }
+                Err(WatchEnd::Failed { .. }) => {
+                    return Err(HarnessError::Session(SessionError::SessionFailed));
+                }
             }
         }
     }
@@ -194,6 +244,7 @@ impl Harness {
         &self,
         submission_id: SubmissionId,
     ) -> Result<AbortSubmissionResult, HarnessError> {
+        self.ensure_writable()?;
         commands::abort_submission(&self.session, submission_id).await
     }
 
@@ -206,6 +257,7 @@ impl Harness {
         &self,
         bundle: Arc<dyn ExtensionBundle>,
     ) -> Result<usize, HarnessError> {
+        self.ensure_writable()?;
         self.extensions.register(bundle)?;
         Ok(self
             .scheduler()
@@ -214,6 +266,7 @@ impl Harness {
     }
 
     pub async fn unregister_extension(&self, name: &str) -> Result<usize, HarnessError> {
+        self.ensure_writable()?;
         self.extensions.unregister(name);
         Ok(self
             .scheduler()
@@ -232,6 +285,9 @@ impl Harness {
     }
 
     pub async fn reconcile_on_open(&self) -> Result<(), HarnessError> {
+        if self.session.is_read_only() {
+            return Ok(());
+        }
         self.scheduler.reconcile_on_open().await?;
         let _woken = self
             .scheduler()
@@ -243,9 +299,10 @@ impl Harness {
     pub async fn create_conversation(
         &self,
         ownership: ConversationOwnership,
-        agent: Option<AgentState>,
+        agent_patch: Option<AgentPatch>,
     ) -> Result<ConversationId, HarnessError> {
-        commands::create_conversation(&self.session, ownership, agent).await
+        self.ensure_writable()?;
+        commands::create_conversation(&self.session, ownership, agent_patch).await
     }
 
     pub async fn fork_conversation(
@@ -254,15 +311,26 @@ impl Harness {
         at_entry_id: EntryId,
         ownership: ConversationOwnership,
     ) -> Result<ConversationId, HarnessError> {
+        self.ensure_writable()?;
         commands::fork_conversation(&self.session, parent_id, at_entry_id, ownership).await
     }
 
     pub async fn configure_agent(
         &self,
         conversation_id: ConversationId,
+        patch: AgentPatch,
+    ) -> Result<(), HarnessError> {
+        self.ensure_writable()?;
+        commands::configure_agent(&self.session, conversation_id, patch).await
+    }
+
+    pub async fn set_agent_state(
+        &self,
+        conversation_id: ConversationId,
         agent: AgentState,
     ) -> Result<(), HarnessError> {
-        commands::configure_agent(&self.session, conversation_id, agent).await
+        self.ensure_writable()?;
+        commands::set_agent_state(&self.session, conversation_id, agent).await
     }
 
     pub async fn submit(
@@ -270,15 +338,42 @@ impl Harness {
         conversation_id: ConversationId,
         draft: SubmitDraft,
     ) -> Result<SubmitOutcome, HarnessError> {
+        self.ensure_writable()?;
         commands::submit(&self.session, &self.settings, conversation_id, draft).await
     }
 
     pub async fn abort_conversation(
         &self,
         conversation_id: ConversationId,
-        include_background: bool,
+        scope: AbortScope,
     ) -> Result<ConversationAbortResult, HarnessError> {
-        commands::abort_conversation(&self.scheduler, conversation_id, include_background).await
+        self.ensure_writable()?;
+        commands::abort_conversation(&self.scheduler, conversation_id, scope).await
+    }
+
+    pub async fn wait_for_idle(&self, conversation_id: ConversationId) -> Result<(), HarnessError> {
+        self.wait_for_idle_with_scope(conversation_id, AbortScope::ForegroundOnly)
+            .await
+    }
+
+    pub async fn wait_for_idle_with_scope(
+        &self,
+        conversation_id: ConversationId,
+        scope: AbortScope,
+    ) -> Result<(), HarnessError> {
+        commands::wait_for_conversation_idle(&self.scheduler, conversation_id, scope).await
+    }
+
+    pub async fn wait_for_session_idle(&self) -> Result<(), HarnessError> {
+        self.wait_for_session_idle_with_scope(AbortScope::ForegroundOnly)
+            .await
+    }
+
+    pub async fn wait_for_session_idle_with_scope(
+        &self,
+        scope: AbortScope,
+    ) -> Result<(), HarnessError> {
+        commands::wait_for_session_idle(&self.scheduler, scope).await
     }
 
     pub async fn compact(
@@ -287,6 +382,7 @@ impl Harness {
         reason: CompactionReason,
         instructions: Option<String>,
     ) -> Result<TaskId, HarnessError> {
+        self.ensure_writable()?;
         commands::start_compaction(&self.session, conversation_id, reason, instructions).await
     }
 
@@ -295,6 +391,7 @@ impl Harness {
         conversation_id: ConversationId,
         handoff: Option<String>,
     ) -> Result<SubmitOutcome, HarnessError> {
+        self.ensure_writable()?;
         commands::reset_conversation(&self.session, &self.settings, conversation_id, handoff).await
     }
 
@@ -305,6 +402,7 @@ impl Harness {
         key: &str,
         value: JsonValue,
     ) -> Result<SignalDeliveryResult, HarnessError> {
+        self.ensure_writable()?;
         Ok(self
             .scheduler()
             .deliver_signal(task_id, spec, key, value)
@@ -312,6 +410,7 @@ impl Harness {
     }
 
     pub async fn run_until_idle(&self) -> Result<(), HarnessError> {
+        self.ensure_writable()?;
         Ok(self.scheduler.run_until_idle().await?)
     }
 
@@ -320,6 +419,12 @@ impl Harness {
     }
 
     pub async fn wake(&self) -> Result<Wake, HarnessError> {
+        if self.session.is_read_only() {
+            return Ok(Wake {
+                active: false,
+                at: None,
+            });
+        }
         Ok(self.scheduler.wake().await?)
     }
 
@@ -329,6 +434,14 @@ impl Harness {
         window: ConversationWindow,
     ) -> Result<ConversationView, HarnessError> {
         queries::conversation_view(&self.session, conversation_id, window).await
+    }
+
+    pub async fn watch_conversation_view(
+        &self,
+        conversation_id: ConversationId,
+        window: ConversationWindow,
+    ) -> Result<ConversationViewWatch, HarnessError> {
+        streams::watch_conversation_view(&self.session, conversation_id, window).await
     }
 
     pub async fn watch_live(
@@ -362,8 +475,14 @@ impl Harness {
         queries::conversation_usage(&self.session, conversation_id).await
     }
 
+    pub async fn session_usage(&self) -> Result<UsageState, HarnessError> {
+        queries::session_usage(&self.session).await
+    }
+
     pub async fn close(&self) -> Result<(), HarnessError> {
-        self.scheduler.close().await?;
+        let res = self.scheduler.close().await;
+        self.extensions.detach_scheduler();
+        res?;
         Ok(())
     }
 }

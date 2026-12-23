@@ -14,7 +14,9 @@ pub use checkpoints::{
     PrepareTrigger, ToolCheckpoint, ToolTaskInput, ToolTaskResult,
 };
 pub use compaction::{
-    CompactionSelection, estimate_context_tokens, estimate_message_tokens, messages_before_cut,
+    CompactionSelection, ThresholdCompactionDecision, background_compaction_threshold,
+    blocking_compaction_threshold, estimate_context_tokens, estimate_message_tokens,
+    evaluate_threshold_compaction, extract_summary_source_text, messages_before_cut,
     select_compaction_range, should_trigger_threshold_compaction,
 };
 pub use context::{DerivedContext, EntryContribution, derive_context};
@@ -27,21 +29,27 @@ pub use docs::{
 };
 pub use error::HarnessError;
 pub use inbox::{
-    BoundaryKind, BoundarySelection, ConversationActivity, InboxState, InputAdmissionDecision,
-    QueuedInputMode, WriteAdmissionDecision, decide_input_admission, decide_write_admission,
-    decode_entry_draft, encode_entry_draft, has_queued_reset, is_display_only_write,
-    is_stale_head_write, select_boundary, withdraw_on_abort,
+    BoundaryKind, BoundarySelection, ConversationActivity, InboxQueueState, InboxState,
+    InputAdmissionDecision, QueuedInputMode, WriteAdmissionDecision, WriteHeadState,
+    decide_input_admission, decide_write_admission, decode_entry_draft, encode_entry_draft,
+    has_queued_reset, is_display_only_write, is_stale_head_write, select_boundary,
+    withdraw_on_abort,
 };
 pub use live::{
     CompactionFailure, CompactionRetry, CompactionStatus, LiveGenerationMessage, LiveState,
-    ProviderState, RunFailure, RunStage, RunState, ToolSlot, ToolSlotStatus, UsageCounters,
-    UsageState,
+    ProviderState, RunFailure, RunStage, RunState, ToolSlot, ToolSlotStatus, UsageState,
 };
 pub use messages::{
-    AssistantStopReason, MessageRole, ModelMessage, ModelToolCall, ParsedMessage, ToolCallRef,
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, DeferredHandle, ImageBlock,
+    MessageRole, ModelMessage, ModelToolDeclaration, ModelUsage, ParsedMessage, SystemMessage,
+    TextBlock, ThinkingBlock, ToolCallBlock, ToolCallRef, ToolResultContentBlock,
+    ToolResultMessage, UserContentBlock, UserMessage,
 };
 pub use primitives::{
     BuiltinTaskKind, EntryKind, RequestId, SubmissionKind, UnansweredReason, ValidatedWindow,
     WriteKind,
 };
-pub use prompt::{PromptDiff, compute_system_prompt_diff};
+pub use prompt::{
+    INSTRUCTIONS_SECTION_KEY, PromptDiff, compute_system_prompt_diff, order_sections,
+    plan_system_prompt_diff, replay_sections,
+};

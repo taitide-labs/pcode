@@ -1328,6 +1328,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown 0.17.2",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2444,12 +2453,19 @@ dependencies = [
 [[package]]
 name = "pcode-backend-core"
 version = "0.1.0"
+dependencies = [
+ "pcode-contracts-core",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "pcode-backend-infra"
 version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
+ "pcode-contracts-core",
+ "tokio",
 ]
 
 [[package]]
@@ -2459,11 +2475,14 @@ dependencies = [
  "pcode-backend-core",
  "pcode-backend-infra",
  "pcode-durable-core",
+ "pcode-durable-engine",
  "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-adapters",
  "pcode-harness-domain",
  "pcode-harness-public",
+ "pcode-model",
+ "tokio",
 ]
 
 [[package]]
@@ -2549,6 +2568,7 @@ version = "0.1.0"
 dependencies = [
  "pcode-contracts-core",
  "pcode-delta",
+ "pcode-model",
  "serde",
  "serde_json",
  "thiserror",
@@ -2561,11 +2581,11 @@ dependencies = [
  "pcode-backend-core",
  "pcode-delta",
  "pcode-durable-core",
+ "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-adapters",
- "pcode-harness-domain",
- "pcode-harness-features",
  "pcode-harness-public",
+ "pcode-model",
  "serde_json",
  "tokio",
 ]
@@ -2576,6 +2596,7 @@ version = "0.1.0"
 dependencies = [
  "insta",
  "pcode-backend-core",
+ "pcode-contracts-core",
  "pcode-delta",
  "pcode-durable-core",
  "pcode-durable-engine",
@@ -2584,6 +2605,7 @@ dependencies = [
  "pcode-harness-domain",
  "pcode-harness-features",
  "pcode-harness-public",
+ "pcode-model",
  "serde_json",
  "tokio",
 ]
@@ -2597,6 +2619,7 @@ dependencies = [
  "pcode-durable-core",
  "pcode-extension",
  "pcode-harness-public",
+ "pcode-model",
  "proptest",
  "serde",
  "serde_json",
@@ -2609,12 +2632,15 @@ name = "pcode-harness-features"
 version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
+ "pcode-contracts-core",
  "pcode-delta",
  "pcode-durable-engine",
  "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-domain",
  "pcode-harness-public",
+ "pcode-model",
+ "proptest",
  "serde",
  "serde_json",
  "thiserror",
@@ -2625,9 +2651,26 @@ dependencies = [
 name = "pcode-harness-public"
 version = "0.1.0"
 dependencies = [
+ "pcode-contracts-core",
  "pcode-delta",
  "pcode-durable-core",
+ "pcode-extension",
+ "pcode-model",
  "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "pcode-model"
+version = "0.1.0"
+dependencies = [
+ "pcode-contracts-core",
+ "pcode-delta",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -3016,6 +3059,7 @@ dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
  "fallible-streaming-iterator",
+ "hashlink",
  "libsqlite3-sys",
  "smallvec",
 ]

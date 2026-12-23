@@ -8,14 +8,14 @@ publish.workspace = true
 [dependencies]
 pcode-delta.workspace = true
 pcode-extension.workspace = true
+pcode-model.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 pcode-backend-core.workspace = true
 pcode-durable-core.workspace = true
+pcode-durable-sqlite.workspace = true
 pcode-harness-adapters.workspace = true
-pcode-harness-domain.workspace = true
-pcode-harness-features.workspace = true
 pcode-harness-public.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 

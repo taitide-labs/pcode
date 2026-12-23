@@ -1,16 +1,61 @@
+use std::sync::Arc;
+
+use pcode_backend_core::WatchCancelHandle;
+use pcode_delta::JsonValue;
 use pcode_durable_core::{
     SessionError, SignalMemoEntry, SleepWakeup, TaskEnvelopeData, TaskEnvelopeState, TaskId,
     TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus, WakeReason,
 };
 use serde_json::json;
 
-use crate::{
-    CommitOptions, SchedulerOptions, Session, TaskRegistry, TaskRuntime, TerminalCleanupFn,
-};
+use crate::{CommitOptions, Session, TaskHandler, TaskRuntime, TerminalCleanupFn};
 
+use super::SchedulerInner;
 use super::reconcile::{ResolvedHandler, resolve_handler_for_task, write_scheduler_outcome};
 
-fn restart_limit_outcome() -> TaskOutcome {
+pub(super) struct ReservedNormal {
+    pub(super) record: TaskRecord,
+    pub(super) state: TaskEnvelopeState,
+    pub(super) start_gen: u64,
+    pub(super) handler: Arc<dyn TaskHandler>,
+}
+
+pub(super) struct ReservedAbort {
+    pub(super) record: TaskRecord,
+    pub(super) checkpoint: JsonValue,
+    pub(super) handler: Arc<dyn TaskHandler>,
+}
+
+pub(super) enum ReservedInvocation {
+    Normal(ReservedNormal),
+    Abort(ReservedAbort),
+}
+
+impl ReservedInvocation {
+    pub(super) const fn task_id(&self) -> TaskId {
+        match self {
+            Self::Normal(n) => n.record.id,
+            Self::Abort(a) => a.record.id,
+        }
+    }
+
+    pub(super) const fn is_abort_mode(&self) -> bool {
+        matches!(self, Self::Abort(_))
+    }
+}
+
+struct InFlightGuard<'a> {
+    inner: &'a SchedulerInner,
+    task_id: TaskId,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.remove_in_flight(self.task_id);
+    }
+}
+
+pub(super) fn restart_limit_outcome() -> TaskOutcome {
     TaskOutcome::Faulted {
         error: TaskOutcomeError {
             message: "task reached consecutive restart limit without durable progress".to_owned(),
@@ -19,7 +64,7 @@ fn restart_limit_outcome() -> TaskOutcome {
     }
 }
 
-fn faulted_outcome(message: impl Into<String>) -> TaskOutcome {
+pub(super) fn faulted_outcome(message: impl Into<String>) -> TaskOutcome {
     TaskOutcome::Faulted {
         error: TaskOutcomeError {
             message: message.into(),
@@ -28,7 +73,7 @@ fn faulted_outcome(message: impl Into<String>) -> TaskOutcome {
     }
 }
 
-async fn commit_scheduler_outcome(
+pub(super) async fn commit_scheduler_outcome(
     session: &Session,
     task_id: TaskId,
     outcome: TaskOutcome,
@@ -50,45 +95,210 @@ async fn commit_scheduler_outcome(
         .await
 }
 
-pub(super) async fn run_abort_invocation(
-    session: &Session,
-    registry: &TaskRegistry,
-    options: &SchedulerOptions,
-    task: &TaskRecord,
+pub(super) fn apply_sleep_wakeup_memos(
+    env: &mut TaskEnvelopeData,
+    sleep_wakeup: Option<&SleepWakeup>,
 ) -> Result<(), SessionError> {
-    if options
+    let Some(sw) = sleep_wakeup else {
+        return Ok(());
+    };
+    if let Some(ref sig) = sw.consume_key
+        && let Some(SignalMemoEntry::Value { version, value, .. }) =
+            env.get_signal_memo(sig.signal(), sig.key())?
+    {
+        env.set_signal_memo(
+            sig.signal(),
+            sig.key(),
+            &SignalMemoEntry::Value {
+                version,
+                value,
+                consumed: true,
+            },
+        )?;
+    }
+    for exp in &sw.expire_keys {
+        env.set_signal_memo(exp.signal(), exp.key(), &SignalMemoEntry::Expired)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn execute_reserved_abort(
+    inner: &SchedulerInner,
+    reserved: ReservedAbort,
+    cancel_handle: WatchCancelHandle,
+) -> Result<(), SessionError> {
+    let task_id = reserved.record.id;
+    let runtime = TaskRuntime::new(
+        inner.session.clone(),
+        reserved.record.id,
+        reserved.record.conversation_id,
+        true,
+        cancel_handle,
+    );
+    let abort_res = reserved
+        .handler
+        .run_abort(&reserved.record, &reserved.checkpoint, &runtime)
+        .await;
+    runtime.mark_ended();
+
+    if inner.session.is_failed() || inner.is_closing() {
+        return Ok(());
+    }
+    let after = match inner.session.get_task_published(task_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) | Err(SessionError::SessionClosed | SessionError::SessionFailed) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if matches!(after.status, TaskStatus::Completing | TaskStatus::Terminal) || inner.is_closing() {
+        return Ok(());
+    }
+    let outcome = match abort_res {
+        Err(err) => faulted_outcome(format!("abort handler failed: {err}")),
+        Ok(()) => faulted_outcome("abort handler returned without committing a terminal outcome"),
+    };
+    commit_scheduler_outcome(
+        &inner.session,
+        task_id,
+        outcome,
+        inner.options.on_terminal_cleanup.clone(),
+    )
+    .await
+}
+
+pub(super) async fn execute_reserved_normal(
+    inner: &SchedulerInner,
+    reserved: ReservedNormal,
+    cancel_handle: WatchCancelHandle,
+) -> Result<(), SessionError> {
+    let task_id = reserved.record.id;
+    let runtime = TaskRuntime::new(
+        inner.session.clone(),
+        reserved.record.id,
+        reserved.record.conversation_id,
+        false,
+        cancel_handle,
+    );
+
+    let mut current_rec = reserved.record;
+    let mut current_state = reserved.state;
+
+    while let TaskEnvelopeState::Running { checkpoint, wake } = current_state.clone() {
+        let phase_res = reserved
+            .handler
+            .run_phase(&current_rec, &checkpoint, wake.as_ref(), &runtime)
+            .await;
+
+        if inner.session.is_failed() {
+            break;
+        }
+        let after = match inner.session.get_task_published(task_id).await {
+            Ok(Some(rec)) => rec,
+            Ok(None) | Err(SessionError::SessionClosed | SessionError::SessionFailed) => break,
+            Err(err) => {
+                runtime.mark_ended();
+                return Err(err);
+            }
+        };
+        let after_env = TaskEnvelopeData::from_record(&after)?;
+
+        if matches!(
+            after.status,
+            TaskStatus::Waiting
+                | TaskStatus::Sleeping
+                | TaskStatus::Completing
+                | TaskStatus::Terminal
+        ) {
+            break;
+        }
+        if inner.is_closing() {
+            break;
+        }
+        if after.abort_requested {
+            reset_running_to_pending(&inner.session, task_id).await?;
+            break;
+        }
+        if let Err(err) = phase_res {
+            runtime.mark_ended();
+            commit_scheduler_outcome(
+                &inner.session,
+                task_id,
+                faulted_outcome(format!("task phase failed: {err}")),
+                inner.options.on_terminal_cleanup.clone(),
+            )
+            .await?;
+            return Ok(());
+        }
+        if after_env.state.eq_ignoring_wake(&current_state) {
+            runtime.mark_ended();
+            commit_scheduler_outcome(
+                &inner.session,
+                task_id,
+                faulted_outcome("task phase returned without durable progress"),
+                inner.options.on_terminal_cleanup.clone(),
+            )
+            .await?;
+            return Ok(());
+        }
+        if let ResolvedHandler::Ready { def_gen, .. } =
+            resolve_handler_for_task(&inner.registry, &after)
+            && def_gen != reserved.start_gen
+        {
+            reset_running_to_pending(&inner.session, task_id).await?;
+            break;
+        }
+        current_rec = after;
+        current_state = after_env.state;
+    }
+
+    runtime.mark_ended();
+    Ok(())
+}
+
+pub(super) async fn run_abort_invocation(
+    inner: &SchedulerInner,
+    task: &TaskRecord,
+) -> Result<bool, SessionError> {
+    if inner
+        .options
         .restart_limit
         .is_some_and(|limit| task.restarts >= limit)
     {
-        return commit_scheduler_outcome(
-            session,
+        commit_scheduler_outcome(
+            &inner.session,
             task.id,
             restart_limit_outcome(),
-            options.on_terminal_cleanup.clone(),
+            inner.options.on_terminal_cleanup.clone(),
         )
-        .await;
+        .await?;
+        return Ok(true);
     }
 
-    let (handler, migrated) = match resolve_handler_for_task(registry, task) {
+    let (handler, migrated) = match resolve_handler_for_task(&inner.registry, task) {
         ResolvedHandler::Ready {
             handler, migrated, ..
         } => (handler, migrated),
         ResolvedHandler::Blocked(reason) => {
-            return commit_scheduler_outcome(
-                session,
+            let env = TaskEnvelopeData::from_record(task)?;
+            if env.abort_reason.is_some() {
+                return Ok(false);
+            }
+            commit_scheduler_outcome(
+                &inner.session,
                 task.id,
                 TaskOutcome::Orphaned {
                     reason: reason.as_str().to_owned(),
                 },
-                options.on_terminal_cleanup.clone(),
+                inner.options.on_terminal_cleanup.clone(),
             )
-            .await;
+            .await?;
+            return Ok(true);
         }
     };
 
     let task_id = task.id;
-    let now_ms = session.clock().now_ms();
-    let reserved = session
+    let now_ms = inner.session.clock().now_ms();
+    let reserved = inner
+        .session
         .commit(CommitOptions::default(), async move |tx| {
             let Some(mut rec) = tx.task(task_id).await? else {
                 return Ok(tx.read_only(None));
@@ -123,62 +333,28 @@ pub(super) async fn run_abort_invocation(
         .await?;
 
     let Some((running_rec, checkpoint)) = reserved else {
-        return Ok(());
+        return Ok(false);
     };
 
-    let runtime = TaskRuntime::new(
-        session.clone(),
-        running_rec.id,
-        running_rec.conversation_id,
-        true,
-    );
-    let abort_res = handler.run_abort(&running_rec, &checkpoint, &runtime).await;
-    runtime.mark_ended();
-
-    let Some(after) = session.get_task_published(task_id).await? else {
-        return Ok(());
-    };
-    if matches!(after.status, TaskStatus::Completing | TaskStatus::Terminal) {
-        return Ok(());
+    let (cancel_handle, _) = WatchCancelHandle::pair();
+    if !inner.register_in_flight(running_rec.id, cancel_handle.clone(), true) {
+        return Ok(true);
     }
-    let outcome = match abort_res {
-        Err(err) => faulted_outcome(format!("abort handler failed: {err}")),
-        Ok(()) => faulted_outcome("abort handler returned without committing a terminal outcome"),
+    let _in_flight_guard = InFlightGuard {
+        inner,
+        task_id: running_rec.id,
     };
-    commit_scheduler_outcome(
-        session,
-        task_id,
-        outcome,
-        options.on_terminal_cleanup.clone(),
+    execute_reserved_abort(
+        inner,
+        ReservedAbort {
+            record: running_rec,
+            checkpoint,
+            handler,
+        },
+        cancel_handle,
     )
-    .await
-}
-
-fn apply_sleep_wakeup_memos(
-    env: &mut TaskEnvelopeData,
-    sleep_wakeup: Option<&SleepWakeup>,
-) -> Result<(), SessionError> {
-    let Some(sw) = sleep_wakeup else {
-        return Ok(());
-    };
-    if let Some(ref sig) = sw.consume_key
-        && let Some(SignalMemoEntry::Value { version, value, .. }) =
-            env.get_signal_memo(sig.signal(), sig.key())?
-    {
-        env.set_signal_memo(
-            sig.signal(),
-            sig.key(),
-            &SignalMemoEntry::Value {
-                version,
-                value,
-                consumed: true,
-            },
-        )?;
-    }
-    for exp in &sw.expire_keys {
-        env.set_signal_memo(exp.signal(), exp.key(), &SignalMemoEntry::Expired)?;
-    }
-    Ok(())
+    .await?;
+    Ok(true)
 }
 
 async fn reserve_normal_task(
@@ -231,28 +407,28 @@ async fn reserve_normal_task(
 }
 
 pub(super) async fn run_normal_invocation(
-    session: &Session,
-    registry: &TaskRegistry,
-    options: &SchedulerOptions,
+    inner: &SchedulerInner,
     task: &TaskRecord,
     wake_override: Option<WakeReason>,
     sleep_wakeup: Option<SleepWakeup>,
 ) -> Result<bool, SessionError> {
-    if options
-        .restart_limit
-        .is_some_and(|limit| task.restarts >= limit)
+    if inner.options.enforces_restart_limit(&task.kind)
+        && inner
+            .options
+            .restart_limit
+            .is_some_and(|limit| task.restarts >= limit)
     {
         commit_scheduler_outcome(
-            session,
+            &inner.session,
             task.id,
             restart_limit_outcome(),
-            options.on_terminal_cleanup.clone(),
+            inner.options.on_terminal_cleanup.clone(),
         )
         .await?;
         return Ok(true);
     }
 
-    let (start_gen, handler, migrated) = match resolve_handler_for_task(registry, task) {
+    let (start_gen, handler, migrated) = match resolve_handler_for_task(&inner.registry, task) {
         ResolvedHandler::Ready {
             def_gen,
             handler,
@@ -262,75 +438,37 @@ pub(super) async fn run_normal_invocation(
     };
 
     let task_id = task.id;
-    let Some((mut current_rec, mut current_state)) =
-        reserve_normal_task(session, task_id, migrated, wake_override, sleep_wakeup).await?
+    let Some((current_rec, current_state)) = reserve_normal_task(
+        &inner.session,
+        task_id,
+        migrated,
+        wake_override,
+        sleep_wakeup,
+    )
+    .await?
     else {
         return Ok(false);
     };
 
-    let runtime = TaskRuntime::new(
-        session.clone(),
-        current_rec.id,
-        current_rec.conversation_id,
-        false,
-    );
-
-    while let TaskEnvelopeState::Running { checkpoint, wake } = current_state.clone() {
-        let phase_res = handler
-            .run_phase(&current_rec, &checkpoint, wake.as_ref(), &runtime)
-            .await;
-
-        let Some(after) = session.get_task_published(task_id).await? else {
-            break;
-        };
-        let after_env = TaskEnvelopeData::from_record(&after)?;
-
-        if matches!(
-            after.status,
-            TaskStatus::Waiting
-                | TaskStatus::Sleeping
-                | TaskStatus::Completing
-                | TaskStatus::Terminal
-        ) {
-            break;
-        }
-        if after.abort_requested {
-            reset_running_to_pending(session, task_id).await?;
-            break;
-        }
-        if let Err(err) = phase_res {
-            runtime.mark_ended();
-            commit_scheduler_outcome(
-                session,
-                task_id,
-                faulted_outcome(format!("task phase failed: {err}")),
-                options.on_terminal_cleanup.clone(),
-            )
-            .await?;
-            return Ok(true);
-        }
-        if after_env.state.eq_ignoring_wake(&current_state) {
-            runtime.mark_ended();
-            commit_scheduler_outcome(
-                session,
-                task_id,
-                faulted_outcome("task phase returned without durable progress"),
-                options.on_terminal_cleanup.clone(),
-            )
-            .await?;
-            return Ok(true);
-        }
-        if let ResolvedHandler::Ready { def_gen, .. } = resolve_handler_for_task(registry, &after)
-            && def_gen != start_gen
-        {
-            reset_running_to_pending(session, task_id).await?;
-            break;
-        }
-        current_rec = after;
-        current_state = after_env.state;
+    let (cancel_handle, _) = WatchCancelHandle::pair();
+    if !inner.register_in_flight(current_rec.id, cancel_handle.clone(), false) {
+        return Ok(true);
     }
-
-    runtime.mark_ended();
+    let _in_flight_guard = InFlightGuard {
+        inner,
+        task_id: current_rec.id,
+    };
+    execute_reserved_normal(
+        inner,
+        ReservedNormal {
+            record: current_rec,
+            state: current_state,
+            start_gen,
+            handler,
+        },
+        cancel_handle,
+    )
+    .await?;
     Ok(true)
 }
 

@@ -1,8 +1,10 @@
+use pcode_delta::JsonValue;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
     AbortReason, ConversationId, ConversationRecord, JoinPolicy, SignalKey, SignalMemoEntry,
     TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskRecord, TaskStatus, Wake, WakeReason,
+    signal_memo_key,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,59 @@ impl<'a> OwnershipIndex<'a> {
             convs_by_owner_task,
             top_tasks_by_conv,
         }
+    }
+
+    fn has_live_descendant(&self, root_task_id: TaskId, include_background: bool) -> bool {
+        if let Some(children) = self.children_by_task.get(&root_task_id)
+            && children
+                .iter()
+                .any(|c| (include_background || !c.background) && c.status != TaskStatus::Terminal)
+        {
+            return true;
+        }
+        let mut visited_tasks = BTreeSet::new();
+        let mut visited_convs = BTreeSet::new();
+        let mut stack = Vec::new();
+
+        visited_tasks.insert(root_task_id);
+        stack.push(root_task_id);
+
+        while let Some(cur_id) = stack.pop() {
+            if let Some(children) = self.children_by_task.get(&cur_id) {
+                for child in children {
+                    if !include_background && child.background {
+                        continue;
+                    }
+                    if visited_tasks.insert(child.id) {
+                        if child.status != TaskStatus::Terminal {
+                            return true;
+                        }
+                        stack.push(child.id);
+                    }
+                }
+            }
+            if let Some(owned_convs) = self.convs_by_owner_task.get(&cur_id) {
+                for conv_id in owned_convs {
+                    if !visited_convs.insert(*conv_id) {
+                        continue;
+                    }
+                    if let Some(top_tasks) = self.top_tasks_by_conv.get(conv_id) {
+                        for task in top_tasks {
+                            if !include_background && task.background {
+                                continue;
+                            }
+                            if visited_tasks.insert(task.id) {
+                                if task.status != TaskStatus::Terminal {
+                                    return true;
+                                }
+                                stack.push(task.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn traverse_from_task(&self, root_task_id: TaskId, include_background: bool) -> Vec<TaskId> {
@@ -116,7 +171,8 @@ pub fn has_live_ordinary_owned_work(
     tasks: &[TaskRecord],
     conversations: &[ConversationRecord],
 ) -> bool {
-    !ordinary_owned_live_tasks(owner_task_id, tasks, conversations).is_empty()
+    let index = OwnershipIndex::build(tasks, conversations);
+    index.has_live_descendant(owner_task_id, false)
 }
 
 #[must_use]
@@ -498,19 +554,77 @@ pub fn evaluate_wait_wakeup(
     }
 }
 
-fn is_wait_ready(on: &[TaskId], policy: JoinPolicy, by_id: &BTreeMap<TaskId, &TaskRecord>) -> bool {
-    let ended_count = on
-        .iter()
-        .filter(|id| {
-            by_id
-                .get(id)
-                .is_some_and(|t| t.status == TaskStatus::Terminal)
-        })
-        .count();
-    match policy {
-        JoinPolicy::Any => on.is_empty() || ended_count > 0,
-        JoinPolicy::AllSettled | JoinPolicy::FailFast => ended_count == on.len(),
+fn is_wait_ready_raw(state: &JsonValue, by_id: &BTreeMap<TaskId, &TaskRecord>) -> Option<bool> {
+    let on = state.get("on")?.as_array()?;
+    let policy = state.get("policy")?.as_str()?;
+    let mut ended_count = 0usize;
+    for raw_id in on {
+        let tid = TaskId::new(raw_id.as_u64()?)?;
+        if by_id
+            .get(&tid)
+            .is_some_and(|t| t.status == TaskStatus::Terminal)
+        {
+            ended_count = ended_count.saturating_add(1);
+        }
     }
+    match policy {
+        "any" => Some(on.is_empty() || ended_count > 0),
+        "allSettled" | "failFast" => Some(ended_count == on.len()),
+        _ => None,
+    }
+}
+
+enum SleepWakeProbe {
+    Ready,
+    Deadline(Option<u64>),
+    Invalid,
+}
+
+fn probe_sleep_wake_raw(state_data: &JsonValue, state: &JsonValue, now_ms: u64) -> SleepWakeProbe {
+    let until = match state.get("until") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let Some(ts) = v.as_u64() else {
+                return SleepWakeProbe::Invalid;
+            };
+            Some(ts)
+        }
+    };
+    if let Some(signals_val) = state.get("signals") {
+        let Some(signals) = signals_val.as_array() else {
+            return SleepWakeProbe::Invalid;
+        };
+        if !signals.is_empty() {
+            let memos = state_data.get("memos").and_then(JsonValue::as_object);
+            for sig in signals {
+                let Some(sig_name) = sig.get("signal").and_then(JsonValue::as_str) else {
+                    return SleepWakeProbe::Invalid;
+                };
+                let Some(sig_key) = sig.get("key").and_then(JsonValue::as_str) else {
+                    return SleepWakeProbe::Invalid;
+                };
+                if let Some(memo_map) = memos {
+                    let key = signal_memo_key(sig_name, sig_key);
+                    if let Some(entry) = memo_map.get(&key)
+                        && entry.get("version").and_then(JsonValue::as_u64).is_some()
+                        && entry.get("value").is_some()
+                        && !entry
+                            .get("consumed")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false)
+                    {
+                        return SleepWakeProbe::Ready;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(deadline) = until
+        && now_ms >= deadline
+    {
+        return SleepWakeProbe::Ready;
+    }
+    SleepWakeProbe::Deadline(until)
 }
 
 #[must_use]
@@ -530,7 +644,7 @@ pub fn compute_wake(
             continue;
         }
         if task.status == TaskStatus::Completing {
-            if index.traverse_from_task(task.id, false).is_empty() {
+            if !active && !index.has_live_descendant(task.id, false) {
                 active = true;
             }
             continue;
@@ -539,32 +653,37 @@ pub fn compute_wake(
             continue;
         }
         if task.abort_requested {
-            if index.traverse_from_task(task.id, false).is_empty() {
+            if !active && !index.has_live_descendant(task.id, false) {
                 active = true;
             }
             continue;
         }
 
-        let Ok(env) = TaskEnvelopeData::from_record(task) else {
+        let Some(state) = task.state_data.get("state") else {
             continue;
         };
-        match &env.state {
-            TaskEnvelopeState::Pending { .. } | TaskEnvelopeState::Running { .. } => {
+        let Some(status) = state.get("status").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        match status {
+            "pending" | "running" => {
                 active = true;
             }
-            TaskEnvelopeState::Waiting { on, policy, .. } => {
-                if is_wait_ready(on, *policy, &index.by_id) {
+            "waiting" => {
+                if !active && is_wait_ready_raw(state, &index.by_id) == Some(true) {
                     active = true;
                 }
             }
-            TaskEnvelopeState::Sleeping { until, .. } => {
-                if evaluate_sleep_wakeup(&env, now_ms).is_some() {
+            "sleeping" => match probe_sleep_wake_raw(&task.state_data, state, now_ms) {
+                SleepWakeProbe::Ready => {
                     active = true;
-                } else if let Some(deadline) = until {
-                    earliest_at = Some(earliest_at.map_or(*deadline, |cur| cur.min(*deadline)));
                 }
-            }
-            TaskEnvelopeState::Completing { .. } | TaskEnvelopeState::Terminal { .. } => {}
+                SleepWakeProbe::Deadline(Some(deadline)) => {
+                    earliest_at = Some(earliest_at.map_or(deadline, |cur| cur.min(deadline)));
+                }
+                SleepWakeProbe::Deadline(None) | SleepWakeProbe::Invalid => {}
+            },
+            _ => {}
         }
     }
 

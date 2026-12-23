@@ -1,13 +1,19 @@
 use pcode_backend_core::SimClock;
 use pcode_durable_engine::{
     AbortReason, CommitOptions, ContextEdit, ConversationId, ConversationOwnership, EntryId,
-    EntryRecord, Session, SessionOptions, TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState,
-    TaskId, TaskOwnership, TaskRecord, TaskStatus,
+    EntryQuery, EntryRecord, ScanOrder, SchedulerOptions, Session, SessionOptions,
+    TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome, TaskOutcomeError,
+    TaskOwnership, TaskRecord, TaskRegistry, TaskScheduler, TaskStatus, derive_cascade_marks,
 };
-use pcode_durable_engine::{SchedulerOptions, TaskRegistry, TaskScheduler, derive_cascade_marks};
 use pcode_durable_sqlite::SqliteStorage;
-use pcode_harness_domain::{ToolCheckpoint, derive_context};
-use pcode_harness_features::is_tool_abandon_exempt;
+use pcode_harness_domain::{
+    AssistantContentBlock, AssistantStopReason, DOC_LIVE, DOC_USAGE, ENTRY_ASSISTANT,
+    LiveGenerationMessage, LiveState, ModelMessage, RunState, TASK_GENERATION, ToolCheckpoint,
+    UsageState, derive_context, live_doc_spec,
+};
+use pcode_harness_features::commands::create_conversation;
+use pcode_harness_features::doc_ops::{mutate_doc_in_tx, read_doc_typed};
+use pcode_harness_features::{ModelUsage, cleanup_scheduler_terminal, is_tool_abandon_exempt};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -121,7 +127,9 @@ fn baseline_system_hoist_is_blocked_even_when_earlier_system_message_was_omitted
         id: EntryId::new(4).expect("e4"),
         conversation_id: cid,
         kind: "sys.assistant".to_owned(),
-        model: Some(vec![json!({ "role": "assistant", "content": "hi" })]),
+        model: Some(vec![
+            json!({ "role": "assistant", "model": "m", "content": [] }),
+        ]),
         data: None,
         head: None,
         edits: Vec::new(),
@@ -151,6 +159,10 @@ fn baseline_system_hoist_is_blocked_even_when_earlier_system_message_was_omitted
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test seeds multi-task ownership graph and verifies two scheduling phases"
+)]
 #[tokio::test]
 async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_tool_owner() {
     let clock = Arc::new(SimClock::new(1_000));
@@ -244,9 +256,16 @@ async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_too
         .await
         .expect("get ephem")
         .expect("ephem exists");
-    assert!(ephem_after_pass.abort_requested);
+    assert!(
+        ephem_after_pass.abort_requested,
+        "ephemeral task must be abort-marked on first pass"
+    );
     let ephem_env = TaskEnvelopeData::from_record(&ephem_after_pass).expect("decode env");
-    assert_eq!(ephem_env.abort_reason, Some(AbortReason::Restart));
+    assert_eq!(
+        ephem_env.abort_reason,
+        Some(AbortReason::Restart),
+        "abort reason must be Restart"
+    );
 
     let exempt_after_pass = session
         .get_task_published(exempt_child)
@@ -315,4 +334,146 @@ async fn abort_task_resets_restart_count_so_abort_handler_can_clean_up() {
         .expect("get task")
         .expect("task exists");
     assert_eq!(after.restarts, 0, "abort_task must reset restarts to 0");
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies partial stream conversion, usage accounting, and live state cleanup atomically"
+)]
+#[tokio::test]
+async fn cleanup_scheduler_terminal_converts_partial_stream_and_accounts_usage() {
+    let clock = Arc::new(SimClock::new(5_000));
+    let session = Session::open(
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite")),
+        SessionOptions {
+            clock,
+            read_only: false,
+            document_retention_ms: 600_000,
+            default_persist_within_ms: 500,
+        },
+    )
+    .expect("open session");
+
+    let cid = create_conversation(&session, ConversationOwnership::Ownerless, None)
+        .await
+        .expect("create conversation");
+
+    let gen_id = TaskId::new(999).expect("task id");
+    session
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(move |w| {
+                mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                    live.run = Some(RunState::new_active(gen_id, Vec::new(), None));
+                    live.generation_message = Some(LiveGenerationMessage {
+                        api: "messages".to_owned(),
+                        provider: "anthropic".to_owned(),
+                        model: "claude-4".to_owned(),
+                        blocks: vec![AssistantContentBlock::text("partial stream output")],
+                        thinking_level: None,
+                        usage: ModelUsage {
+                            input_tokens: 120,
+                            output_tokens: 30,
+                            total_tokens: 150,
+                            ..ModelUsage::default()
+                        },
+                        pending_tool_args: BTreeMap::new(),
+                    });
+                    Ok(())
+                })
+            })
+        })
+        .await
+        .expect("seed live partial stream");
+
+    let faulted_task = TaskRecord {
+        id: gen_id,
+        conversation_id: cid,
+        kind: TASK_GENERATION.to_owned(),
+        version: 3,
+        input: json!({}),
+        status: TaskStatus::Terminal,
+        state_data: json!({}),
+        owner_task_id: None,
+        background: false,
+        abort_requested: false,
+        restarts: 5,
+        started_at: Some(1_000),
+        ended_at: Some(5_000),
+    };
+    let outcome = TaskOutcome::Faulted {
+        error: TaskOutcomeError {
+            message: "worker crashed".to_owned(),
+            detail: None,
+        },
+    };
+
+    session
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(move |w| cleanup_scheduler_terminal(w, &faulted_task, &outcome))
+        })
+        .await
+        .expect("run cleanup_scheduler_terminal");
+
+    let live: LiveState = read_doc_typed(&session, cid, DOC_LIVE)
+        .await
+        .expect("read live state");
+    assert!(
+        live.generation_message.is_none(),
+        "cleanup must clear live.generation_message"
+    );
+    assert!(
+        live.run.is_none(),
+        "cleanup must clear live.run on faulted generation"
+    );
+
+    let entries = session
+        .scan_entries(
+            &EntryQuery {
+                conversation_id: cid,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: ScanOrder::Ascending,
+            },
+            20,
+            None,
+        )
+        .await
+        .expect("scan entries");
+    let asst_entry = entries
+        .items
+        .iter()
+        .find(|e| e.kind == ENTRY_ASSISTANT)
+        .expect("partial stream must be persisted as sys.assistant entry");
+    let raw_msg = asst_entry
+        .model
+        .as_ref()
+        .and_then(|v| v.first())
+        .expect("assistant entry has model message");
+    let ModelMessage::Assistant(asst) = ModelMessage::from_json(raw_msg).expect("decode assistant")
+    else {
+        panic!("expected assistant message");
+    };
+    assert_eq!(
+        asst.stop_reason,
+        AssistantStopReason::Aborted,
+        "partial stream must convert with stop_reason = Aborted"
+    );
+    assert_eq!(
+        asst.text_content(),
+        "partial stream output",
+        "partial text must be preserved"
+    );
+
+    let usage: UsageState = read_doc_typed(&session, cid, DOC_USAGE)
+        .await
+        .expect("read usage state");
+    let recorded = usage
+        .models
+        .get("anthropic/claude-4")
+        .expect("partial stream usage must be accounted in sys.usage");
+    assert_eq!(recorded.input_tokens, 120, "input_tokens must be accounted");
+    assert_eq!(
+        recorded.output_tokens, 30,
+        "output_tokens must be accounted"
+    );
 }

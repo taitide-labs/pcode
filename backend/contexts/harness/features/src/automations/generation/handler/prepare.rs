@@ -1,24 +1,26 @@
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
     CommitOptions, ConversationId, EntryDraft, EntryRecord, JoinPolicy, NextTaskState,
-    SessionError, TaskId, TaskOutcome, TaskOwnership, TaskRecord,
+    SessionError, TaskId, TaskOutcome, TaskOwnership, TaskRecord, TaskRuntime,
 };
-use pcode_extension::PromptInput;
-use pcode_harness_domain::derive_context;
+use pcode_extension::{HookContext, PromptInput};
 use pcode_harness_domain::{
-    DOC_AGENT, ENTRY_SYSTEM, GenerationCheckpoint, ModelMessage, PrepareTrigger, PromptDiff,
-    compute_system_prompt_diff, should_trigger_threshold_compaction,
+    DOC_AGENT, DOC_LIVE, DerivedContext, ENTRY_SYSTEM, GenerationCheckpoint,
+    INSTRUCTIONS_SECTION_KEY, LiveState, ModelMessage, ModelToolDeclaration, PrepareTrigger,
+    PromptDiff, SystemMessage, ThresholdCompactionDecision, derive_context,
+    evaluate_threshold_compaction, plan_system_prompt_diff, replay_sections,
 };
 use pcode_harness_public::{AgentState, CompactionReason, CompactionResult, RunFailureReason};
-
-use pcode_durable_engine::TaskRuntime;
 use std::collections::BTreeMap;
 
-use crate::ResolvedAgent;
 use crate::commands::spawn_compaction_in_tx;
-use crate::shared::doc_ops::{load_visible_entries, read_doc_typed};
+use crate::shared::doc_ops::{
+    encode_model_message, load_visible_entries, read_candidate_doc_typed, read_doc_typed,
+};
+use crate::shared::model_types::{ModelRef, ResolvedAgent, ToolContextOptions};
 
 use super::GenerationTaskHandler;
+use super::request::context_has_pending_prompt;
 
 fn compaction_produced_summary(outcome: &TaskOutcome) -> bool {
     match outcome {
@@ -29,47 +31,102 @@ fn compaction_produced_summary(outcome: &TaskOutcome) -> bool {
         TaskOutcome::Failed { .. }
         | TaskOutcome::Aborted { .. }
         | TaskOutcome::Orphaned { .. }
-        | TaskOutcome::Faulted { .. } => false,
+        | TaskOutcome::Faulted { .. }
+        | _ => false,
     }
+}
+
+fn compaction_failure_message(outcome: &TaskOutcome) -> String {
+    match outcome {
+        TaskOutcome::Failed { error, .. } | TaskOutcome::Faulted { error } => {
+            format!("compaction failed: {}", error.message)
+        }
+        TaskOutcome::Orphaned { reason } => format!("compaction orphaned: {reason}"),
+        TaskOutcome::Aborted { .. } => "compaction was aborted".to_owned(),
+        TaskOutcome::Completed { .. } | _ => "compaction did not reduce context".to_owned(),
+    }
+}
+
+fn replay_active_tools(messages: &[JsonValue]) -> Vec<ModelToolDeclaration> {
+    let mut ordered: Vec<ModelToolDeclaration> = Vec::new();
+    for raw in messages {
+        let Ok(ModelMessage::System(system)) = ModelMessage::from_json(raw) else {
+            continue;
+        };
+        for removed in system.tools_removed {
+            ordered.retain(|t| t.name != removed);
+        }
+        for added in system.tools_added {
+            if let Some(slot) = ordered.iter_mut().find(|t| t.name == added.name) {
+                *slot = added;
+            } else {
+                ordered.push(added);
+            }
+        }
+    }
+    ordered
+}
+
+fn render_system_diff_text(diff: &PromptDiff) -> String {
+    let parts: Vec<&str> = diff
+        .set_sections
+        .iter()
+        .map(|(_, value)| value.as_str())
+        .collect();
+    parts.join("\n\n")
 }
 
 async fn build_prompt_diff(
     cid: ConversationId,
     agent: &AgentState,
+    model_ref: &ModelRef,
     resolved: &ResolvedAgent,
     visible: &[EntryRecord],
+    derived: &DerivedContext,
+    hook_ctx: &dyn HookContext,
 ) -> PromptDiff {
-    let (prev_sections, prev_tools) = replay_active_system_state(visible);
-    let mut next_sections = BTreeMap::new();
-    if let Some(ref instr) = agent.instructions {
-        next_sections.insert("instructions".to_owned(), instr.clone());
-    }
+    let prev_sections = replay_sections(&derived.messages);
+    let prev_tools = replay_active_tools(&derived.messages);
+    let shown_sections: BTreeMap<String, String> = prev_sections.iter().cloned().collect();
+    let agent_snapshot = resolved.to_agent_snapshot(agent, Some(model_ref.clone()));
+
     let prompt_input = PromptInput {
         conversation_id: cid,
-        offered_tools: resolved.tools.keys().cloned().collect(),
-        shown_sections: prev_sections.clone(),
+        agent: agent_snapshot,
+        shown_sections,
         latest_entry_id: visible.last().map(|e| e.id),
     };
+
+    let mut next_sections: Vec<(String, String)> = Vec::new();
     for section in &resolved.sections {
-        if let Some(rendered) = section.render(&prompt_input).await {
+        if let Some(rendered) = section.render(&prompt_input, hook_ctx).await {
+            let key = section.key().to_owned();
             let text = if section.tagged() {
-                let k = section.key();
-                format!("<{k}>\n{rendered}\n</{k}>")
+                format!("<{key}>\n{rendered}\n</{key}>")
             } else {
                 rendered
             };
-            next_sections.insert(section.key().to_owned(), text);
+            next_sections.push((key, text));
         }
     }
-
-    let mut next_tools = BTreeMap::new();
-    for (name, tool) in &resolved.tools {
-        if let Ok(val) = serde_json::to_value(tool.descriptor()) {
-            next_tools.insert(name.clone(), val);
-        }
+    if let Some(ref instr) = agent.instructions {
+        next_sections.push((INSTRUCTIONS_SECTION_KEY.to_owned(), instr.clone()));
     }
 
-    compute_system_prompt_diff(&prev_sections, &next_sections, &prev_tools, &next_tools)
+    let next_tools: Vec<ModelToolDeclaration> = resolved
+        .tools
+        .values()
+        .map(|tool| tool.descriptor().to_model_declaration())
+        .collect();
+
+    plan_system_prompt_diff(
+        derived,
+        visible,
+        &prev_sections,
+        &next_sections,
+        &prev_tools,
+        &next_tools,
+    )
 }
 
 impl GenerationTaskHandler {
@@ -82,7 +139,19 @@ impl GenerationTaskHandler {
         match trigger {
             PrepareTrigger::Fresh => Ok(true),
             PrepareTrigger::PostThresholdCompaction { task_id } => {
-                let _outcomes = runtime.outcomes(&[task_id]).await?;
+                let outcomes = runtime.outcomes(&[task_id]).await?;
+                if let Some(outcome) = outcomes.first()
+                    && !matches!(outcome, TaskOutcome::Completed { .. })
+                {
+                    self.fail_run(
+                        task,
+                        runtime,
+                        RunFailureReason::ModelError,
+                        Some(compaction_failure_message(outcome)),
+                    )
+                    .await?;
+                    return Ok(false);
+                }
                 Ok(true)
             }
             PrepareTrigger::PostOverflowCompaction {
@@ -123,22 +192,41 @@ impl GenerationTaskHandler {
         }
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
-        let visible = load_visible_entries(&self.session, cid, None).await?;
-        let derived = derive_context(&visible);
-
-        let resolved_model = agent
+        let model_ref = agent
             .model
             .clone()
             .unwrap_or_else(|| self.settings.default_model.clone());
-        let comp_policy = self.settings.resolve_compaction(&agent, &resolved_model);
-        if compacted.is_none()
-            && should_trigger_threshold_compaction(
-                &derived,
-                comp_policy.keep_recent_tokens,
-                comp_policy.threshold_tokens,
-            )
-        {
+        if model_ref.provider.trim().is_empty() || model_ref.model_id.trim().is_empty() {
+            return self
+                .fail_run(
+                    task,
+                    runtime,
+                    RunFailureReason::NoModel,
+                    Some("no model configured".to_owned()),
+                )
+                .await;
+        }
+
+        let visible = load_visible_entries(&self.session, cid, None).await?;
+        let derived = derive_context(&visible);
+        if !context_has_pending_prompt(&derived.messages) {
+            return self
+                .fail_run(task, runtime, RunFailureReason::NothingToAnswer, None)
+                .await;
+        }
+
+        let context_window = self
+            .provider
+            .model_info(&model_ref)
+            .map(|info| info.context_window);
+        let comp_policy = self.settings.resolve_compaction(&agent, &model_ref);
+        let compaction_decision = if compacted.is_none() {
+            evaluate_threshold_compaction(&derived, comp_policy, context_window)
+        } else {
+            ThresholdCompactionDecision::None
+        };
+
+        if compaction_decision == ThresholdCompactionDecision::Blocking {
             return runtime
                 .commit(CommitOptions::default(), move |w, _cur| {
                     let comp_id = spawn_compaction_in_tx(
@@ -163,87 +251,99 @@ impl GenerationTaskHandler {
                 .await;
         }
 
-        let diff = build_prompt_diff(cid, &agent, &resolved, &visible).await;
-        let model = agent
-            .model
-            .unwrap_or_else(|| self.settings.default_model.clone());
+        let resolved = self.extensions.resolve_agent(&agent);
+        let hook_ctx = self
+            .extensions
+            .tool_context(runtime, ToolContextOptions::default());
+        let diff = build_prompt_diff(
+            cid, &agent, &model_ref, &resolved, &visible, &derived, &*hook_ctx,
+        )
+        .await;
+
         let latest_before = visible.last().map(|e| e.id);
+        let model_name = model_ref.qualified_name();
+        let spawn_background = compaction_decision == ThresholdCompactionDecision::Background;
 
-        runtime
-            .commit(CommitOptions::default(), move |w, _cur| {
-                let cutoff = if diff.is_empty() {
-                    latest_before
-                } else {
-                    let rendered = render_system_diff_text(&diff);
-                    let data_val = serde_json::to_value(&diff).ok();
-                    let msg = ModelMessage::System {
-                        content: rendered,
-                        sections: diff.set_sections,
-                    };
-                    Some(w.append_entry(
+        commit_prepare_to_request(
+            runtime,
+            cid,
+            tid,
+            attempt,
+            compacted,
+            model_name,
+            diff,
+            latest_before,
+            spawn_background,
+        )
+        .await
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal commit helper passing prepared phase fields without extra wrapper boilerplate"
+)]
+async fn commit_prepare_to_request(
+    runtime: &TaskRuntime,
+    cid: ConversationId,
+    tid: TaskId,
+    attempt: u32,
+    compacted: Option<TaskId>,
+    model_name: String,
+    diff: PromptDiff,
+    latest_before: Option<pcode_durable_engine::EntryId>,
+    spawn_background: bool,
+) -> Result<(), SessionError> {
+    runtime
+        .commit(CommitOptions::default(), move |w, _cur| {
+            let cutoff = if diff.is_empty() {
+                latest_before
+            } else {
+                let rendered = render_system_diff_text(&diff);
+                let edits = diff.to_edits();
+                let section_patches = diff.to_section_patches();
+                let data_val = serde_json::to_value(&diff).ok();
+                let msg = ModelMessage::System(SystemMessage {
+                    content: rendered,
+                    sections: section_patches,
+                    tools_added: diff.set_tools,
+                    tools_removed: diff.removed_tools,
+                });
+                let encoded = encode_model_message(&msg)?;
+                Some(w.append_entry(
+                    cid,
+                    EntryDraft {
+                        kind: ENTRY_SYSTEM.to_owned(),
+                        model: Some(vec![encoded]),
+                        data: data_val,
+                        head: None,
+                        edits,
+                        by_task_id: Some(tid),
+                    },
+                )?)
+            };
+
+            if spawn_background {
+                let live: LiveState = read_candidate_doc_typed(w, cid, DOC_LIVE)?;
+                if live.compactions.is_empty() {
+                    let _bg_id = spawn_compaction_in_tx(
+                        w,
                         cid,
-                        EntryDraft {
-                            kind: ENTRY_SYSTEM.to_owned(),
-                            model: Some(vec![msg.to_json()]),
-                            data: data_val,
-                            head: None,
-                            edits: Vec::new(),
-                            by_task_id: Some(tid),
-                        },
-                    )?)
-                };
-                let cp = GenerationCheckpoint::Request {
-                    attempt,
-                    compacted,
-                    model,
-                    cutoff,
+                        TaskOwnership::Conversation,
+                        CompactionReason::Threshold,
+                        None,
+                    )?;
                 }
-                .to_json()?;
-                Ok(Some(NextTaskState::Running { checkpoint: cp }))
-            })
-            .await
-    }
-}
+            }
 
-fn replay_active_system_state(
-    visible: &[EntryRecord],
-) -> (BTreeMap<String, String>, BTreeMap<String, JsonValue>) {
-    let from_id = visible.iter().rev().find_map(|e| e.head);
-    let mut sections = BTreeMap::new();
-    let mut tools = BTreeMap::new();
-    for entry in visible {
-        if from_id.is_some_and(|from| entry.id < from) || entry.kind != ENTRY_SYSTEM {
-            continue;
-        }
-        if let Some(ref data) = entry.data
-            && let Ok(diff) = serde_json::from_value::<PromptDiff>(data.clone())
-        {
-            for k in diff.removed_sections {
-                let _removed = sections.remove(&k);
+            let cp = GenerationCheckpoint::Request {
+                attempt,
+                compacted,
+                model: model_name,
+                cutoff,
             }
-            for (k, v) in diff.set_sections {
-                sections.insert(k, v);
-            }
-            for k in diff.removed_tools {
-                let _removed = tools.remove(&k);
-            }
-            for (k, v) in diff.set_tools {
-                tools.insert(k, v);
-            }
-        }
-    }
-    (sections, tools)
-}
-
-fn render_system_diff_text(diff: &PromptDiff) -> String {
-    let mut parts: Vec<&str> = Vec::with_capacity(diff.set_sections.len());
-    for (k, v) in &diff.set_sections {
-        if k != "instructions" {
-            parts.push(v.as_str());
-        }
-    }
-    if let Some(instr) = diff.set_sections.get("instructions") {
-        parts.push(instr.as_str());
-    }
-    parts.join("\n\n")
+            .to_json()?;
+            Ok(Some(NextTaskState::Running { checkpoint: cp }))
+        })
+        .await
 }

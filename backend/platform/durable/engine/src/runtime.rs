@@ -1,15 +1,17 @@
+use pcode_backend_core::{MonotonicCounter, WatchCancelHandle};
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{
-    BoxFuture, ConversationId, DocumentAddress, JoinPolicy, NextTaskState, SessionError, SignalKey,
-    SignalMemoEntry, SignalSpec, SignalState, TaskEnvelopeData, TaskEnvelopeState, TaskId,
-    TaskOutcome, TaskRecord, TaskStatus, WakeReason, detect_wait_cycle,
-    has_live_ordinary_owned_work,
+    BoxFuture, CancelToken, ConversationId, DocumentAddress, JoinPolicy, NextTaskState,
+    SessionError, SignalKey, SignalMemoEntry, SignalSpec, SignalState, StorageError,
+    TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, WakeReason,
+    detect_wait_cycle, has_live_ordinary_owned_work,
 };
-
-use crate::{CommitOptions, Persistence, Session, WriteTx};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use tokio::sync::Notify;
+
+use crate::{CommitOptions, Persistence, ReadTx, Session, WriteTx};
 
 pub trait TaskHandler: Send + Sync {
     fn kind(&self) -> &str;
@@ -52,13 +54,14 @@ pub trait TaskHandler: Send + Sync {
 
 #[derive(Default)]
 struct RegistryInner {
-    generation: u64,
+    generation: MonotonicCounter,
     handlers: BTreeMap<String, (u64, Arc<dyn TaskHandler>)>,
 }
 
 #[derive(Clone, Default)]
 pub struct TaskRegistry {
     inner: Arc<RwLock<RegistryInner>>,
+    changed: Arc<Notify>,
 }
 
 impl std::fmt::Debug for TaskRegistry {
@@ -66,7 +69,7 @@ impl std::fmt::Debug for TaskRegistry {
         let count = self.inner.read().map_or(0, |g| g.handlers.len());
         f.debug_struct("TaskRegistry")
             .field("handler_count", &count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -76,21 +79,48 @@ impl TaskRegistry {
         Self::default()
     }
 
-    pub fn register(&self, handler: Arc<dyn TaskHandler>) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.generation = guard.generation.saturating_add(1);
-            let generation = guard.generation;
+    pub fn register(&self, handler: Arc<dyn TaskHandler>) -> Result<u64, SessionError> {
+        let generation = {
+            let mut guard = self.inner.write().map_err(|err| {
+                SessionError::Storage(StorageError::Backend {
+                    detail: format!("task registry lock poisoned: {err}"),
+                })
+            })?;
+            let generation =
+                guard
+                    .generation
+                    .next_id()
+                    .map_err(|err| SessionError::CounterOverflow {
+                        detail: format!("task registry generation overflow: {err}"),
+                    })?;
             guard
                 .handlers
                 .insert(handler.kind().to_owned(), (generation, handler));
-        }
+            generation
+        };
+        self.changed.notify_waiters();
+        Ok(generation)
     }
 
-    pub fn unregister(&self, kind: &str) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.generation = guard.generation.saturating_add(1);
+    pub fn unregister(&self, kind: &str) -> Result<u64, SessionError> {
+        let generation = {
+            let mut guard = self.inner.write().map_err(|err| {
+                SessionError::Storage(StorageError::Backend {
+                    detail: format!("task registry lock poisoned: {err}"),
+                })
+            })?;
+            let generation =
+                guard
+                    .generation
+                    .next_id()
+                    .map_err(|err| SessionError::CounterOverflow {
+                        detail: format!("task registry generation overflow: {err}"),
+                    })?;
             let _removed = guard.handlers.remove(kind);
-        }
+            generation
+        };
+        self.changed.notify_waiters();
+        Ok(generation)
     }
 
     #[must_use]
@@ -104,7 +134,11 @@ impl TaskRegistry {
 
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.inner.read().map_or(0, |g| g.generation)
+        self.inner.read().map_or(0, |g| g.generation.current())
+    }
+
+    pub(crate) fn change_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.changed)
     }
 }
 
@@ -114,7 +148,8 @@ pub struct TaskRuntime {
     conversation_id: ConversationId,
     abort_mode: bool,
     ended: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
+    cancel_handle: WatchCancelHandle,
+    cancel_token: CancelToken,
 }
 
 impl std::fmt::Debug for TaskRuntime {
@@ -279,20 +314,23 @@ impl TaskRuntime {
         task_id: TaskId,
         conversation_id: ConversationId,
         abort_mode: bool,
+        cancel_handle: WatchCancelHandle,
     ) -> Self {
+        let cancel_token = cancel_handle.token();
         Self {
             session,
             task_id,
             conversation_id,
             abort_mode,
             ended: Arc::new(AtomicBool::new(false)),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_handle,
+            cancel_token,
         }
     }
 
     pub(crate) fn mark_ended(&self) {
         self.ended.store(true, Ordering::SeqCst);
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_handle.cancel();
     }
 
     fn ensure_live(&self) -> Result<(), SessionError> {
@@ -323,13 +361,30 @@ impl TaskRuntime {
     }
 
     #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst)
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel_token.clone()
     }
 
-    pub async fn commit<F>(&self, options: CommitOptions, change: F) -> Result<(), SessionError>
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled() || self.ended.load(Ordering::SeqCst)
+    }
+
+    pub async fn commit_with_read<P, R, RF, WF>(
+        &self,
+        options: CommitOptions,
+        read: RF,
+        write: WF,
+    ) -> Result<R, SessionError>
     where
-        F: FnOnce(&mut WriteTx<'_>, &TaskRecord) -> Result<Option<NextTaskState>, SessionError>
+        P: Send + 'static,
+        R: Send + 'static,
+        RF: AsyncFnOnce(&ReadTx<'_>, &TaskRecord) -> Result<P, SessionError>,
+        WF: FnOnce(
+                &mut WriteTx<'_>,
+                &TaskRecord,
+                P,
+            ) -> Result<(R, Option<NextTaskState>), SessionError>
             + Send
             + 'static,
     {
@@ -363,15 +418,33 @@ impl TaskRuntime {
                 if !abort_mode && current.abort_requested {
                     return Err(SessionError::InvocationEnded);
                 }
+                let prepared = read(&tx, &current).await?;
                 tx.write(move |w| {
-                    let next_opt = change(w, &current)?;
+                    let (output, next_opt) = write(w, &current, prepared)?;
                     if let Some(next_state) = next_opt {
                         apply_next_task_state(w, task_id, abort_mode, now_ms, next_state)?;
                     }
-                    Ok(())
+                    Ok(output)
                 })
             })
             .await
+    }
+
+    pub async fn commit<F>(&self, options: CommitOptions, change: F) -> Result<(), SessionError>
+    where
+        F: FnOnce(&mut WriteTx<'_>, &TaskRecord) -> Result<Option<NextTaskState>, SessionError>
+            + Send
+            + 'static,
+    {
+        self.commit_with_read(
+            options,
+            async move |_tx, _cur| Ok(()),
+            move |w, cur, ()| {
+                let next = change(w, cur)?;
+                Ok(((), next))
+            },
+        )
+        .await
     }
 
     pub async fn memo_get(&self, name: &str) -> Result<Option<JsonValue>, SessionError> {
@@ -512,3 +585,9 @@ impl TaskRuntime {
         self.session.snapshot_doc(address).await
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TaskRegistry>();
+    assert_send_sync::<TaskRuntime>();
+};

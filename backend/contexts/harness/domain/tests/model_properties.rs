@@ -8,16 +8,18 @@ use pcode_durable_core::{
     ContextEdit, ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId,
 };
 use pcode_harness_domain::{
-    AssistantStopReason, BoundaryKind, ConversationActivity, EntryKind, InboxState,
-    InputAdmissionDecision, MessageRole, ModelMessage, ModelToolCall, ParsedMessage,
-    QueuedInputMode, RequestId, ValidatedWindow, WriteAdmissionDecision, WriteKind,
-    decide_input_admission, decide_write_admission, decode_entry_draft, derive_context,
-    encode_entry_draft, select_boundary, select_compaction_range, withdraw_on_abort,
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, BoundaryKind,
+    ConversationActivity, EntryKind, InboxQueueState, InboxState, InputAdmissionDecision,
+    MessageRole, ModelMessage, ParsedMessage, QueuedInputMode, RequestId, UserContentBlock,
+    ValidatedWindow, WriteAdmissionDecision, WriteHeadState, WriteKind, decide_input_admission,
+    decide_write_admission, decode_entry_draft, derive_context, encode_entry_draft,
+    select_boundary, select_compaction_range, withdraw_on_abort,
 };
 use pcode_harness_public::{
     ConversationWindow, InboxItem, OnAbortPolicy, QueueMode, WhenBusy, WhenIdle,
 };
 use proptest::prelude::*;
+use serde_json::json;
 use stateright::{Checker, Model, Property};
 
 fn eid(raw: u64) -> EntryId {
@@ -61,28 +63,21 @@ fn constrained_primitives_enforce_boundaries() {
     );
 
     assert!(
-        ValidatedWindow::try_from(ConversationWindow {
-            from: None,
-            min: 0,
-            max: 10
-        })
-        .is_err(),
+        ConversationWindow::try_new(None, 0, 10).is_err(),
         "min=0 must be rejected"
     );
     assert!(
-        ValidatedWindow::try_from(ConversationWindow {
-            from: None,
-            min: 10,
-            max: 9
-        })
-        .is_err(),
+        ConversationWindow::try_new(None, 10, 9).is_err(),
         "max < min must be rejected"
     );
-    let valid_win = ValidatedWindow::try_from(ConversationWindow {
-        from: Some(eid(5)),
-        min: 1,
-        max: 1,
-    })
+    assert!(
+        serde_json::from_value::<ConversationWindow>(json!({"from": null, "min": 0, "max": 10}))
+            .is_err(),
+        "deserialize must reject min=0"
+    );
+    let valid_win = ValidatedWindow::try_from(
+        ConversationWindow::try_new(Some(eid(5)), 1, 1).expect("valid window"),
+    )
     .expect("min == max == 1 must be accepted");
     assert_eq!(valid_win.from_entry(), Some(eid(5)));
     assert_eq!(valid_win.min(), 1);
@@ -103,13 +98,6 @@ fn input_admission_decision_table_covers_all_cells() {
                     let decision =
                         decide_input_admission(activity, inbox_empty, when_busy, when_idle);
                     match (activity, when_busy, when_idle) {
-                        (ConversationActivity::Busy, WhenBusy::Reject, _) => {
-                            assert_eq!(
-                                decision,
-                                InputAdmissionDecision::RejectBusy,
-                                "busy+reject must reject"
-                            );
-                        }
                         (ConversationActivity::Busy, WhenBusy::Steer, _) => {
                             assert_eq!(
                                 decision,
@@ -124,11 +112,11 @@ fn input_admission_decision_table_covers_all_cells() {
                                 "busy+followup must enqueue followup"
                             );
                         }
-                        (ConversationActivity::Idle, _, WhenIdle::Reject) => {
+                        (ConversationActivity::Busy, WhenBusy::Reject | _, _) => {
                             assert_eq!(
                                 decision,
-                                InputAdmissionDecision::RejectIdle,
-                                "idle+reject must reject"
+                                InputAdmissionDecision::RejectBusy,
+                                "busy+reject must reject"
                             );
                         }
                         (ConversationActivity::Idle, _, WhenIdle::Start) => {
@@ -138,6 +126,13 @@ fn input_admission_decision_table_covers_all_cells() {
                                     drain_existing_inbox: !inbox_empty
                                 },
                                 "idle+start must place and start run"
+                            );
+                        }
+                        (ConversationActivity::Idle, _, WhenIdle::Reject | _) => {
+                            assert_eq!(
+                                decision,
+                                InputAdmissionDecision::RejectIdle,
+                                "idle+reject must reject"
                             );
                         }
                     }
@@ -153,9 +148,8 @@ fn write_admission_decision_table_covers_display_fast_path_and_reset_barrier() {
         decide_write_admission(
             ConversationActivity::Busy,
             WriteKind::DisplayOnly,
-            false,
-            false,
-            false,
+            InboxQueueState::HasItems,
+            WriteHeadState::Current,
         ),
         WriteAdmissionDecision::DirectDisplayWrite,
         "display-only write without queued reset lands immediately even when busy"
@@ -164,9 +158,8 @@ fn write_admission_decision_table_covers_display_fast_path_and_reset_barrier() {
         decide_write_admission(
             ConversationActivity::Busy,
             WriteKind::DisplayOnly,
-            false,
-            true,
-            false,
+            InboxQueueState::HasQueuedReset,
+            WriteHeadState::Current,
         ),
         WriteAdmissionDecision::EnqueueWhenBusy,
         "display-only write behind queued reset must enqueue when busy"
@@ -175,9 +168,8 @@ fn write_admission_decision_table_covers_display_fast_path_and_reset_barrier() {
         decide_write_admission(
             ConversationActivity::Idle,
             WriteKind::DisplayOnly,
-            false,
-            true,
-            false,
+            InboxQueueState::HasQueuedReset,
+            WriteHeadState::Current,
         ),
         WriteAdmissionDecision::QueueBehindReset,
         "display-only write behind queued reset must queue behind reset when idle"
@@ -186,9 +178,8 @@ fn write_admission_decision_table_covers_display_fast_path_and_reset_barrier() {
         decide_write_admission(
             ConversationActivity::Idle,
             WriteKind::Context,
-            true,
-            false,
-            true,
+            InboxQueueState::Empty,
+            WriteHeadState::Stale,
         ),
         WriteAdmissionDecision::RejectStale,
         "stale context write on empty idle inbox must be rejected as stale"
@@ -239,21 +230,21 @@ fn build_real_inbox(items: &[(u64, u8)]) -> InboxState {
             .map(|&(id, tag)| match tag {
                 0 => InboxItem::Steer {
                     id: sid(id),
-                    content: "s".to_owned(),
+                    content: vec![UserContentBlock::text("s")],
                     entry_kind: None,
                     entry_data: None,
                     on_abort: OnAbortPolicy::Withdraw,
                 },
                 1 => InboxItem::FollowUp {
                     id: sid(id),
-                    content: "f".to_owned(),
+                    content: vec![UserContentBlock::text("f")],
                     entry_kind: None,
                     entry_data: None,
                     on_abort: OnAbortPolicy::Withdraw,
                 },
                 2 => InboxItem::FollowUp {
                     id: sid(id),
-                    content: "k".to_owned(),
+                    content: vec![UserContentBlock::text("k")],
                     entry_kind: None,
                     entry_data: None,
                     on_abort: OnAbortPolicy::Keep,
@@ -280,7 +271,7 @@ fn tag_of(item: &InboxItem) -> (u64, u8) {
             on_abort: OnAbortPolicy::Keep,
             ..
         } => (id.get(), 2),
-        InboxItem::Write { id, .. } => (id.get(), 3),
+        InboxItem::Write { .. } | _ => (item.submission_id().get(), 3),
     }
 }
 
@@ -317,12 +308,18 @@ fn apply_input_step(s: &mut RealInboxState, when_busy: WhenBusy, tag: u8) -> Opt
 fn apply_reset_step(s: &mut RealInboxState) {
     let id = s.next_id;
     s.next_id = s.next_id.saturating_add(1);
+    let inbox_state = if s.inbox_items.iter().any(|(_, t)| *t == 3) {
+        InboxQueueState::HasQueuedReset
+    } else if s.inbox_items.is_empty() {
+        InboxQueueState::Empty
+    } else {
+        InboxQueueState::HasItems
+    };
     let dec = decide_write_admission(
         s.activity,
         WriteKind::Reset,
-        s.inbox_items.is_empty(),
-        s.inbox_items.iter().any(|(_, t)| *t == 3),
-        false,
+        inbox_state,
+        WriteHeadState::Current,
     );
     match dec {
         WriteAdmissionDecision::EnqueueWhenBusy => {
@@ -471,7 +468,7 @@ fn stateright_verifies_production_inbox_and_boundary_functions() {
 enum GenEntryOp {
     System,
     User(String),
-    AssistantText(AssistantStopReason, String),
+    AssistantText(AssistantStopReason, String, bool),
     AssistantWithCalls(Vec<String>),
     ToolResult(String),
     HeadReset,
@@ -482,14 +479,18 @@ fn arb_entry_op() -> impl Strategy<Value = GenEntryOp> {
     prop_oneof![
         Just(GenEntryOp::System),
         "[a-z]{3,16}".prop_map(GenEntryOp::User),
-        prop_oneof![
-            Just(AssistantStopReason::Stop),
-            Just(AssistantStopReason::Length),
-            Just(AssistantStopReason::Aborted),
-            Just(AssistantStopReason::Error),
-            Just(AssistantStopReason::Deferred),
-        ]
-        .prop_flat_map(|sr| "[a-z]{3,16}".prop_map(move |txt| GenEntryOp::AssistantText(sr, txt))),
+        (
+            prop_oneof![
+                Just(AssistantStopReason::Stop),
+                Just(AssistantStopReason::Length),
+                Just(AssistantStopReason::Aborted),
+                Just(AssistantStopReason::Error),
+                Just(AssistantStopReason::Deferred),
+            ],
+            "[a-z]{3,16}",
+            any::<bool>(),
+        )
+            .prop_map(|(sr, txt, has_model)| GenEntryOp::AssistantText(sr, txt, has_model)),
         prop::collection::vec("[a-z]{2,6}", 1..4).prop_map(GenEntryOp::AssistantWithCalls),
         "[a-z]{2,6}".prop_map(GenEntryOp::ToolResult),
         Just(GenEntryOp::HeadReset),
@@ -502,7 +503,7 @@ fn msg_entry(id: EntryId, kind: &str, msg: &ModelMessage, head: Option<EntryId>)
         id,
         conversation_id: cid(),
         kind: kind.to_owned(),
-        model: Some(vec![msg.to_json()]),
+        model: Some(vec![msg.to_json().expect("encode model message")]),
         data: None,
         head,
         edits: Vec::new(),
@@ -515,71 +516,61 @@ fn build_entries_from_ops(ops: &[GenEntryOp]) -> Vec<EntryRecord> {
     for (idx, op) in ops.iter().enumerate() {
         let id = eid(u64::try_from(idx + 1).expect("fits u64"));
         let entry = match op {
-            GenEntryOp::System => msg_entry(
-                id,
-                "sys.system",
-                &ModelMessage::System {
-                    content: "sys".to_owned(),
-                    sections: std::collections::BTreeMap::new(),
-                },
-                None,
-            ),
-            GenEntryOp::User(text) => msg_entry(
-                id,
-                "sys.user",
-                &ModelMessage::User {
-                    content: text.clone(),
-                },
-                None,
-            ),
-            GenEntryOp::AssistantText(stop_reason, text) => msg_entry(
+            GenEntryOp::System => {
+                msg_entry(id, "sys.system", &ModelMessage::system_text("sys"), None)
+            }
+            GenEntryOp::User(text) => {
+                msg_entry(id, "sys.user", &ModelMessage::user_text(text.clone()), None)
+            }
+            GenEntryOp::AssistantText(stop_reason, text, has_model) => msg_entry(
                 id,
                 "sys.assistant",
-                &ModelMessage::Assistant {
+                &ModelMessage::Assistant(AssistantMessage {
+                    model: if *has_model {
+                        "test-model".to_owned()
+                    } else {
+                        String::new()
+                    },
                     stop_reason: *stop_reason,
-                    content: text.clone(),
-                    tool_calls: Vec::new(),
-                },
+                    content: vec![AssistantContentBlock::text(text.clone())],
+                    ..AssistantMessage::default()
+                }),
                 None,
             ),
             GenEntryOp::AssistantWithCalls(call_ids) => {
                 let calls = call_ids
                     .iter()
                     .enumerate()
-                    .map(|(i, raw)| ModelToolCall {
-                        id: format!("{raw}-{i}"),
-                        name: "tool".to_owned(),
-                        arguments: JsonObject::new(),
+                    .map(|(i, raw)| {
+                        AssistantContentBlock::tool_call(
+                            format!("{raw}-{i}"),
+                            "tool",
+                            JsonObject::new(),
+                        )
                     })
                     .collect();
                 msg_entry(
                     id,
                     "sys.assistant",
-                    &ModelMessage::Assistant {
+                    &ModelMessage::Assistant(AssistantMessage {
+                        model: "test-model".to_owned(),
                         stop_reason: AssistantStopReason::ToolUse,
-                        content: String::new(),
-                        tool_calls: calls,
-                    },
+                        content: calls,
+                        ..AssistantMessage::default()
+                    }),
                     None,
                 )
             }
             GenEntryOp::ToolResult(call_id) => msg_entry(
                 id,
                 "sys.tool-result",
-                &ModelMessage::ToolResult {
-                    call_id: format!("{call_id}-0"),
-                    tool_name: "tool".to_owned(),
-                    content: "ok".to_owned(),
-                    is_error: false,
-                },
+                &ModelMessage::tool_result_text(format!("{call_id}-0"), "tool", "ok", false),
                 None,
             ),
             GenEntryOp::HeadReset => msg_entry(
                 id,
                 "sys.reset",
-                &ModelMessage::User {
-                    content: "handoff".to_owned(),
-                },
+                &ModelMessage::user_text("handoff"),
                 Some(id),
             ),
             GenEntryOp::OmitLast => EntryRecord {
@@ -611,7 +602,11 @@ proptest! {
         let mut seen_call_ids = std::collections::BTreeSet::new();
         for msg in &derived.messages {
             match ParsedMessage::parse(msg) {
-                ParsedMessage::Assistant { stop_reason, tool_calls } => {
+                ParsedMessage::Assistant { has_model, stop_reason, tool_calls } => {
+                    prop_assert!(
+                        has_model,
+                        "assistant missing model identifier leaked into derived context"
+                    );
                     if let Some(reason) = stop_reason {
                         prop_assert!(
                             !reason.is_excluded_from_context(),

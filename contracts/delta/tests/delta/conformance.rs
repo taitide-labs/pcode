@@ -360,8 +360,8 @@ fn tracker_append_text_and_stale_adoption_rules() {
     if let Ok(path) = out_path {
         let mut tracker = track(json!({ "output": "", "count": 0 }));
         let mut c1 = tracker.begin_change();
-        assert_eq!(c1.append_text(path.clone(), "hello "), Ok(()));
-        assert_eq!(c1.append_text(path.clone(), "world"), Ok(()));
+        assert_eq!(c1.append_text(&path, "hello "), Ok(()));
+        assert_eq!(c1.append_text(&path, "world"), Ok(()));
         let p1 = c1.prepare();
 
         let mut c2 = tracker.begin_change();
@@ -409,7 +409,7 @@ fn cloned_tracker_gets_distinct_identity_and_rejects_cross_adoption() {
     let mut t2 = t1.clone();
     let mut ch = t1.begin_change();
     let path = NonEmptyPath::single(Segment::key("text").expect("key"));
-    ch.append_text(path, "b").expect("append");
+    ch.append_text(&path, "b").expect("append");
     let prepared = ch.prepare();
     assert!(
         matches!(

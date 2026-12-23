@@ -89,12 +89,35 @@ fn row_to_conversation(row: &Row<'_>) -> Result<ConversationRecord, StorageError
     Ok(ConversationRecord { id, parent, owner })
 }
 
+fn row_str<'a>(row: &'a Row<'_>, idx: usize) -> Result<&'a str, StorageError> {
+    row.get_ref(idx).map_err(db_err)?.as_str().map_err(|err| {
+        db_err(rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Text,
+            Box::new(err),
+        ))
+    })
+}
+
+fn row_opt_str<'a>(row: &'a Row<'_>, idx: usize) -> Result<Option<&'a str>, StorageError> {
+    row.get_ref(idx)
+        .map_err(db_err)?
+        .as_str_or_null()
+        .map_err(|err| {
+            db_err(rusqlite::Error::FromSqlConversionFailure(
+                idx,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            ))
+        })
+}
+
 pub(super) fn get_conversation(
     conn: &Connection,
     id: ConversationId,
 ) -> Result<Option<ConversationRecord>, StorageError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, parent_conv_id, parent_at, owner_conv_id, owner_task_id
              FROM conversations WHERE id = ?1",
         )
@@ -141,7 +164,7 @@ pub(super) fn scan_conversations(
          FROM conversations {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
         order_sql(query.order)
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
     let mut items = Vec::with_capacity(limit.min(256));
     while let Some(row) = rows.next().map_err(db_err)? {
@@ -154,20 +177,24 @@ fn row_to_entry(row: &Row<'_>) -> Result<EntryRecord, StorageError> {
     let id = decode_entry_id(row.get(0).map_err(db_err)?)?;
     let conversation_id = decode_conv_id(row.get(1).map_err(db_err)?)?;
     let kind: String = row.get(2).map_err(db_err)?;
-    let model_json: Option<String> = row.get(3).map_err(db_err)?;
-    let data_json: Option<String> = row.get(4).map_err(db_err)?;
+    let model_json = row_opt_str(row, 3)?;
+    let data_json = row_opt_str(row, 4)?;
     let head_raw: Option<i64> = row.get(5).map_err(db_err)?;
-    let edits_json: String = row.get(6).map_err(db_err)?;
+    let edits_json = row_str(row, 6)?;
     let by_task_raw: Option<i64> = row.get(7).map_err(db_err)?;
 
     Ok(EntryRecord {
         id,
         conversation_id,
         kind,
-        model: model_json.as_deref().map(decode_json).transpose()?,
-        data: data_json.as_deref().map(decode_json).transpose()?,
+        model: model_json.map(decode_json).transpose()?,
+        data: data_json.map(decode_json).transpose()?,
         head: head_raw.map(decode_entry_id).transpose()?,
-        edits: decode_json(&edits_json)?,
+        edits: if edits_json == "[]" {
+            Vec::new()
+        } else {
+            decode_json(edits_json)?
+        },
         by_task_id: by_task_raw.map(decode_task_id).transpose()?,
     })
 }
@@ -177,7 +204,7 @@ pub(super) fn get_entry(
     id: EntryId,
 ) -> Result<Option<EntryRecord>, StorageError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, conversation_id, kind, model_json, data_json, head, edits_json, by_task_id
              FROM entries WHERE id = ?1",
         )
@@ -190,12 +217,11 @@ pub(super) fn get_entry(
 }
 
 pub(super) fn get_entry_seq(conn: &Connection, id: EntryId) -> Result<Option<Seq>, StorageError> {
-    let raw: Option<i64> = conn
-        .query_row(
-            "SELECT seq FROM entries WHERE id = ?1",
-            params![to_sql_i64(id.get())?],
-            |r| r.get(0),
-        )
+    let mut stmt = conn
+        .prepare_cached("SELECT seq FROM entries WHERE id = ?1")
+        .map_err(db_err)?;
+    let raw: Option<i64> = stmt
+        .query_row(params![to_sql_i64(id.get())?], |r| r.get(0))
         .optional()
         .map_err(db_err)?;
     raw.map(decode_seq).transpose()
@@ -234,7 +260,7 @@ pub(super) fn scan_entries(
         clauses.join(" AND "),
         order_sql(query.order)
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
     let mut items = Vec::with_capacity(limit.min(256));
     while let Some(row) = rows.next().map_err(db_err)? {
@@ -248,9 +274,9 @@ fn row_to_task(row: &Row<'_>) -> Result<TaskRecord, StorageError> {
     let conversation_id = decode_conv_id(row.get(1).map_err(db_err)?)?;
     let kind: String = row.get(2).map_err(db_err)?;
     let version_raw: i64 = row.get(3).map_err(db_err)?;
-    let input_json: String = row.get(4).map_err(db_err)?;
-    let status_json: String = row.get(5).map_err(db_err)?;
-    let state_data_json: String = row.get(6).map_err(db_err)?;
+    let input_json = row_str(row, 4)?;
+    let status_json = row_str(row, 5)?;
+    let state_data_json = row_str(row, 6)?;
     let owner_task_raw: Option<i64> = row.get(7).map_err(db_err)?;
     let bg_raw: i64 = row.get(8).map_err(db_err)?;
     let abort_raw: i64 = row.get(9).map_err(db_err)?;
@@ -264,9 +290,9 @@ fn row_to_task(row: &Row<'_>) -> Result<TaskRecord, StorageError> {
         kind,
         version: u32::try_from(version_raw)
             .map_err(|err| corrupt_err(format!("invalid task version: {err}")))?,
-        input: decode_json(&input_json)?,
-        status: decode_json(&status_json)?,
-        state_data: decode_json(&state_data_json)?,
+        input: decode_json(input_json)?,
+        status: decode_json(status_json)?,
+        state_data: decode_json(state_data_json)?,
         owner_task_id: owner_task_raw.map(decode_task_id).transpose()?,
         background: bg_raw != 0,
         abort_requested: abort_raw != 0,
@@ -279,7 +305,7 @@ fn row_to_task(row: &Row<'_>) -> Result<TaskRecord, StorageError> {
 
 pub(super) fn get_task(conn: &Connection, id: TaskId) -> Result<Option<TaskRecord>, StorageError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, conversation_id, kind, version, input_json, status, state_data_json,
                     owner_task_id, background, abort_requested, restarts, started_at, ended_at
              FROM tasks WHERE id = ?1",
@@ -340,7 +366,7 @@ pub(super) fn scan_tasks(
          FROM tasks {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
         order_sql(query.order)
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
     let mut items = Vec::with_capacity(limit.min(256));
     while let Some(row) = rows.next().map_err(db_err)? {
@@ -354,16 +380,16 @@ fn row_to_submission(row: &Row<'_>) -> Result<SubmissionRecord, StorageError> {
     let conversation_id = decode_conv_id(row.get(1).map_err(db_err)?)?;
     let request_id: Option<String> = row.get(2).map_err(db_err)?;
     let kind: String = row.get(3).map_err(db_err)?;
-    let status_json: String = row.get(4).map_err(db_err)?;
-    let data_json: String = row.get(5).map_err(db_err)?;
+    let status_json = row_str(row, 4)?;
+    let data_json = row_str(row, 5)?;
 
     Ok(SubmissionRecord {
         id,
         conversation_id,
         request_id,
         kind,
-        status: decode_json(&status_json)?,
-        data: decode_json(&data_json)?,
+        status: decode_json(status_json)?,
+        data: decode_json(data_json)?,
     })
 }
 
@@ -372,7 +398,7 @@ pub(super) fn get_submission(
     id: SubmissionId,
 ) -> Result<Option<SubmissionRecord>, StorageError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, conversation_id, request_id, kind, status, data_json
              FROM submissions WHERE id = ?1",
         )
@@ -390,7 +416,7 @@ pub(super) fn get_submission_by_request_id(
     request_id: &str,
 ) -> Result<Option<SubmissionRecord>, StorageError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, conversation_id, request_id, kind, status, data_json
              FROM submissions WHERE conversation_id = ?1 AND request_id = ?2",
         )
@@ -439,7 +465,7 @@ pub(super) fn scan_submissions(
          FROM submissions {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
         order_sql(query.order)
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
     let mut items = Vec::with_capacity(limit.min(256));
     while let Some(row) = rows.next().map_err(db_err)? {
@@ -452,14 +478,14 @@ fn row_to_doc_record(row: &Row<'_>) -> Result<DocumentRecord, StorageError> {
     let id = decode_doc_id(row.get(0).map_err(db_err)?)?;
     let kind: String = row.get(1).map_err(db_err)?;
     let key: Option<String> = row.get(2).map_err(db_err)?;
-    let scope_json: String = row.get(3).map_err(db_err)?;
+    let scope_json = row_str(row, 3)?;
     let created_at = decode_seq(row.get(4).map_err(db_err)?)?;
     let retired_raw: Option<i64> = row.get(5).map_err(db_err)?;
     Ok(DocumentRecord {
         id,
         kind,
         key,
-        scope: decode_json(&scope_json)?,
+        scope: decode_json(scope_json)?,
         created_at,
         retired_at: retired_raw.map(decode_seq).transpose()?,
     })
@@ -480,7 +506,7 @@ fn materialize_doc_record(
     let revisions: Vec<DocumentContent> = match at {
         DocumentPoint::Current => {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT content_json FROM document_revisions
                      WHERE doc_id = ?1
                        AND rev_idx >= COALESCE(
@@ -494,15 +520,14 @@ fn materialize_doc_record(
             let mut rows = stmt.query(params![id_sql]).map_err(db_err)?;
             let mut list = Vec::new();
             while let Some(row) = rows.next().map_err(db_err)? {
-                let raw: String = row.get(0).map_err(db_err)?;
-                list.push(decode_json(&raw)?);
+                list.push(decode_json(row_str(row, 0)?)?);
             }
             list
         }
         DocumentPoint::At(target) => {
             let target_sql = to_sql_i64(target.get())?;
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT content_json FROM document_revisions
                      WHERE doc_id = ?1
                        AND seq <= ?2
@@ -517,8 +542,7 @@ fn materialize_doc_record(
             let mut rows = stmt.query(params![id_sql, target_sql]).map_err(db_err)?;
             let mut list = Vec::new();
             while let Some(row) = rows.next().map_err(db_err)? {
-                let raw: String = row.get(0).map_err(db_err)?;
-                list.push(decode_json(&raw)?);
+                list.push(decode_json(row_str(row, 0)?)?);
             }
             list
         }
@@ -530,28 +554,30 @@ fn materialize_doc_record(
     else {
         return Ok(None);
     };
-    let Some(DocumentContent::Base { version, value }) = revisions.get(base_idx) else {
+
+    let mut iter = revisions.into_iter().skip(base_idx);
+    let Some(DocumentContent::Base {
+        version: mut current_version,
+        value: base_obj,
+    }) = iter.next()
+    else {
         return Err(corrupt_err("invalid base revision index"));
     };
 
-    let mut current = JsonValue::Object(value.clone());
-    let mut current_version = *version;
+    let mut current = JsonValue::Object(base_obj);
     let mut deltas_since_base = 0usize;
 
-    if let Some(tail) = revisions.get(base_idx.saturating_add(1)..) {
-        for content in tail {
-            match content {
-                DocumentContent::Base { version, value } => {
-                    current = JsonValue::Object(value.clone());
-                    current_version = *version;
-                    deltas_since_base = 0;
-                }
-                DocumentContent::Delta { version, ops } => {
-                    current =
-                        apply(Some(current), ops).map_err(|err| corrupt_err(err.to_string()))?;
-                    current_version = *version;
-                    deltas_since_base = deltas_since_base.saturating_add(1);
-                }
+    for content in iter {
+        match content {
+            DocumentContent::Base { version, value } => {
+                current = JsonValue::Object(value);
+                current_version = version;
+                deltas_since_base = 0;
+            }
+            DocumentContent::Delta { version, ops } => {
+                current = apply(Some(current), &ops).map_err(|err| corrupt_err(err.to_string()))?;
+                current_version = version;
+                deltas_since_base = deltas_since_base.saturating_add(1);
             }
         }
     }
@@ -573,7 +599,7 @@ pub(super) fn get_document(
     at: DocumentPoint,
 ) -> Result<Option<StoredDocument>, StorageError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, kind, doc_key, scope_json, created_at, retired_at
              FROM documents WHERE id = ?1",
         )
@@ -604,7 +630,7 @@ pub(super) fn find_document_by_address(
     let mut records = Vec::new();
     if let Some(doc_key) = &address.key {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, kind, doc_key, scope_json, created_at, retired_at
                  FROM documents WHERE kind = ?1 AND scope_key_json = ?2 AND doc_key = ?3 ORDER BY id ASC",
             )
@@ -617,7 +643,7 @@ pub(super) fn find_document_by_address(
         }
     } else {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, kind, doc_key, scope_json, created_at, retired_at
                  FROM documents WHERE kind = ?1 AND scope_key_json = ?2 AND doc_key IS NULL ORDER BY id ASC",
             )
@@ -644,7 +670,7 @@ pub(super) fn query_documents(
     let mut out = Vec::new();
     if let Some(ref kind) = query.kind {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, kind, doc_key, scope_json, created_at, retired_at
                  FROM documents WHERE scope_key_json = ?1 AND kind = ?2 ORDER BY id ASC",
             )
@@ -660,7 +686,7 @@ pub(super) fn query_documents(
         }
     } else {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, kind, doc_key, scope_json, created_at, retired_at
                  FROM documents WHERE scope_key_json = ?1 ORDER BY id ASC",
             )
@@ -679,7 +705,8 @@ pub(super) fn query_documents(
 }
 
 fn max_id(conn: &Connection, sql: &str) -> Result<u64, StorageError> {
-    let raw: i64 = conn.query_row(sql, [], |r| r.get(0)).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(sql).map_err(db_err)?;
+    let raw: i64 = stmt.query_row([], |r| r.get(0)).map_err(db_err)?;
     from_sql_u64(raw)
 }
 

@@ -1,5 +1,11 @@
+use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{EntryId, SubmissionId, TaskId};
+pub use pcode_harness_public::UsageState;
 use pcode_harness_public::{CompactionReason, RunFailureReason};
+use pcode_model::{
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelStreamEvent, ModelUsage,
+    ThinkingBlock,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -45,12 +51,134 @@ impl RunState {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveGenerationMessage {
-    pub model: String,
     #[serde(default)]
-    pub content: String,
+    pub api: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<AssistantContentBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub usage: ModelUsage,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_tool_args: BTreeMap<String, String>,
+}
+
+impl LiveGenerationMessage {
+    #[must_use]
+    pub fn text_content(&self) -> String {
+        let mut out = String::new();
+        for block in &self.blocks {
+            if let Some(text) = block.as_text() {
+                out.push_str(text);
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub fn apply_stream_event(&mut self, event: &ModelStreamEvent) {
+        match event {
+            ModelStreamEvent::TextDelta { delta } => {
+                if let Some(AssistantContentBlock::Text(block)) = self.blocks.last_mut() {
+                    block.text.push_str(delta);
+                } else {
+                    self.blocks.push(AssistantContentBlock::text(delta.clone()));
+                }
+            }
+            ModelStreamEvent::ThinkingDelta { delta } => {
+                if let Some(AssistantContentBlock::Thinking(block)) = self.blocks.last_mut() {
+                    block.thinking.push_str(delta);
+                } else {
+                    self.blocks
+                        .push(AssistantContentBlock::thinking(delta.clone()));
+                }
+            }
+            ModelStreamEvent::ThinkingSignature { signature } => {
+                if let Some(AssistantContentBlock::Thinking(block)) = self
+                    .blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|block| matches!(block, AssistantContentBlock::Thinking(_)))
+                {
+                    block.thinking_signature = Some(signature.clone());
+                } else {
+                    self.blocks
+                        .push(AssistantContentBlock::Thinking(ThinkingBlock {
+                            thinking: String::new(),
+                            thinking_signature: Some(signature.clone()),
+                            redacted: false,
+                        }));
+                }
+            }
+            ModelStreamEvent::ToolCallStart { id, name } => {
+                self.blocks.push(AssistantContentBlock::tool_call(
+                    id.clone(),
+                    name.clone(),
+                    JsonObject::new(),
+                ));
+            }
+            ModelStreamEvent::ToolCallDelta {
+                id,
+                arguments_delta,
+            } => {
+                let entry = self.pending_tool_args.entry(id.clone()).or_default();
+                entry.push_str(arguments_delta);
+                if let Ok(parsed) = serde_json::from_str::<JsonObject>(entry)
+                    && let Some(AssistantContentBlock::ToolCall(call)) =
+                        self.blocks.iter_mut().rev().find(|block| {
+                            matches!(
+                                block,
+                                AssistantContentBlock::ToolCall(call) if call.id == *id
+                            )
+                        })
+                {
+                    call.arguments = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[must_use]
+    pub fn into_aborted_assistant(mut self, error_message: Option<String>) -> AssistantMessage {
+        for block in &mut self.blocks {
+            if let AssistantContentBlock::ToolCall(call) = block
+                && let Some(raw_args) = self.pending_tool_args.remove(&call.id)
+                && !raw_args.trim().is_empty()
+                && call.arguments.is_empty()
+            {
+                match serde_json::from_str::<JsonObject>(&raw_args) {
+                    Ok(parsed) => call.arguments = parsed,
+                    Err(err) => {
+                        call.arguments_error = Some(format!("incomplete tool arguments: {err}"));
+                    }
+                }
+            }
+        }
+        AssistantMessage {
+            api: self.api,
+            provider: self.provider,
+            model: self.model,
+            content: self.blocks,
+            usage: self.usage,
+            stop_reason: AssistantStopReason::Aborted,
+            thinking_level: self.thinking_level,
+            deferred: None,
+            error_message,
+            duration_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +206,8 @@ pub struct ToolSlot {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_entry_id: Option<EntryId>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub dropped_bytes: usize,
@@ -86,7 +216,7 @@ pub struct ToolSlot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<pcode_delta::JsonValue>,
+    pub diagnostics: Vec<JsonValue>,
 }
 
 #[expect(
@@ -137,7 +267,7 @@ pub struct CompactionFailure {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,27 +310,4 @@ impl LiveState {
 pub struct ProviderState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageCounters {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub calls: u64,
-}
-
-impl std::ops::AddAssign for UsageCounters {
-    fn add_assign(&mut self, other: Self) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.calls = self.calls.saturating_add(other.calls);
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageState {
-    #[serde(default)]
-    pub models: BTreeMap<String, UsageCounters>,
 }

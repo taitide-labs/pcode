@@ -1,23 +1,40 @@
+#![deny(clippy::exhaustive_enums)]
+
+mod batch;
 mod error;
 mod park_guard;
 mod traits;
 mod types;
 
+pub use batch::{
+    BatchConversationTarget, ExtensionCommitBatch, ExtensionCommitReceipt, ExtensionSubmitDraft,
+    ExtensionWriteOp, LocalConvRef,
+};
 pub use error::ExtensionError;
 pub use park_guard::CompositeParkGuard;
 pub use pcode_contracts_core::{
-    BoxFuture, ConversationId, DocumentAddress, DocumentScopeKey, EntryId, JoinPolicy, SignalKey,
-    SignalSpec, SignalState, SubmissionId, TaskId, TaskOutcome, TaskOutcomeError, WakeReason,
+    AbortScope, BoxFuture, CancelToken, ContextEdit, ConversationId, Cursor, DocumentAddress,
+    DocumentScopeKey, EntryDraft, EntryHead, EntryId, EntryPageQuery, EntryRecord, JoinPolicy,
+    OnAbortPolicy, Page, ScanOrder, SelectionFilter, SignalKey, SignalSpec, SignalState,
+    SubmissionId, SubmissionNotify, SubmissionStatus, TaskId, TaskOutcome, TaskOutcomeError,
+    TaskRecord, TaskStatus, ToolExecutionMode, WakeReason, WhenBusy, WhenIdle,
+};
+pub use pcode_model::{
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelCost, ModelInfo,
+    ModelMessage, ModelProviderError, ModelRef, ModelRouter, ModelToolDeclaration, ModelUsage,
+    ToolResultContentBlock, UserContentBlock,
 };
 pub use traits::{
     ExtensionBundle, ExtensionHooks, ExtensionTaskHandler, ExtensionTaskRuntime, HookContext,
-    PromptSectionHandler, ToolExecutionContext, ToolHandler,
+    PromptSectionHandler, RunEndContext, ToolExecutionContext, ToolHandler,
 };
 pub use types::{
-    AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeCompactDecision,
-    BeforeCompactInput, BeforeToolDecision, ExtensionMetadata, ExtensionNamespace,
-    ExtensionTaskStep, HarnessReport, HookTaskRequest, NestedToolExecutionResult,
-    NestedToolOutcome, NestedToolRequest, PromptInput, ReplayPolicy, ReportKind, RunEndKind,
-    RunEndSummary, ToolCaller, ToolControl, ToolDescriptor, ToolExecutionOutput, ToolPark,
-    YieldHookDecision,
+    AfterToolDecision, AfterToolInput, AfterToolsDecision, AgentSnapshot, BeforeCompactDecision,
+    BeforeCompactInput, BeforeToolDecision, DiagnosticSeverity, ExtensionMetadata,
+    ExtensionNamespace, ExtensionTaskStep, HarnessReport, HookTaskRequest,
+    NestedToolExecutionResult, NestedToolOutcome, NestedToolRequest, OutputRetain, OutputSkip,
+    OutputWindow, ParentCallRef, PromptInput, ReplayPolicy, ReportKind, RetainedOutput,
+    RunAnswerReason, RunCut, RunEnd, RunSummary, ToolCaller, ToolControl, ToolDescriptor,
+    ToolDiagnostic, ToolExecutionOutput, ToolHookCall, ToolOutputLimits, ToolPark,
+    ToolSubjectOutcome, YieldHookDecision,
 };

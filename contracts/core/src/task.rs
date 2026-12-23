@@ -20,6 +20,10 @@ pub enum ContractError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed six-state durable task lifecycle"
+)]
 pub enum TaskStatus {
     Pending,
     Running,
@@ -38,6 +42,7 @@ pub struct TaskOutcomeError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum TaskOutcome {
     Completed {
         result: JsonValue,
@@ -70,6 +75,10 @@ impl TaskOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed three-way structured concurrency join policy"
+)]
 pub enum JoinPolicy {
     FailFast,
     AllSettled,
@@ -78,6 +87,7 @@ pub enum JoinPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum WakeReason {
     Time,
     Expired,
@@ -278,6 +288,10 @@ impl SignalSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-state persisted signal memo"
+)]
 pub enum SignalMemoEntry {
     Value {
         version: u32,
@@ -341,6 +355,10 @@ impl<'de> Deserialize<'de> for SignalMemoEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-state signal read result"
+)]
 pub enum SignalState {
     Value { value: JsonValue },
     Expired,
@@ -348,6 +366,7 @@ pub enum SignalState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SignalDeliveryResult {
     Delivered,
     Duplicate,

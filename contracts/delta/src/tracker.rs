@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::apply::apply_in_place;
+use crate::apply::apply_append;
 use crate::{DeltaError, JsonValue, NonEmptyPath, Op, PendingOps, PendingTake, diff_revisions};
 
 static NEXT_TRACKER_ID: AtomicU64 = AtomicU64::new(1);
@@ -115,17 +115,13 @@ impl Change<'_> {
         &mut self.draft
     }
 
-    pub fn append_text(&mut self, path: NonEmptyPath, chunk: &str) -> Result<(), DeltaError> {
+    pub fn append_text(&mut self, path: &NonEmptyPath, chunk: &str) -> Result<(), DeltaError> {
         if chunk.is_empty() {
             return Ok(());
         }
-        let op = Op::AppendString {
-            path,
-            text: chunk.to_owned(),
-        };
-        apply_in_place(&mut self.draft, &op)?;
+        apply_append(&mut self.draft, path, chunk)?;
         if !self.dirty_direct {
-            self.fast_ops.push(std::slice::from_ref(&op));
+            self.fast_ops.push_append_text(path, chunk);
         }
         Ok(())
     }

@@ -3,6 +3,7 @@ use pcode_extension::ExtensionError;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum HarnessError {
     #[error("conversation {} is busy", conversation_id.get())]
     ConversationBusy { conversation_id: ConversationId },

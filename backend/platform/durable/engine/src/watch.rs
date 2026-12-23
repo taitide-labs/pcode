@@ -206,6 +206,24 @@ impl CommitObservation {
         }
     }
 
+    pub fn try_next_commit(&mut self) -> Option<Result<CommitPublication, WatchEnd>> {
+        if let Some(end) = &self.ended {
+            return Some(Err(end.clone()));
+        }
+        match self.rx.try_recv() {
+            Ok(CommitEvent::Commit(pub_item)) => Some(Ok(pub_item)),
+            Ok(CommitEvent::End(end)) => {
+                self.ended = Some(end.clone());
+                Some(Err(end))
+            }
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.ended = Some(WatchEnd::Ended);
+                Some(Err(WatchEnd::Ended))
+            }
+        }
+    }
+
     pub fn detach(&mut self) {
         self.rx.close();
         self.ended = Some(WatchEnd::Stopped);

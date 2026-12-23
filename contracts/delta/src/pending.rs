@@ -39,6 +39,49 @@ impl PendingOps {
         }
     }
 
+    pub fn push_append_text(&mut self, path: &NonEmptyPath, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        match &mut self.state {
+            State::Empty => {
+                self.state = State::Batch(vec![Op::AppendString {
+                    path: path.clone(),
+                    text: chunk.to_owned(),
+                }]);
+            }
+            State::Batch(ops) => {
+                if let [
+                    Op::AppendString {
+                        path: prev_path,
+                        text,
+                    },
+                ] = ops.as_mut_slice()
+                    && prev_path == path
+                {
+                    text.push_str(chunk);
+                    return;
+                }
+                let prev = mem::take(ops);
+                let mut folding = Folding {
+                    ops: Vec::with_capacity(prev.len().saturating_add(1)),
+                    leaves: BTreeMap::new(),
+                };
+                if fold_into(&prev, &mut folding) && fold_append_str(path, chunk, &mut folding) {
+                    self.state = State::Folding(folding);
+                } else {
+                    self.state = State::Replace;
+                }
+            }
+            State::Folding(folding) => {
+                if !fold_append_str(path, chunk, folding) {
+                    self.state = State::Replace;
+                }
+            }
+            State::Replace => {}
+        }
+    }
+
     pub fn push(&mut self, ops: &[Op]) {
         if ops.is_empty() {
             return;
@@ -137,48 +180,76 @@ fn fold_into(ops: &[Op], folding: &mut Folding) -> bool {
     true
 }
 
+fn fold_append_str(path: &NonEmptyPath, chunk: &str, folding: &mut Folding) -> bool {
+    if let Some(&slot_idx) = folding.leaves.get(path)
+        && let Some(slot) = folding.ops.get_mut(slot_idx)
+    {
+        match slot {
+            Op::AppendString { text, .. }
+            | Op::Set {
+                value: JsonValue::String(text),
+                ..
+            } => {
+                text.push_str(chunk);
+                return true;
+            }
+            Op::ReplaceRoot(_)
+            | Op::Set { .. }
+            | Op::Delete { .. }
+            | Op::TruncateString { .. }
+            | Op::SpliceArray { .. }
+            | Op::PermuteArray { .. } => {}
+        }
+    }
+    let idx = folding.ops.len();
+    folding.leaves.insert(path.clone(), idx);
+    folding.ops.push(Op::AppendString {
+        path: path.clone(),
+        text: chunk.to_owned(),
+    });
+    folding.ops.len() <= MAX_PENDING_OPS
+}
+
 fn merge_leaf(path: &NonEmptyPath, next: &Op, folding: &mut Folding) -> bool {
     if let Some(&slot_idx) = folding.leaves.get(path)
         && let Some(slot) = folding.ops.get_mut(slot_idx)
-        && let Some(merged) = try_merge_pair(slot, next)
+        && try_merge_in_place(slot, next)
     {
-        *slot = merged;
         return true;
     }
     folding.leaves.insert(path.clone(), folding.ops.len());
     false
 }
 
-fn try_merge_pair(prev: &Op, next: &Op) -> Option<Op> {
+fn try_merge_in_place(prev: &mut Op, next: &Op) -> bool {
     match (prev, next) {
-        (Op::AppendString { path, text: a }, Op::AppendString { text: b, .. }) => {
-            let mut joined = String::with_capacity(a.len().saturating_add(b.len()));
-            joined.push_str(a);
-            joined.push_str(b);
-            Some(Op::AppendString {
-                path: path.clone(),
-                text: joined,
-            })
-        }
-        (
+        (Op::AppendString { text: a, .. }, Op::AppendString { text: b, .. })
+        | (
             Op::Set {
-                path,
                 value: JsonValue::String(a),
+                ..
             },
             Op::AppendString { text: b, .. },
         ) => {
-            let mut joined = String::with_capacity(a.len().saturating_add(b.len()));
-            joined.push_str(a);
-            joined.push_str(b);
-            Some(Op::Set {
-                path: path.clone(),
-                value: JsonValue::String(joined),
-            })
+            a.push_str(b);
+            true
         }
-        (Op::Set { .. } | Op::AppendString { .. }, Op::Set { path, value }) => Some(Op::Set {
-            path: path.clone(),
-            value: value.clone(),
-        }),
-        (_, _) => None,
+        (
+            Op::Set {
+                value: prev_val, ..
+            },
+            Op::Set { value, .. },
+        ) => {
+            *prev_val = value.clone();
+            true
+        }
+        (slot @ Op::AppendString { .. }, Op::Set { path, value }) => {
+            *slot = Op::Set {
+                path: path.clone(),
+                value: value.clone(),
+            };
+            true
+        }
+        (_, _) => false,
     }
 }

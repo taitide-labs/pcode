@@ -9,12 +9,13 @@ use pcode_durable_engine::{
     ConversationId, DocumentAddress, DocumentScopeKey, EntryQuery, EntryRecord, ScanOrder, Storage,
     SubmissionStatus, TaskRecord, TaskStatus, detect_wait_cycle,
 };
-use pcode_harness_adapters::{FakeModelProvider, Harness, SqliteStorage};
+use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_domain::{
-    AssistantStopReason, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, InboxState, LiveState, ModelToolCall,
-    ParsedMessage, ProviderState,
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, DOC_INBOX, DOC_LIVE,
+    DOC_PROVIDER, InboxState, LiveState, ModelMessage, ModelUsage, ParsedMessage, ProviderState,
+    ToolCallBlock, UserContentBlock,
 };
-use pcode_harness_features::{ModelResponse, ModelUsage};
+use pcode_harness_features::ModelResponse;
 use pcode_harness_public::{
     ConversationView, ConversationWindow, HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy,
     WhenIdle,
@@ -22,7 +23,7 @@ use pcode_harness_public::{
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub(crate) use pcode_durable_sqlite::FaultInjectingStorage;
+pub(crate) use pcode_durable_sqlite::{FaultInjectingStorage, SqliteStorage};
 
 pub(crate) struct TestEnv {
     pub harness: Harness,
@@ -38,6 +39,7 @@ impl TestEnv {
         let env = open_sqlite_env(settings);
         let (env, cid) = body(env).await;
         assert_harness_invariants(&env.harness, cid).await;
+        env.harness.close().await.expect("close scenario harness");
     }
 
     pub(crate) async fn run_multi_scenario<Fut>(
@@ -51,6 +53,10 @@ impl TestEnv {
         for cid in cids {
             assert_harness_invariants(&env.harness, cid).await;
         }
+        env.harness
+            .close()
+            .await
+            .expect("close multi-scenario harness");
     }
 }
 
@@ -78,27 +84,48 @@ fn open_sqlite_env(settings: HarnessSettings) -> TestEnv {
 
 pub(crate) fn text_response(content: &str) -> ModelResponse {
     ModelResponse {
-        content: content.to_owned(),
-        tool_calls: Vec::new(),
-        stop_reason: AssistantStopReason::Stop,
-        usage: ModelUsage {
-            input_tokens: 12,
-            output_tokens: 6,
+        message: AssistantMessage {
+            api: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            content: vec![AssistantContentBlock::text(content)],
+            usage: ModelUsage {
+                input_tokens: 12,
+                output_tokens: 6,
+                total_tokens: 18,
+                ..ModelUsage::default()
+            },
+            stop_reason: AssistantStopReason::Stop,
+            thinking_level: None,
+            deferred: None,
+            error_message: None,
+            duration_ms: None,
         },
-        deferred_handle: None,
     }
 }
 
-pub(crate) fn tool_response(calls: Vec<ModelToolCall>) -> ModelResponse {
+pub(crate) fn tool_response(calls: Vec<ToolCallBlock>) -> ModelResponse {
     ModelResponse {
-        content: String::new(),
-        tool_calls: calls,
-        stop_reason: AssistantStopReason::ToolUse,
-        usage: ModelUsage {
-            input_tokens: 15,
-            output_tokens: 8,
+        message: AssistantMessage {
+            api: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            content: calls
+                .into_iter()
+                .map(AssistantContentBlock::ToolCall)
+                .collect(),
+            usage: ModelUsage {
+                input_tokens: 15,
+                output_tokens: 8,
+                total_tokens: 23,
+                ..ModelUsage::default()
+            },
+            stop_reason: AssistantStopReason::ToolUse,
+            thinking_level: None,
+            deferred: None,
+            error_message: None,
+            duration_ms: None,
         },
-        deferred_handle: None,
     }
 }
 
@@ -109,7 +136,7 @@ pub(crate) fn input_draft(
     on_abort: OnAbortPolicy,
 ) -> SubmitDraft {
     SubmitDraft::Input {
-        content: content.to_owned(),
+        content: vec![UserContentBlock::text(content)],
         request_id: request_id.map(str::to_owned),
         when_busy,
         when_idle: WhenIdle::Start,
@@ -117,6 +144,20 @@ pub(crate) fn input_draft(
         entry_kind: None,
         entry_data: None,
         notify: None,
+    }
+}
+
+pub(crate) fn message_text(raw: &JsonValue) -> String {
+    match ModelMessage::from_json(raw) {
+        Ok(ModelMessage::User(u)) => u.text_content(),
+        Ok(ModelMessage::Assistant(a)) => a.text_content(),
+        Ok(ModelMessage::ToolResult(t)) => t.text_content(),
+        Ok(ModelMessage::System(s)) => s.content,
+        Ok(_) | Err(_) => raw
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned(),
     }
 }
 
@@ -244,9 +285,14 @@ async fn assert_derived_context_integrity(harness: &Harness, cid: ConversationId
     for msg in &ctx.messages {
         match ParsedMessage::parse(msg) {
             ParsedMessage::Assistant {
+                has_model,
                 stop_reason,
                 tool_calls,
             } => {
+                assert!(
+                    has_model,
+                    "assistant message without model identity leaked into derived context"
+                );
                 if let Some(reason) = stop_reason {
                     assert!(
                         !reason.is_excluded_from_context(),
@@ -282,11 +328,11 @@ pub(crate) async fn assert_harness_invariants(harness: &Harness, cid: Conversati
 }
 
 pub(crate) fn single_tool_turn(call_id: &str, name: &str, args: &JsonValue) -> ModelResponse {
-    tool_response(vec![ModelToolCall {
-        id: call_id.to_owned(),
-        name: name.to_owned(),
-        arguments: args.as_object().cloned().unwrap_or_default(),
-    }])
+    tool_response(vec![ToolCallBlock::new(
+        call_id,
+        name,
+        args.as_object().cloned().unwrap_or_default(),
+    )])
 }
 
 pub(crate) async fn all_tasks(harness: &Harness) -> Vec<TaskRecord> {

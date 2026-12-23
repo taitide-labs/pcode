@@ -38,13 +38,14 @@ pub(super) fn commit_batches(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_err)?;
 
-    let last_seq_raw: i64 = tx
-        .query_row("SELECT value FROM meta WHERE key = 'last_seq'", [], |r| {
-            r.get(0)
-        })
-        .map_err(db_err)?;
+    let last_seq_raw: i64 = {
+        let mut stmt = tx
+            .prepare_cached("SELECT value FROM meta WHERE key = 'last_seq'")
+            .map_err(db_err)?;
+        stmt.query_row([], |r| r.get(0)).map_err(db_err)?
+    };
     let mut last_seq = from_sql_u64(last_seq_raw)?;
-    let mut receipts = Vec::new();
+    let mut receipts = Vec::with_capacity(batches.len());
     let mut refusal = None;
 
     for (idx, batch) in batches.iter().enumerate() {
@@ -66,11 +67,13 @@ pub(super) fn commit_batches(
         };
 
         let sp = tx.savepoint().map_err(db_err)?;
-        sp.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'last_seq'",
-            params![to_sql_i64(next_raw)?],
-        )
-        .map_err(db_err)?;
+        {
+            let mut stmt = sp
+                .prepare_cached("UPDATE meta SET value = ?1 WHERE key = 'last_seq'")
+                .map_err(db_err)?;
+            stmt.execute(params![to_sql_i64(next_raw)?])
+                .map_err(db_err)?;
+        }
 
         let mut batch_refusal = None;
         for write in batch {
@@ -99,8 +102,9 @@ pub(super) fn commit_batches(
 }
 
 fn row_exists(sp: &Savepoint<'_>, sql: &str, id: u64) -> Result<bool, WriteFailure> {
-    let exists: Option<i64> = sp
-        .query_row(sql, params![to_sql_i64(id)?], |r| r.get(0))
+    let mut stmt = sp.prepare_cached(sql).map_err(db_err)?;
+    let exists: Option<i64> = stmt
+        .query_row(params![to_sql_i64(id)?], |r| r.get(0))
         .optional()
         .map_err(db_err)?;
     Ok(exists.is_some())
@@ -150,17 +154,19 @@ fn apply_conversation(sp: &Savepoint<'_>, value: &ConversationRecord) -> Result<
         .map(|o| to_sql_i64(o.task_id.get()))
         .transpose()?;
 
-    sp.execute(
-        "INSERT INTO conversations (id, parent_conv_id, parent_at, owner_conv_id, owner_task_id)
+    let mut stmt = sp
+        .prepare_cached(
+            "INSERT INTO conversations (id, parent_conv_id, parent_at, owner_conv_id, owner_task_id)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            to_sql_i64(value.id.get())?,
-            parent_conv,
-            parent_at,
-            owner_conv,
-            owner_task,
-        ],
-    )
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        to_sql_i64(value.id.get())?,
+        parent_conv,
+        parent_at,
+        owner_conv,
+        owner_task,
+    ])
     .map_err(db_err)?;
     Ok(())
 }
@@ -185,24 +191,31 @@ fn apply_entry(sp: &Savepoint<'_>, seq: Seq, value: &EntryRecord) -> Result<(), 
     let model_json = value.model.as_ref().map(encode_json).transpose()?;
     let data_json = value.data.as_ref().map(encode_json).transpose()?;
     let head = value.head.map(|h| to_sql_i64(h.get())).transpose()?;
-    let edits_json = encode_json(&value.edits)?;
+    let edits_owned = if value.edits.is_empty() {
+        None
+    } else {
+        Some(encode_json(&value.edits)?)
+    };
+    let edits_json = edits_owned.as_deref().unwrap_or("[]");
     let by_task = value.by_task_id.map(|t| to_sql_i64(t.get())).transpose()?;
 
-    sp.execute(
-        "INSERT INTO entries (id, seq, conversation_id, kind, model_json, data_json, head, edits_json, by_task_id)
+    let mut stmt = sp
+        .prepare_cached(
+            "INSERT INTO entries (id, seq, conversation_id, kind, model_json, data_json, head, edits_json, by_task_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            to_sql_i64(value.id.get())?,
-            to_sql_i64(seq.get())?,
-            to_sql_i64(value.conversation_id.get())?,
-            value.kind,
-            model_json,
-            data_json,
-            head,
-            edits_json,
-            by_task,
-        ],
-    )
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        to_sql_i64(value.id.get())?,
+        to_sql_i64(seq.get())?,
+        to_sql_i64(value.conversation_id.get())?,
+        value.kind,
+        model_json,
+        data_json,
+        head,
+        edits_json,
+        by_task,
+    ])
     .map_err(db_err)?;
     Ok(())
 }
@@ -218,36 +231,42 @@ fn apply_task(sp: &Savepoint<'_>, value: &TaskRecord) -> Result<(), WriteFailure
     let started_at = value.started_at.map(to_sql_i64).transpose()?;
     let ended_at = value.ended_at.map(to_sql_i64).transpose()?;
 
-    sp.execute(
-        "INSERT OR REPLACE INTO tasks (
+    let mut stmt = sp
+        .prepare_cached(
+            "INSERT OR REPLACE INTO tasks (
             id, conversation_id, kind, version, input_json, status, state_data_json,
             owner_task_id, background, abort_requested, restarts, started_at, ended_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            to_sql_i64(value.id.get())?,
-            to_sql_i64(value.conversation_id.get())?,
-            value.kind,
-            i64::from(value.version),
-            input_json,
-            status_json,
-            state_data_json,
-            owner_task,
-            i64::from(value.background),
-            i64::from(value.abort_requested),
-            i64::from(value.restarts),
-            started_at,
-            ended_at,
-        ],
-    )
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        to_sql_i64(value.id.get())?,
+        to_sql_i64(value.conversation_id.get())?,
+        value.kind,
+        i64::from(value.version),
+        input_json,
+        status_json,
+        state_data_json,
+        owner_task,
+        i64::from(value.background),
+        i64::from(value.abort_requested),
+        i64::from(value.restarts),
+        started_at,
+        ended_at,
+    ])
     .map_err(db_err)?;
     Ok(())
 }
 
 fn apply_submission(sp: &Savepoint<'_>, value: &SubmissionRecord) -> Result<(), WriteFailure> {
     if let Some(ref req_id) = value.request_id {
-        let existing: Option<i64> = sp
-            .query_row(
+        let mut stmt = sp
+            .prepare_cached(
                 "SELECT id FROM submissions WHERE conversation_id = ?1 AND request_id = ?2",
+            )
+            .map_err(db_err)?;
+        let existing: Option<i64> = stmt
+            .query_row(
                 params![to_sql_i64(value.conversation_id.get())?, req_id],
                 |r| r.get(0),
             )
@@ -266,18 +285,20 @@ fn apply_submission(sp: &Savepoint<'_>, value: &SubmissionRecord) -> Result<(), 
     }
     let status_json = encode_json(&value.status)?;
     let data_json = encode_json(&value.data)?;
-    sp.execute(
-        "INSERT OR REPLACE INTO submissions (id, conversation_id, request_id, kind, status, data_json)
+    let mut stmt = sp
+        .prepare_cached(
+            "INSERT OR REPLACE INTO submissions (id, conversation_id, request_id, kind, status, data_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            to_sql_i64(value.id.get())?,
-            to_sql_i64(value.conversation_id.get())?,
-            value.request_id,
-            value.kind,
-            status_json,
-            data_json,
-        ],
-    )
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        to_sql_i64(value.id.get())?,
+        to_sql_i64(value.conversation_id.get())?,
+        value.request_id,
+        value.kind,
+        status_json,
+        data_json,
+    ])
     .map_err(db_err)?;
     Ok(())
 }
@@ -287,25 +308,26 @@ fn live_doc_exists_at_addr(
     record: &DocumentCreate,
 ) -> Result<bool, WriteFailure> {
     let scope_key_json = encode_json(&record.scope.key())?;
-    let exists: Option<i64> = match &record.key {
-        Some(doc_key) => sp
-            .query_row(
+    let exists: Option<i64> = if let Some(doc_key) = &record.key {
+        let mut stmt = sp
+            .prepare_cached(
                 "SELECT 1 FROM documents
                  WHERE kind = ?1 AND scope_key_json = ?2 AND doc_key = ?3 AND retired_at IS NULL",
-                params![record.kind, scope_key_json, doc_key],
-                |r| r.get(0),
             )
+            .map_err(db_err)?;
+        stmt.query_row(params![record.kind, scope_key_json, doc_key], |r| r.get(0))
             .optional()
-            .map_err(db_err)?,
-        None => sp
-            .query_row(
+            .map_err(db_err)?
+    } else {
+        let mut stmt = sp
+            .prepare_cached(
                 "SELECT 1 FROM documents
                  WHERE kind = ?1 AND scope_key_json = ?2 AND doc_key IS NULL AND retired_at IS NULL",
-                params![record.kind, scope_key_json],
-                |r| r.get(0),
             )
+            .map_err(db_err)?;
+        stmt.query_row(params![record.kind, scope_key_json], |r| r.get(0))
             .optional()
-            .map_err(db_err)?,
+            .map_err(db_err)?
     };
     Ok(exists.is_some())
 }
@@ -337,25 +359,33 @@ fn apply_doc_create(
     let id_sql = to_sql_i64(record.id.get())?;
     let seq_sql = to_sql_i64(seq.get())?;
 
-    sp.execute(
-        "INSERT INTO documents (id, kind, doc_key, scope_json, scope_key_json, created_at, retired_at)
+    {
+        let mut stmt = sp
+            .prepare_cached(
+                "INSERT INTO documents (id, kind, doc_key, scope_json, scope_key_json, created_at, retired_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-        params![
+            )
+            .map_err(db_err)?;
+        stmt.execute(params![
             id_sql,
             record.kind,
             record.key,
             scope_json,
             scope_key_json,
             seq_sql,
-        ],
-    )
-    .map_err(db_err)?;
-    sp.execute(
-        "INSERT INTO document_revisions (doc_id, rev_idx, seq, is_base, content_json)
+        ])
+        .map_err(db_err)?;
+    }
+    {
+        let mut stmt = sp
+            .prepare_cached(
+                "INSERT INTO document_revisions (doc_id, rev_idx, seq, is_base, content_json)
          VALUES (?1, 0, ?2, 1, ?3)",
-        params![id_sql, seq_sql, content_json],
-    )
-    .map_err(db_err)?;
+            )
+            .map_err(db_err)?;
+        stmt.execute(params![id_sql, seq_sql, content_json])
+            .map_err(db_err)?;
+    }
     Ok(())
 }
 
@@ -414,54 +444,61 @@ fn apply_doc_change(
         DocumentScope::Conversation { policy, .. } if policy.is_rewindable()
     );
     if !keep_history && matches!(content, DocumentContent::Base { .. }) {
-        sp.execute(
-            "DELETE FROM document_revisions WHERE doc_id = ?1",
-            params![id_sql],
-        )
-        .map_err(db_err)?;
+        let mut stmt = sp
+            .prepare_cached("DELETE FROM document_revisions WHERE doc_id = ?1")
+            .map_err(db_err)?;
+        stmt.execute(params![id_sql]).map_err(db_err)?;
     }
-    let next_rev: i64 = sp
-        .query_row(
-            "SELECT COALESCE(MAX(rev_idx) + 1, 0) FROM document_revisions WHERE doc_id = ?1",
-            params![id_sql],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
+    let next_rev: i64 = {
+        let mut stmt = sp
+            .prepare_cached(
+                "SELECT COALESCE(MAX(rev_idx) + 1, 0) FROM document_revisions WHERE doc_id = ?1",
+            )
+            .map_err(db_err)?;
+        stmt.query_row(params![id_sql], |r| r.get(0))
+            .map_err(db_err)?
+    };
     let is_base: i64 = i64::from(matches!(content, DocumentContent::Base { .. }));
-    sp.execute(
-        "INSERT INTO document_revisions (doc_id, rev_idx, seq, is_base, content_json)
+    {
+        let mut stmt = sp
+            .prepare_cached(
+                "INSERT INTO document_revisions (doc_id, rev_idx, seq, is_base, content_json)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
+            )
+            .map_err(db_err)?;
+        stmt.execute(params![
             id_sql,
             next_rev,
             to_sql_i64(seq.get())?,
             is_base,
             encode_json(content)?
-        ],
-    )
-    .map_err(db_err)?;
+        ])
+        .map_err(db_err)?;
+    }
     Ok(())
 }
 
 fn apply_doc_retire(sp: &Savepoint<'_>, seq: Seq, id: DocumentId) -> Result<(), WriteFailure> {
-    let retired: Option<Option<i64>> = sp
-        .query_row(
-            "SELECT retired_at FROM documents WHERE id = ?1",
-            params![to_sql_i64(id.get())?],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err)?;
+    let retired: Option<Option<i64>> = {
+        let mut stmt = sp
+            .prepare_cached("SELECT retired_at FROM documents WHERE id = ?1")
+            .map_err(db_err)?;
+        stmt.query_row(params![to_sql_i64(id.get())?], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?
+    };
     match retired {
         None => return Err(StorageRefusal::DocumentNotFound { id }.into()),
         Some(Some(_)) => return Err(StorageRefusal::DocumentRetired { id }.into()),
         Some(None) => {}
     }
-    sp.execute(
-        "UPDATE documents SET retired_at = ?1 WHERE id = ?2",
-        params![to_sql_i64(seq.get())?, to_sql_i64(id.get())?],
-    )
-    .map_err(db_err)?;
+    {
+        let mut stmt = sp
+            .prepare_cached("UPDATE documents SET retired_at = ?1 WHERE id = ?2")
+            .map_err(db_err)?;
+        stmt.execute(params![to_sql_i64(seq.get())?, to_sql_i64(id.get())?])
+            .map_err(db_err)?;
+    }
     Ok(())
 }
 

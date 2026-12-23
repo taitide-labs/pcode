@@ -13,6 +13,7 @@ pcode-delta.workspace = true
 pcode-durable-core.workspace = true
 pcode-extension.workspace = true
 pcode-harness-public.workspace = true
+pcode-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

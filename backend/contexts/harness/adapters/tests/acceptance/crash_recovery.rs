@@ -1,17 +1,93 @@
 use crate::support::{
-    FaultInjectingStorage, TestEnv, assert_harness_invariants, input_draft, open_in_memory_sqlite,
-    read_live_state, text_response,
+    FaultInjectingStorage, SqliteStorage, TestEnv, assert_harness_invariants, input_draft,
+    message_text, open_in_memory_sqlite, read_live_state, text_response,
 };
 use pcode_backend_core::{Clock, SimClock};
 use pcode_durable_engine::{
     CommitOptions, ConversationOwnership, Storage, SubmissionStatus, TaskCreateOptions,
-    TaskOwnership,
+    TaskOutcome, TaskOwnership, WakeReason,
 };
-use pcode_harness_adapters::SqliteStorage;
+use pcode_extension::{
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, ExtensionTaskHandler,
+    ExtensionTaskRuntime, ExtensionTaskStep,
+};
 use pcode_harness_adapters::{FakeModelProvider, Harness, ModelProvider};
-use pcode_harness_public::{HarnessSettings, OnAbortPolicy, WhenBusy};
+use pcode_harness_public::{CompactionSettings, HarnessSettings, OnAbortPolicy, WhenBusy};
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct EphemeralTask {
+    aborted: Arc<AtomicBool>,
+}
+
+impl ExtensionTaskHandler for EphemeralTask {
+    fn kind(&self) -> &'static str {
+        "ext.ephemeral"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn initial_checkpoint(
+        &self,
+        _input: &pcode_delta::JsonValue,
+    ) -> Result<pcode_delta::JsonValue, ExtensionError> {
+        Ok(json!({ "phase": "wait" }))
+    }
+
+    fn run_phase<'a>(
+        &'a self,
+        _input: &'a pcode_delta::JsonValue,
+        checkpoint: &'a pcode_delta::JsonValue,
+        _wake: Option<&'a WakeReason>,
+        _runtime: &'a dyn ExtensionTaskRuntime,
+    ) -> BoxFuture<'a, Result<ExtensionTaskStep, ExtensionError>> {
+        let cp = checkpoint.clone();
+        Box::pin(async move {
+            Ok(ExtensionTaskStep::Sleeping {
+                checkpoint: cp,
+                until: Some(u64::MAX / 2),
+                signals: Vec::new(),
+            })
+        })
+    }
+
+    fn run_abort<'a>(
+        &'a self,
+        _input: &'a pcode_delta::JsonValue,
+        _checkpoint: &'a pcode_delta::JsonValue,
+        _runtime: &'a dyn ExtensionTaskRuntime,
+    ) -> BoxFuture<'a, Result<TaskOutcome, ExtensionError>> {
+        self.aborted.store(true, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(TaskOutcome::Aborted {
+                reason: Some("abandoned_on_restart".to_owned()),
+                result: None,
+            })
+        })
+    }
+}
+
+struct EphemeralExt {
+    aborted: Arc<AtomicBool>,
+}
+
+impl ExtensionBundle for EphemeralExt {
+    fn metadata(&self) -> ExtensionMetadata {
+        ExtensionMetadata {
+            name: "ext.ephemeral-bundle".to_owned(),
+            version: 1,
+        }
+    }
+
+    fn tasks(&self) -> Vec<Arc<dyn ExtensionTaskHandler>> {
+        vec![Arc::new(EphemeralTask {
+            aborted: Arc::clone(&self.aborted),
+        })]
+    }
+}
 
 #[tokio::test]
 async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
@@ -71,23 +147,33 @@ async fn concurrent_submit_during_model_request_is_never_lost_on_settle() {
             .ok()
             .and_then(|g| *g)
             .expect("concurrent submission recorded");
-        assert_eq!(env.provider.recorded_requests().len(), 2);
-        assert!(matches!(
-            env.harness
-                .session()
-                .get_submission(s1.submission_id)
-                .await
-                .expect("get s1"),
-            Some(ref r) if r.status == SubmissionStatus::Done
-        ));
-        assert!(matches!(
-            env.harness
-                .session()
-                .get_submission(s2_id)
-                .await
-                .expect("get s2"),
-            Some(ref r) if r.status == SubmissionStatus::Done
-        ));
+        assert_eq!(
+            env.provider.recorded_requests().len(),
+            2,
+            "both initial and concurrent follow-up requests must execute"
+        );
+        assert!(
+            matches!(
+                env.harness
+                    .session()
+                    .get_submission(s1.submission_id)
+                    .await
+                    .expect("get s1"),
+                Some(ref r) if r.status == SubmissionStatus::Done
+            ),
+            "s1 must settle Done"
+        );
+        assert!(
+            matches!(
+                env.harness
+                    .session()
+                    .get_submission(s2_id)
+                    .await
+                    .expect("get s2"),
+                Some(ref r) if r.status == SubmissionStatus::Done
+            ),
+            "s2 must settle Done"
+        );
         (env, cid)
     })
     .await;
@@ -139,7 +225,10 @@ async fn storage_commit_refusal_poisons_session_and_reopen_recovers_active_run()
 
     let err = harness.run_until_idle().await;
     assert!(err.is_err(), "refused commit must poison the session");
-    assert!(harness.session().is_failed());
+    assert!(
+        harness.session().is_failed(),
+        "session must enter failed state"
+    );
     let after_poison = harness
         .submit(
             cid,
@@ -151,12 +240,15 @@ async fn storage_commit_refusal_poisons_session_and_reopen_recovers_active_run()
             ),
         )
         .await;
-    assert!(matches!(
-        after_poison,
-        Err(pcode_harness_domain::HarnessError::Session(
-            pcode_durable_engine::SessionError::SessionFailed
-        ))
-    ));
+    assert!(
+        matches!(
+            after_poison,
+            Err(pcode_harness_domain::HarnessError::Session(
+                pcode_durable_engine::SessionError::SessionFailed
+            ))
+        ),
+        "writes after poison must return SessionFailed"
+    );
 
     let recovered_provider = Arc::new(FakeModelProvider::new());
     recovered_provider.push_response(Ok(text_response("recovered answer")));
@@ -168,18 +260,25 @@ async fn storage_commit_refusal_poisons_session_and_reopen_recovers_active_run()
         .await
         .expect("complete recovered run");
 
-    assert!(matches!(
-        reopened
-            .session()
-            .get_submission(sub.submission_id)
-            .await
-            .expect("get sub"),
-        Some(ref r) if r.status == SubmissionStatus::Done
-    ));
+    assert!(
+        matches!(
+            reopened
+                .session()
+                .get_submission(sub.submission_id)
+                .await
+                .expect("get sub"),
+            Some(ref r) if r.status == SubmissionStatus::Done
+        ),
+        "submission must settle Done after recovery"
+    );
     let live = read_live_state(&reopened, cid).await;
-    assert!(live.run.is_none());
-    assert!(live.run_failure.is_none());
+    assert!(live.run.is_none(), "live.run must clear after recovery");
+    assert!(
+        live.run_failure.is_none(),
+        "live.run_failure must remain empty after recovery"
+    );
     assert_harness_invariants(&reopened, cid).await;
+    reopened.close().await.expect("close reopened");
 }
 
 #[tokio::test]
@@ -248,13 +347,26 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
         let provider = Arc::new(FakeModelProvider::new());
         let harness =
             Harness::open(storage, clock, provider, HarnessSettings::default()).expect("reopen");
+        let ephemeral_aborted = Arc::new(AtomicBool::new(false));
+        harness
+            .register_extension(Arc::new(EphemeralExt {
+                aborted: Arc::clone(&ephemeral_aborted),
+            }))
+            .expect("register ephemeral task handler");
         harness.reconcile_on_open().await.expect("reconcile");
         harness.run_until_idle().await.expect("run after reopen");
+        assert!(
+            ephemeral_aborted.load(Ordering::SeqCst),
+            "ephemeral task abort handler must run after restart"
+        );
 
         let ctx = harness.context(cid, None).await.expect("derive context");
-        assert!(ctx.messages.iter().any(|m| {
-            m.get("content").and_then(pcode_delta::JsonValue::as_str) == Some("persisted reply")
-        }));
+        assert!(
+            ctx.messages
+                .iter()
+                .any(|m| message_text(m) == "persisted reply"),
+            "persisted reply must survive sqlite restart"
+        );
 
         let ephemeral = harness
             .session()
@@ -262,9 +374,17 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
             .await
             .expect("get ephemeral")
             .expect("ephemeral record present");
-        assert!(ephemeral.abort_requested);
-        assert_eq!(ephemeral.status, pcode_durable_engine::TaskStatus::Terminal);
+        assert!(
+            ephemeral.abort_requested,
+            "ephemeral task must be marked abort_requested on restart"
+        );
+        assert_eq!(
+            ephemeral.status,
+            pcode_durable_engine::TaskStatus::Terminal,
+            "ephemeral task must settle Terminal"
+        );
         assert_harness_invariants(&harness, cid).await;
+        harness.close().await.expect("close reopened harness");
     }
 
     let _cleanup = std::fs::remove_file(&db_path);
@@ -349,18 +469,22 @@ async fn fatal_storage_error_poisons_harness_and_reopen_recovers_cleanly() {
         .expect("submit on reopened harness");
     reopened.run_until_idle().await.expect("run after reopen");
     let ctx = reopened.context(cid, None).await.expect("derive context");
-    assert!(ctx.messages.iter().any(|m| {
-        m.get("content").and_then(pcode_delta::JsonValue::as_str)
-            == Some("recovered after fatal error")
-    }));
+    assert!(
+        ctx.messages
+            .iter()
+            .any(|m| message_text(m) == "recovered after fatal error"),
+        "reopened harness must complete new turns cleanly"
+    );
     assert_harness_invariants(&reopened, cid).await;
+    reopened.close().await.expect("close reopened");
 }
 
 fn compaction_crash_settings() -> HarnessSettings {
     HarnessSettings {
-        compaction: pcode_harness_public::CompactionSettings {
+        compaction: CompactionSettings {
             keep_recent_tokens: 20,
             threshold_tokens: None,
+            ..CompactionSettings::default()
         },
         ..HarnessSettings::default()
     }
@@ -428,7 +552,7 @@ async fn run_compaction_crash_at(
     h2.reconcile_on_open().await?;
     let outcome = h2.wait_for_task(comp_tid).await?;
     assert!(
-        matches!(outcome, pcode_durable_engine::TaskOutcome::Completed { .. }),
+        matches!(outcome, TaskOutcome::Completed { .. }),
         "compaction must converge to Completed after crash at offset {crash_offset}, got {outcome:?}"
     );
     let live = read_live_state(&h2, cid).await;
@@ -437,6 +561,7 @@ async fn run_compaction_crash_at(
         "live.compactions must be empty after crash recovery at offset {crash_offset}"
     );
     assert_harness_invariants(&h2, cid).await;
+    h2.close().await?;
     Ok(())
 }
 
@@ -466,6 +591,7 @@ async fn crash_after_every_commit_preserves_invariants_across_compaction_workflo
             .await
             .expect("compact");
         drop(h.wait_for_task(tid).await.expect("finish baseline"));
+        h.close().await.expect("close baseline");
         baseline_fault.total_commits().saturating_sub(before)
     };
     assert!(
@@ -540,6 +666,7 @@ async fn run_generation_retry_crash_at(
         "retryable generation must converge to Done after crash at offset {crash_offset}, got {rec:?}"
     );
     assert_harness_invariants(&h2, cid).await;
+    h2.close().await?;
     Ok(())
 }
 

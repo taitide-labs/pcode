@@ -1,9 +1,34 @@
 use pcode_contracts_core::{
-    ContractError, SignalKey, SignalSpec, TaskBlockedReason, TaskOutcome, TaskOutcomeError,
-    signal_memo_key,
+    AbortScope, BoxFuture, CancelSignal, CancelToken, ContextEdit, ContractError, ConversationId,
+    Cursor, EntryDraft, EntryHead, EntryId, EntryPageQuery, EntryRecord, OnAbortPolicy, Page,
+    ScanOrder, SelectionFilter, SignalKey, SignalSpec, SubmissionNotify, SubmissionStatus,
+    TaskBlockedReason, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus,
+    ToolExecutionMode, WhenBusy, WhenIdle, signal_memo_key,
 };
 use pcode_delta::{JsonObject, JsonValue};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+struct FlagSignal {
+    cancelled: AtomicBool,
+}
+
+impl CancelSignal for FlagSignal {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancelled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            if !self.is_cancelled() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+}
 
 fn approved_object(value: bool) -> JsonValue {
     let mut obj = JsonObject::new();
@@ -174,4 +199,143 @@ fn id_checked_next_returns_none_at_u64_max() {
     let one = pcode_contracts_core::Seq::new(1).expect("seq 1");
     assert_eq!(one.checked_next(), pcode_contracts_core::Seq::new(2));
     assert_eq!(one.to_string(), "1");
+}
+
+#[test]
+fn cancel_token_is_send_sync_and_propagates_signal_state() {
+    assert_send_sync::<CancelToken>();
+
+    let never = CancelToken::never();
+    assert!(!never.is_cancelled());
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut never_fut = never.cancelled();
+    assert_eq!(never_fut.as_mut().poll(&mut cx), Poll::Pending);
+
+    let flag = Arc::new(FlagSignal {
+        cancelled: AtomicBool::new(false),
+    });
+    let cloned = Arc::clone(&flag);
+    let signal: Arc<dyn CancelSignal> = cloned;
+    let token = CancelToken::from_signal(signal);
+    assert!(!token.is_cancelled());
+
+    flag.cancelled.store(true, Ordering::Release);
+    assert!(token.is_cancelled());
+    let mut ready_fut = token.cancelled();
+    assert_eq!(ready_fut.as_mut().poll(&mut cx), Poll::Ready(()));
+}
+
+#[test]
+fn selection_filter_serializes_as_array_or_patch_object() {
+    let exact = SelectionFilter::exact(vec!["bash".to_owned(), "read".to_owned()]);
+    let exact_json = serde_json::to_string(&exact).expect("serialize exact filter");
+    assert_eq!(exact_json, r#"["bash","read"]"#);
+    assert_eq!(
+        serde_json::from_str::<SelectionFilter>(&exact_json).expect("deserialize exact"),
+        exact
+    );
+
+    let patch = SelectionFilter::patch(vec!["search".to_owned()], vec!["write".to_owned()]);
+    let patch_json = serde_json::to_string(&patch).expect("serialize patch filter");
+    assert_eq!(patch_json, r#"{"add":["search"],"remove":["write"]}"#);
+    assert_eq!(
+        serde_json::from_str::<SelectionFilter>(&patch_json).expect("deserialize patch"),
+        patch
+    );
+}
+
+#[test]
+fn sunk_record_and_policy_dtos_roundtrip_cleanly() {
+    let entry_id = EntryId::new(10).expect("entry id");
+    let conv_id = ConversationId::new(1).expect("conv id");
+    let task_id = TaskId::new(2).expect("task id");
+
+    let record = EntryRecord {
+        id: entry_id,
+        conversation_id: conv_id,
+        kind: "custom.note".to_owned(),
+        model: None,
+        data: Some(JsonValue::String("hello".to_owned())),
+        head: Some(entry_id),
+        edits: vec![ContextEdit::Omit { target: entry_id }],
+        by_task_id: Some(task_id),
+    };
+    let page = Page {
+        items: vec![record],
+        next: Some(Cursor(10)),
+    };
+    let page_json = serde_json::to_string(&page).expect("serialize page");
+    assert_eq!(
+        serde_json::from_str::<Page<EntryRecord>>(&page_json).expect("deserialize page"),
+        page
+    );
+
+    let draft = EntryDraft {
+        kind: "custom.note".to_owned(),
+        model: None,
+        data: None,
+        head: Some(EntryHead::SelfEntry),
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    let draft_json = serde_json::to_string(&draft).expect("serialize draft");
+    assert_eq!(
+        serde_json::from_str::<EntryDraft>(&draft_json).expect("deserialize draft"),
+        draft
+    );
+
+    let task = TaskRecord {
+        id: task_id,
+        conversation_id: conv_id,
+        kind: "ext.job".to_owned(),
+        version: 1,
+        input: JsonValue::Null,
+        status: TaskStatus::Pending,
+        state_data: JsonValue::Null,
+        owner_task_id: None,
+        background: false,
+        abort_requested: false,
+        restarts: 0,
+        started_at: None,
+        ended_at: None,
+    };
+    let task_json = serde_json::to_string(&task).expect("serialize task");
+    assert_eq!(
+        serde_json::from_str::<TaskRecord>(&task_json).expect("deserialize task"),
+        task
+    );
+
+    let query = EntryPageQuery {
+        min_entry_id: Some(entry_id),
+        max_entry_id: None,
+        order: ScanOrder::Descending,
+        limit: 25,
+        cursor: Some(Cursor(9)),
+    };
+    let query_json = serde_json::to_string(&query).expect("serialize query");
+    assert_eq!(
+        serde_json::from_str::<EntryPageQuery>(&query_json).expect("deserialize query"),
+        query
+    );
+
+    let notify = SubmissionNotify {
+        task_id,
+        key: "sub-1".to_owned(),
+    };
+    assert_eq!(
+        serde_json::from_str::<SubmissionNotify>(
+            &serde_json::to_string(&notify).expect("serialize notify")
+        )
+        .expect("deserialize notify"),
+        notify
+    );
+
+    assert_eq!(SubmissionStatus::Queued, SubmissionStatus::Queued);
+    assert_eq!(AbortScope::default(), AbortScope::ForegroundOnly);
+    assert_eq!(ToolExecutionMode::default(), ToolExecutionMode::Parallel);
+    assert_eq!(WhenBusy::default(), WhenBusy::Steer);
+    assert_eq!(WhenIdle::default(), WhenIdle::Start);
+    assert_eq!(OnAbortPolicy::default(), OnAbortPolicy::Withdraw);
 }

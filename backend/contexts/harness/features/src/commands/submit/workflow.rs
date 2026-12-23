@@ -10,7 +10,8 @@ use pcode_harness_public::{HarnessSettings, InboxItem};
 use std::collections::BTreeMap;
 
 use crate::shared::doc_ops::{
-    append_user_input_entry, load_candidate_submissions, settle_submission, write_doc_diff,
+    append_user_input_entry, load_candidate_submissions, merge_active_head, settle_submission,
+    write_doc_diff,
 };
 
 #[derive(Debug)]
@@ -117,12 +118,12 @@ fn place_selected_users(
                 entry_data,
                 ..
             } => (id, content, entry_kind, entry_data),
-            InboxItem::Write { .. } => continue,
+            InboxItem::Write { .. } | _ => continue,
         };
         let eid = append_user_input_entry(
             w,
             params.conversation_id,
-            &content,
+            content,
             entry_kind,
             entry_data,
             params.by_task_id,
@@ -160,6 +161,11 @@ pub fn apply_boundary_in_tx(
 
     inbox.items = selection.remaining;
     write_doc_diff(w, params.conversation_id, &inbox_doc_spec(), inbox)?;
+
+    *active_range_start = merge_active_head(
+        *active_range_start,
+        w.latest_active_head(params.conversation_id)?,
+    );
 
     let (mut first_entry_id, placed_reset) =
         place_selected_writes(w, selection.writes, &subs, active_range_start, params)?;

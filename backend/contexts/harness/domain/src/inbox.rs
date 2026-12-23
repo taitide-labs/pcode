@@ -39,20 +39,33 @@ pub const fn decide_input_admission(
     when_idle: WhenIdle,
 ) -> InputAdmissionDecision {
     match (activity, when_busy, when_idle) {
-        (ConversationActivity::Busy, WhenBusy::Reject, _) => InputAdmissionDecision::RejectBusy,
         (ConversationActivity::Busy, WhenBusy::Steer, _) => {
             InputAdmissionDecision::Enqueue(QueuedInputMode::Steer)
         }
         (ConversationActivity::Busy, WhenBusy::FollowUp, _) => {
             InputAdmissionDecision::Enqueue(QueuedInputMode::FollowUp)
         }
-        (ConversationActivity::Idle, _, WhenIdle::Reject) => InputAdmissionDecision::RejectIdle,
+        (ConversationActivity::Busy, WhenBusy::Reject | _, _) => InputAdmissionDecision::RejectBusy,
         (ConversationActivity::Idle, _, WhenIdle::Start) => {
             InputAdmissionDecision::PlaceAndStartRun {
                 drain_existing_inbox: !inbox_empty,
             }
         }
+        (ConversationActivity::Idle, _, WhenIdle::Reject | _) => InputAdmissionDecision::RejectIdle,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboxQueueState {
+    Empty,
+    HasItems,
+    HasQueuedReset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WriteHeadState {
+    Current,
+    Stale,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,28 +82,46 @@ pub enum WriteAdmissionDecision {
 pub const fn decide_write_admission(
     activity: ConversationActivity,
     write_kind: WriteKind,
-    inbox_empty: bool,
-    queued_reset: bool,
-    stale_head: bool,
+    inbox: InboxQueueState,
+    head: WriteHeadState,
 ) -> WriteAdmissionDecision {
-    match (write_kind, activity, queued_reset, inbox_empty, stale_head) {
-        (WriteKind::DisplayOnly, _, false, _, _) => WriteAdmissionDecision::DirectDisplayWrite,
-        (WriteKind::DisplayOnly, ConversationActivity::Busy, true, _, _)
-        | (WriteKind::Context | WriteKind::Reset, ConversationActivity::Busy, _, _, _) => {
+    match (write_kind, activity, inbox, head) {
+        (WriteKind::DisplayOnly, _, InboxQueueState::Empty | InboxQueueState::HasItems, _) => {
+            WriteAdmissionDecision::DirectDisplayWrite
+        }
+        (
+            WriteKind::DisplayOnly,
+            ConversationActivity::Busy,
+            InboxQueueState::HasQueuedReset,
+            _,
+        )
+        | (WriteKind::Context | WriteKind::Reset, ConversationActivity::Busy, _, _) => {
             WriteAdmissionDecision::EnqueueWhenBusy
         }
-        (WriteKind::DisplayOnly, ConversationActivity::Idle, true, _, _) => {
-            WriteAdmissionDecision::QueueBehindReset
-        }
-        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, false, _) => {
-            WriteAdmissionDecision::DrainInboxWithWrite
-        }
-        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, true, true) => {
-            WriteAdmissionDecision::RejectStale
-        }
-        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, true, false) => {
-            WriteAdmissionDecision::PlaceImmediately
-        }
+        (
+            WriteKind::DisplayOnly,
+            ConversationActivity::Idle,
+            InboxQueueState::HasQueuedReset,
+            _,
+        ) => WriteAdmissionDecision::QueueBehindReset,
+        (
+            WriteKind::Context | WriteKind::Reset,
+            ConversationActivity::Idle,
+            InboxQueueState::HasItems | InboxQueueState::HasQueuedReset,
+            _,
+        ) => WriteAdmissionDecision::DrainInboxWithWrite,
+        (
+            WriteKind::Context | WriteKind::Reset,
+            ConversationActivity::Idle,
+            InboxQueueState::Empty,
+            WriteHeadState::Stale,
+        ) => WriteAdmissionDecision::RejectStale,
+        (
+            WriteKind::Context | WriteKind::Reset,
+            ConversationActivity::Idle,
+            InboxQueueState::Empty,
+            WriteHeadState::Current,
+        ) => WriteAdmissionDecision::PlaceImmediately,
     }
 }
 
@@ -189,7 +220,7 @@ pub const fn is_display_only_write(draft: &EntryDraft) -> bool {
 pub fn has_queued_reset(inbox: &InboxState) -> bool {
     inbox.items.iter().any(|item| match item {
         InboxItem::Write { entry, .. } => is_reset_write_obj(entry),
-        InboxItem::Steer { .. } | InboxItem::FollowUp { .. } => false,
+        InboxItem::Steer { .. } | InboxItem::FollowUp { .. } | _ => false,
     })
 }
 
@@ -226,7 +257,7 @@ pub fn select_boundary(
             InboxItem::Steer { .. } => {
                 let take = match steering_mode {
                     QueueMode::All => true,
-                    QueueMode::OneAtATime => !took_steer,
+                    QueueMode::OneAtATime | _ => !took_steer,
                 };
                 if take {
                     took_steer = true;
@@ -239,7 +270,7 @@ pub fn select_boundary(
                 let take = effective_final
                     && match follow_up_mode {
                         QueueMode::All => true,
-                        QueueMode::OneAtATime => !took_follow_up,
+                        QueueMode::OneAtATime | _ => !took_follow_up,
                     };
                 if take {
                     took_follow_up = true;
@@ -248,6 +279,7 @@ pub fn select_boundary(
                     remaining.push(item.clone());
                 }
             }
+            _ => remaining.push(item.clone()),
         }
     }
 
@@ -265,13 +297,13 @@ pub fn withdraw_on_abort(inbox: &InboxState) -> (Vec<InboxItem>, Vec<InboxItem>)
     let mut retained = Vec::new();
     for item in &inbox.items {
         match item {
-            InboxItem::Write { .. } => retained.push(item.clone()),
             InboxItem::Steer { on_abort, .. } | InboxItem::FollowUp { on_abort, .. } => {
                 match on_abort {
                     OnAbortPolicy::Withdraw => withdrawn.push(item.clone()),
                     OnAbortPolicy::Keep => retained.push(item.clone()),
                 }
             }
+            InboxItem::Write { .. } | _ => retained.push(item.clone()),
         }
     }
     (withdrawn, retained)

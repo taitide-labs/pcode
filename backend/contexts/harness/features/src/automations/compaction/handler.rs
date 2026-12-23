@@ -1,30 +1,31 @@
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    BoxFuture, CommitOptions, ConversationId, EntryDraft, EntryHead, EntryId, NextTaskState,
-    Session, SessionError, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, WakeReason,
+    BoxFuture, CommitOptions, ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord,
+    NextTaskState, Session, SessionError, SubmissionStatus, TaskHandler, TaskId, TaskOutcome,
+    TaskOutcomeError, TaskRecord, TaskRuntime, WakeReason,
 };
 use pcode_extension::{BeforeCompactDecision, BeforeCompactInput};
-use pcode_harness_domain::derive_context;
 use pcode_harness_domain::{
     AssistantStopReason, CompactionCheckpoint, CompactionFailure, CompactionRetry,
     CompactionTaskInput, DOC_AGENT, DOC_PROVIDER, ENTRY_COMPACTION, LiveState, ModelMessage,
-    ProviderState, TASK_COMPACTION, is_stale_head_write, live_doc_spec, messages_before_cut,
-    select_compaction_range,
+    ModelUsage, ProviderState, TASK_COMPACTION, derive_context, extract_summary_source_text,
+    is_stale_head_write, live_doc_spec, messages_before_cut, select_compaction_range,
 };
-use pcode_harness_public::{AgentState, CompactionReason, CompactionResult, HarnessSettings};
-
-use pcode_durable_engine::{TaskHandler, TaskRuntime};
+use pcode_harness_public::{
+    AgentState, CompactionReason, CompactionResult, HarnessSettings, SubmitDraft,
+};
+use pcode_model::CacheRetention;
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::types::{CompactionExtensionPort, CompactionModelPort};
-use crate::commands::{AdmitContext, admit_write_in_tx};
+use crate::commands::{commit_admit, prepare_admit};
 use crate::shared::doc_ops::{
-    load_visible_entries, mutate_doc_in_tx, read_candidate_live_and_inbox, read_doc_typed,
-    record_model_usage_in_tx, write_doc_diff,
+    encode_model_message, load_visible_entries, mutate_doc_in_tx, read_doc_typed,
+    record_model_usage_in_tx,
 };
-use crate::{ModelProviderError, ModelRequest};
+use crate::shared::model_types::{ModelCallOptions, ModelProviderError, ModelRequest, Reporter};
+
+use super::types::{CompactionExtensionPort, CompactionModelPort};
 
 struct CompactionRetryRequest {
     tail: EntryId,
@@ -38,12 +39,14 @@ pub struct CompactionTaskHandler {
     provider: Arc<dyn CompactionModelPort>,
     extensions: Arc<dyn CompactionExtensionPort>,
     settings: HarnessSettings,
+    reporter: Reporter,
 }
 
 impl std::fmt::Debug for CompactionTaskHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompactionTaskHandler")
             .field("settings", &self.settings)
+            .field("reporter", &self.reporter)
             .finish_non_exhaustive()
     }
 }
@@ -59,13 +62,21 @@ impl CompactionTaskHandler {
         provider: Arc<dyn CompactionModelPort>,
         extensions: Arc<dyn CompactionExtensionPort>,
         settings: HarnessSettings,
+        reporter: Reporter,
     ) -> Self {
         Self {
             session,
             provider,
             extensions,
             settings,
+            reporter,
         }
+    }
+
+    fn is_cut_off(&self, task: &TaskRecord) -> bool {
+        self.settings
+            .restart_limit
+            .is_some_and(|limit| task.restarts >= limit)
     }
 
     async fn complete_and_cleanup(
@@ -98,13 +109,13 @@ impl CompactionTaskHandler {
         tid: TaskId,
         trigger: CompactionReason,
         message: String,
-        usage_model: Option<(String, u64, u64)>,
+        usage_model: Option<(String, ModelUsage)>,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
-                if let Some((ref model_key, inp, out)) = usage_model {
-                    record_model_usage_in_tx(w, cid, model_key, inp, out)?;
+                if let Some((ref model_key, usage)) = usage_model {
+                    record_model_usage_in_tx(w, cid, model_key, usage)?;
                 }
                 mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
                     let _removed = live.remove_compaction(tid);
@@ -133,100 +144,135 @@ impl CompactionTaskHandler {
         task: &TaskRecord,
         first_kept: EntryId,
         summary_text: String,
-        usage_model: Option<(String, u64, u64)>,
+        usage_model: Option<(String, ModelUsage)>,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
         let blocking = task.owner_task_id.is_some();
-        let settings = self.settings.clone();
-        let now_ms = runtime.now_ms();
+        let encoded = encode_model_message(&ModelMessage::user_text(summary_text))?;
 
         let summary_draft = EntryDraft {
             kind: ENTRY_COMPACTION.to_owned(),
-            model: Some(vec![
-                ModelMessage::User {
-                    content: summary_text,
-                }
-                .to_json(),
-            ]),
+            model: Some(vec![encoded]),
             data: Some(json!({ "firstKept": first_kept.get() })),
             head: Some(EntryHead::Entry(first_kept)),
             edits: Vec::new(),
             by_task_id: Some(tid),
         };
 
+        if blocking {
+            return self
+                .place_blocking_summary(cid, tid, first_kept, summary_draft, usage_model, runtime)
+                .await;
+        }
+        self.place_background_summary(cid, tid, summary_draft, usage_model, runtime)
+            .await
+    }
+
+    async fn place_blocking_summary(
+        &self,
+        cid: ConversationId,
+        tid: TaskId,
+        first_kept: EntryId,
+        summary_draft: EntryDraft,
+        usage_model: Option<(String, ModelUsage)>,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
-                if let Some((ref model_key, inp, out)) = usage_model {
-                    record_model_usage_in_tx(w, cid, model_key, inp, out)?;
+                if let Some((ref model_key, usage)) = usage_model {
+                    record_model_usage_in_tx(w, cid, model_key, usage)?;
                 }
-                let mut active_start = w.latest_active_head(cid)?;
+                let active_start = w.latest_active_head(cid)?;
+                let stale = is_stale_head_write(Some(EntryHead::Entry(first_kept)), active_start);
+                let res = if stale {
+                    CompactionResult {
+                        entry_id: None,
+                        submission_id: None,
+                        skipped: true,
+                    }
+                } else {
+                    let eid = w.append_entry(cid, summary_draft)?;
+                    CompactionResult {
+                        entry_id: Some(eid),
+                        submission_id: None,
+                        skipped: false,
+                    }
+                };
+                mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                    let _removed = live.remove_compaction(tid);
+                    if res.entry_id.is_some() {
+                        live.compaction_failure = None;
+                    }
+                    Ok(())
+                })?;
+                Ok(Some(NextTaskState::Terminal {
+                    outcome: TaskOutcome::Completed {
+                        result: encode_result(&res),
+                    },
+                }))
+            })
+            .await
+    }
 
-                let result = if blocking {
-                    let stale =
-                        is_stale_head_write(Some(EntryHead::Entry(first_kept)), active_start);
-                    let res = if stale {
-                        CompactionResult {
-                            entry_id: None,
-                            submission_id: None,
-                            skipped: true,
+    async fn place_background_summary(
+        &self,
+        cid: ConversationId,
+        tid: TaskId,
+        summary_draft: EntryDraft,
+        usage_model: Option<(String, ModelUsage)>,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
+        let settings = self.settings.clone();
+        let now_ms = runtime.now_ms();
+        let write_submit = SubmitDraft::Write {
+            draft: summary_draft,
+            request_id: Some(format!("compaction:{}", tid.get())),
+            notify: None,
+        };
+        runtime
+            .commit_with_read(
+                CommitOptions::default(),
+                async move |tx, _cur| {
+                    prepare_admit(tx, &settings, cid, write_submit)
+                        .await
+                        .map(|p| p.with_now_ms(now_ms))
+                        .map_err(|err| SessionError::InvalidTaskState {
+                            detail: err.to_string(),
+                        })
+                },
+                move |w, _cur, prepared| {
+                    if let Some((ref model_key, usage)) = usage_model {
+                        record_model_usage_in_tx(w, cid, model_key, usage)?;
+                    }
+                    let outcome = commit_admit(w, prepared).map_err(|err| {
+                        SessionError::InvalidTaskState {
+                            detail: err.to_string(),
                         }
-                    } else {
-                        let eid = w.append_entry(cid, summary_draft)?;
-                        CompactionResult {
-                            entry_id: Some(eid),
-                            submission_id: None,
-                            skipped: false,
-                        }
-                    };
+                    })?;
                     mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
                         let _removed = live.remove_compaction(tid);
-                        if res.entry_id.is_some() {
+                        if outcome.entry_id.is_some() {
                             live.compaction_failure = None;
                         }
                         Ok(())
                     })?;
-                    res
-                } else {
-                    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
-                    let mut ctx = AdmitContext {
-                        conversation_id: cid,
-                        live: &mut live,
-                        inbox: &mut inbox,
-                        settings: &settings,
-                        active_start: &mut active_start,
-                        now_ms,
-                    };
-                    let outcome = admit_write_in_tx(
-                        w,
-                        &mut ctx,
-                        summary_draft,
-                        Some(format!("compaction:{}", tid.get())),
-                        None,
-                    )?
-                    .map_err(|err| SessionError::InvalidTaskState {
-                        detail: err.to_string(),
-                    })?;
-                    let _removed = live.remove_compaction(tid);
-                    if outcome.entry_id.is_some() {
-                        live.compaction_failure = None;
-                    }
-                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                    CompactionResult {
+                    let res = CompactionResult {
                         entry_id: outcome.entry_id,
                         submission_id: Some(outcome.submission_id),
-                        skipped: outcome.status
-                            == pcode_durable_engine::SubmissionStatus::Unanswered,
-                    }
-                };
-
-                Ok(Some(NextTaskState::Terminal {
-                    outcome: TaskOutcome::Completed {
-                        result: encode_result(&result),
-                    },
-                }))
-            })
+                        skipped: outcome.status == SubmissionStatus::Unanswered,
+                    };
+                    Ok((
+                        (),
+                        Some(NextTaskState::Terminal {
+                            outcome: TaskOutcome::Completed {
+                                result: encode_result(&res),
+                            },
+                        }),
+                    ))
+                },
+            )
             .await
     }
 
@@ -265,20 +311,41 @@ impl CompactionTaskHandler {
                 .await;
         };
 
+        let entries: Vec<EntryRecord> = visible
+            .iter()
+            .filter(|entry| entry.id < selection.first_kept)
+            .cloned()
+            .collect();
+        let messages: Vec<ModelMessage> = selection
+            .messages_to_summarize
+            .iter()
+            .filter_map(|raw| ModelMessage::from_json(raw).ok())
+            .collect();
+
         let resolved = self.extensions.resolve_agent(&agent);
         let hook_ctx = self.extensions.hook_context(runtime);
         let hook_in = BeforeCompactInput {
             conversation_id: cid,
             reason: input.reason.as_str().to_owned(),
             first_kept: selection.first_kept,
-            messages: selection.messages_to_summarize,
+            entries,
+            messages,
             instructions: input.instructions,
         };
         let mut decision = None;
         for hook in &resolved.hooks {
-            if let Ok(Some(dec)) = hook.before_compact(&hook_in, &*hook_ctx).await {
-                decision = Some(dec);
-                break;
+            match hook.before_compact(&hook_in, &*hook_ctx).await {
+                Ok(Some(dec)) => {
+                    decision = Some(dec);
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => self.reporter.emit_extension_error(
+                    Some(cid),
+                    Some(tid),
+                    None,
+                    format!("before_compact hook failed: {err}"),
+                ),
             }
         }
 
@@ -300,7 +367,7 @@ impl CompactionTaskHandler {
                 self.place_summary(task, selection.first_kept, summary, None, runtime)
                     .await
             }
-            None => {
+            None | Some(_) => {
                 let next_cp = CompactionCheckpoint::Summarize {
                     tail: selection.tail,
                     first_kept: selection.first_kept,
@@ -367,7 +434,7 @@ impl CompactionTaskHandler {
         &self,
         cid: ConversationId,
         instructions: Option<String>,
-        to_summarize: Vec<JsonValue>,
+        to_summarize: &[JsonValue],
     ) -> Result<(String, ModelRequest), SessionError> {
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let provider_state: ProviderState =
@@ -378,25 +445,18 @@ impl CompactionTaskHandler {
         let prompt = instructions.unwrap_or_else(|| {
             "Summarize the earlier conversation concisely while preserving key facts.".to_owned()
         });
+        let source_text = extract_summary_source_text(to_summarize);
+        let messages = vec![
+            ModelMessage::system_text(prompt),
+            ModelMessage::user_text(source_text),
+        ];
 
-        let mut messages = Vec::with_capacity(to_summarize.len().saturating_add(1));
-        messages.push(
-            ModelMessage::System {
-                content: prompt,
-                sections: BTreeMap::new(),
-            }
-            .to_json(),
-        );
-        messages.extend(to_summarize);
-
-        let request = ModelRequest {
-            model: model.clone(),
-            messages,
-            tools: Vec::new(),
-            session_id: provider_state.session_id,
-            thinking_level: agent.thinking_level,
-        };
-        Ok((model, request))
+        let model_key = model.qualified_name();
+        let mut request = ModelRequest::new(model, messages);
+        request.cache_retention = Some(CacheRetention::None);
+        request.session_id = provider_state.session_id;
+        request.thinking_level = agent.thinking_level;
+        Ok((model_key, request))
     }
 
     async fn run_summarize(
@@ -431,11 +491,18 @@ impl CompactionTaskHandler {
                 .await;
         }
 
-        let (model, request) = self
-            .build_compaction_request(cid, input.instructions, to_summarize)
+        let (model_key, request) = self
+            .build_compaction_request(cid, input.instructions, &to_summarize)
             .await?;
-        let response = match self.provider.complete(&request).await {
+        let options = ModelCallOptions {
+            cancel: runtime.cancel_token(),
+            on_payload: None,
+        };
+        let response = match self.provider.complete(&request, &options).await {
             Ok(resp) => resp,
+            Err(ModelProviderError::Cancelled) if runtime.is_cancelled() => {
+                return Err(SessionError::InvocationEnded);
+            }
             Err(ModelProviderError::Retryable { detail })
                 if attempt <= self.settings.retry.max_retries =>
             {
@@ -460,14 +527,17 @@ impl CompactionTaskHandler {
             }
         };
 
-        let usage_tuple = (
-            model,
-            response.usage.input_tokens,
-            response.usage.output_tokens,
-        );
-        if response.stop_reason != AssistantStopReason::Stop
-            || !response.tool_calls.is_empty()
-            || response.content.trim().is_empty()
+        let usage_key =
+            if !response.message.provider.is_empty() && !response.message.model.is_empty() {
+                format!("{}/{}", response.message.provider, response.message.model)
+            } else {
+                model_key
+            };
+        let usage_tuple = (usage_key, response.message.usage);
+        let summary_text = response.message.text_content();
+        if response.message.stop_reason != AssistantStopReason::Stop
+            || response.message.has_tool_calls()
+            || summary_text.trim().is_empty()
         {
             return self
                 .fail_and_cleanup(
@@ -476,8 +546,8 @@ impl CompactionTaskHandler {
                     input.reason,
                     format!(
                         "compaction summary rejected: stop_reason={:?}, empty={}",
-                        response.stop_reason,
-                        response.content.trim().is_empty()
+                        response.message.stop_reason,
+                        summary_text.trim().is_empty()
                     ),
                     Some(usage_tuple),
                     runtime,
@@ -485,14 +555,8 @@ impl CompactionTaskHandler {
                 .await;
         }
 
-        self.place_summary(
-            task,
-            first_kept,
-            response.content,
-            Some(usage_tuple),
-            runtime,
-        )
-        .await
+        self.place_summary(task, first_kept, summary_text, Some(usage_tuple), runtime)
+            .await
     }
 
     async fn run_retry(
@@ -547,7 +611,28 @@ impl TaskHandler for CompactionTaskHandler {
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         let parsed = CompactionCheckpoint::from_json(checkpoint);
         Box::pin(async move {
-            match parsed? {
+            let cp = parsed?;
+            if self.is_cut_off(task) {
+                let input =
+                    CompactionTaskInput::from_json(&task.input).unwrap_or(CompactionTaskInput {
+                        reason: CompactionReason::Manual,
+                        instructions: None,
+                    });
+                return self
+                    .fail_and_cleanup(
+                        task.conversation_id,
+                        task.id,
+                        input.reason,
+                        format!(
+                            "compaction interrupted after {} restarts (restart_limit)",
+                            task.restarts
+                        ),
+                        None,
+                        runtime,
+                    )
+                    .await;
+            }
+            match cp {
                 CompactionCheckpoint::Select => self.run_select(task, runtime).await,
                 CompactionCheckpoint::Summarize {
                     tail,

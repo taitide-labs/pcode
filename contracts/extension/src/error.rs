@@ -1,4 +1,5 @@
 use pcode_contracts_core::ContractError;
+use pcode_model::ModelProviderError;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -21,6 +22,9 @@ pub enum ExtensionError {
 
     #[error("extension contract error: {0}")]
     Contract(#[from] ContractError),
+
+    #[error("extension model error: {0}")]
+    Model(#[from] ModelProviderError),
 }
 
 impl ExtensionError {
