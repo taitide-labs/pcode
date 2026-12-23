@@ -1,15 +1,20 @@
 use pcode_delta::JsonValue;
 use pcode_durable_core::{
-    AbortReason, SessionError, TaskBlockedReason, TaskEnvelopeData, TaskEnvelopeState, TaskOutcome,
-    TaskRecord, TaskStatus, derive_cascade_marks, derive_fail_fast_marks,
-    has_live_ordinary_owned_work,
+    AbortReason, ConversationRecord, SessionError, TaskBlockedReason, TaskEnvelopeData,
+    TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, derive_cascade_marks,
+    derive_fail_fast_marks, has_live_ordinary_owned_work,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
     AbandonExemptFn, CommitOptions, Session, TaskHandler, TaskRegistry, TerminalCleanupFn, WriteTx,
 };
+
+pub(super) struct OpenReconcileSnapshot {
+    pub(super) open_watermark_task_id: Option<TaskId>,
+    pub(super) abandon_candidates: BTreeSet<TaskId>,
+}
 
 pub(super) enum ResolvedHandler {
     Ready {
@@ -90,16 +95,21 @@ pub(super) fn write_scheduler_outcome(
 pub(super) async fn reconcile_on_open(
     session: &Session,
     on_cleanup: Option<TerminalCleanupFn>,
-) -> Result<(), SessionError> {
-    session
+) -> Result<OpenReconcileSnapshot, SessionError> {
+    let snapshot = session
         .commit(CommitOptions::default(), async move |tx| {
             tx.write(move |w| {
                 let tasks = w.collect_candidate_tasks()?;
+                let open_watermark_task_id = tasks.iter().map(|t| t.id).max();
+                let mut abandon_candidates = BTreeSet::new();
                 for mut rec in tasks {
                     if matches!(rec.status, TaskStatus::Completing | TaskStatus::Terminal) {
                         continue;
                     }
                     let mut env = TaskEnvelopeData::from_record(&rec)?;
+                    if env.abandon_on_restart && !rec.abort_requested {
+                        abandon_candidates.insert(rec.id);
+                    }
                     if let TaskEnvelopeState::Running { checkpoint, wake } = env.state {
                         env.state = TaskEnvelopeState::Pending { checkpoint, wake };
                         if !env.abandon_on_restart {
@@ -109,26 +119,42 @@ pub(super) async fn reconcile_on_open(
                         w.upsert_task(rec)?;
                     }
                 }
-                Ok(())
+                Ok(OpenReconcileSnapshot {
+                    open_watermark_task_id,
+                    abandon_candidates,
+                })
             })
         })
         .await?;
 
-    let _changed = reconcile_graph(session, on_cleanup).await?;
-    Ok(())
+    let _reconciled = reconcile_graph(session, on_cleanup).await?;
+    Ok(snapshot)
 }
 
 pub(super) async fn mark_abandon_on_restart_tasks(
     session: &Session,
+    candidates: BTreeSet<TaskId>,
+    watermark: Option<TaskId>,
     is_exempt: Option<AbandonExemptFn>,
-) -> Result<bool, SessionError> {
+) -> Result<(bool, Vec<TaskId>), SessionError> {
+    if candidates.is_empty() {
+        return Ok((false, Vec::new()));
+    }
     session
         .commit(CommitOptions::default(), async move |tx| {
             tx.write(move |w| {
                 let tasks = w.collect_candidate_tasks()?;
                 let by_id: BTreeMap<_, _> = tasks.iter().map(|t| (t.id, t.clone())).collect();
-                let mut changed = false;
+                let mut marked = Vec::new();
                 for mut rec in tasks {
+                    if !candidates.contains(&rec.id) {
+                        continue;
+                    }
+                    if let Some(max_id) = watermark
+                        && rec.id > max_id
+                    {
+                        continue;
+                    }
                     if matches!(rec.status, TaskStatus::Completing | TaskStatus::Terminal)
                         || rec.abort_requested
                     {
@@ -145,10 +171,10 @@ pub(super) async fn mark_abandon_on_restart_tasks(
                     rec.restarts = 0;
                     env.abort_reason = Some(AbortReason::Restart);
                     env.write_into(&mut rec)?;
+                    marked.push(rec.id);
                     w.upsert_task(rec)?;
-                    changed = true;
                 }
-                Ok(changed)
+                Ok((!marked.is_empty(), marked))
             })
         })
         .await
@@ -176,10 +202,22 @@ pub(super) async fn close_running_tasks(session: &Session) -> Result<(), Session
         .await
 }
 
+pub(super) fn needs_graph_reconcile(tasks: &[TaskRecord], convs: &[ConversationRecord]) -> bool {
+    if !derive_cascade_marks(tasks, convs).is_empty() {
+        return true;
+    }
+    if !derive_fail_fast_marks(tasks).is_empty() {
+        return true;
+    }
+    tasks.iter().any(|rec| {
+        rec.status == TaskStatus::Completing && !has_live_ordinary_owned_work(rec.id, tasks, convs)
+    })
+}
+
 pub(super) async fn reconcile_graph(
     session: &Session,
     on_cleanup: Option<TerminalCleanupFn>,
-) -> Result<bool, SessionError> {
+) -> Result<(bool, Vec<TaskId>), SessionError> {
     let now_ms = session.clock().now_ms();
 
     session
@@ -189,6 +227,7 @@ pub(super) async fn reconcile_graph(
                 let convs = w.collect_candidate_conversations()?;
                 let by_id: BTreeMap<_, _> = tasks.iter().map(|t| (t.id, t.clone())).collect();
                 let mut changed = false;
+                let mut newly_marked = Vec::new();
 
                 for (tid, reason) in derive_cascade_marks(&tasks, &convs) {
                     if let Some(mut rec) = by_id.get(&tid).cloned() {
@@ -203,6 +242,7 @@ pub(super) async fn reconcile_graph(
                         env.abort_reason = reason;
                         env.write_into(&mut rec)?;
                         w.upsert_task(rec)?;
+                        newly_marked.push(tid);
                         changed = true;
                     }
                 }
@@ -217,6 +257,7 @@ pub(super) async fn reconcile_graph(
                         env.abort_reason = None;
                         env.write_into(&mut rec)?;
                         w.upsert_task(rec)?;
+                        newly_marked.push(tid);
                         changed = true;
                     }
                 }
@@ -242,7 +283,7 @@ pub(super) async fn reconcile_graph(
                     }
                 }
 
-                Ok(changed)
+                Ok((changed, newly_marked))
             })
         })
         .await

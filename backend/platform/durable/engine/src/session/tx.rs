@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     ConversationDocPolicy, ConversationId, ConversationOwnership, ConversationParent,
-    ConversationQuery, ConversationRecord, DocumentAddress, DocumentContent, DocumentCreate,
-    DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey, DocumentScopeKind,
-    DocumentSpec, EntryDraft, EntryHead, EntryId, EntryQuery, EntryRecord, LatestForkPolicy,
-    RewindableForkPolicy, ScanOrder, SessionError, StorageCounters, StorageRefusal, StorageWrite,
-    StoredDocument, SubmissionId, SubmissionRecord, TaskId, TaskRecord, TouchKey, WatchFrame,
-    visible_entries,
+    ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,
+    DocumentCreate, DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey,
+    DocumentScopeKind, DocumentSpec, EntryDraft, EntryHead, EntryId, EntryQuery, EntryRecord,
+    LatestForkPolicy, Page, RewindableForkPolicy, ScanOrder, SessionError, StorageCounters,
+    StorageRefusal, StorageWrite, StoredDocument, SubmissionId, SubmissionRecord, TaskId,
+    TaskRecord, TouchKey, WatchFrame, visible_entries,
 };
 
 use super::state::{CachedDoc, DocWatchUpdate, SessionInner, StagedAction, StagedDocChange};
@@ -84,6 +84,56 @@ impl<'tx> ReadTx<'tx> {
     pub async fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>, SessionError> {
         self.inner.wait_for_key(&TouchKey::Entry(id)).await?;
         self.inner.run_storage(move |s| s.get_entry(id)).await
+    }
+
+    pub async fn scan_entries(
+        &self,
+        query: &EntryQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Result<Page<EntryRecord>, SessionError> {
+        self.inner
+            .wait_for_key(&TouchKey::ConversationTail(query.conversation_id))
+            .await?;
+        let q = query.clone();
+        self.inner
+            .run_storage(move |s| s.scan_entries(&q, limit, cursor))
+            .await
+    }
+
+    pub async fn latest_active_head(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<EntryId>, SessionError> {
+        self.inner
+            .wait_for_key(&TouchKey::ConversationTail(conversation_id))
+            .await?;
+        self.inner
+            .run_storage(move |s| {
+                let mut cursor = None;
+                loop {
+                    let page = s.scan_entries(
+                        &EntryQuery {
+                            conversation_id,
+                            min_entry_id: None,
+                            max_entry_id: None,
+                            order: ScanOrder::Descending,
+                        },
+                        128,
+                        cursor,
+                    )?;
+                    for entry in &page.items {
+                        if let Some(head) = entry.head {
+                            return Ok(Some(head));
+                        }
+                    }
+                    match page.next {
+                        Some(next) => cursor = Some(next),
+                        None => return Ok(None),
+                    }
+                }
+            })
+            .await
     }
 
     pub async fn task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {

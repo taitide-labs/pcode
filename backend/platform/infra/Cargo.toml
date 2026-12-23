@@ -10,3 +10,5 @@ workspace = true
 
 [dependencies]
 pcode-backend-core.workspace = true
+pcode-contracts-core.workspace = true
+tokio.workspace = true

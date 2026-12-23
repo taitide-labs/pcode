@@ -165,10 +165,12 @@ async fn effect_sandwich_memo_first_writer_wins_and_task_doc_retires_on_terminal
         let effects = Arc::new(AtomicUsize::new(0));
         let winners = Arc::new(Mutex::new(Vec::new()));
         let registry = TaskRegistry::new();
-        registry.register(Arc::new(SandwichHandler {
-            effects_run: Arc::clone(&effects),
-            memo_winners: Arc::clone(&winners),
-        }));
+        registry
+            .register(Arc::new(SandwichHandler {
+                effects_run: Arc::clone(&effects),
+                memo_winners: Arc::clone(&winners),
+            }))
+            .expect("register sandwich handler");
         let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
         let created = session
@@ -414,7 +416,8 @@ impl TaskHandler for CheckoutHandler {
                             TaskOutcome::Failed {.. } => "failed",
                             TaskOutcome::Aborted {.. } => "aborted",
                             TaskOutcome::Orphaned {.. } => "orphaned",
-                            TaskOutcome::Faulted {.. } => "faulted",
+                            TaskOutcome::Faulted { .. } => "faulted",
+                            _ => "other",
                         })
 .collect();
                     runtime
@@ -466,12 +469,16 @@ async fn structured_concurrency_fail_fast_and_bottom_up_abort_order() {
     if let Ok(session) = opened {
         let abort_order = Arc::new(Mutex::new(Vec::new()));
         let registry = TaskRegistry::new();
-        registry.register(Arc::new(PaymentHandler {
-            abort_order: Arc::clone(&abort_order),
-        }));
-        registry.register(Arc::new(CheckoutHandler {
-            abort_order: Arc::clone(&abort_order),
-        }));
+        registry
+            .register(Arc::new(PaymentHandler {
+                abort_order: Arc::clone(&abort_order),
+            }))
+            .expect("register payment handler");
+        registry
+            .register(Arc::new(CheckoutHandler {
+                abort_order: Arc::clone(&abort_order),
+            }))
+            .expect("register checkout handler");
         let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
         let ids = session
@@ -508,6 +515,7 @@ async fn structured_concurrency_fail_fast_and_bottom_up_abort_order() {
             .await;
         assert!(ids.is_ok());
         if let Ok((t_ff, t_cancel)) = ids {
+            assert_eq!(scheduler.run_until_idle().await, Ok(()));
             let ff_outcome = scheduler.wait_for_task(t_ff).await;
             assert_eq!(
                 ff_outcome,
@@ -519,7 +527,6 @@ async fn structured_concurrency_fail_fast_and_bottom_up_abort_order() {
             if let Ok(mut log) = abort_order.lock() {
                 log.clear();
             }
-            assert_eq!(scheduler.run_until_idle().await, Ok(()));
             assert_eq!(
                 scheduler.abort_task(t_cancel).await,
                 Ok(AbortTaskResult::Marked)
@@ -677,7 +684,9 @@ async fn signals_early_delivery_expiry_migration_and_wake_liveness() {
     let clock = Arc::new(SimClock::new(1_000));
     let session = Session::open(storage, session_opts(Arc::clone(&clock))).expect("open session");
     let registry = TaskRegistry::new();
-    registry.register(Arc::new(AskPersonHandler { sig_version: 2 }));
+    registry
+        .register(Arc::new(AskPersonHandler { sig_version: 2 }))
+        .expect("register ask person handler");
     let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
 
     let spec_v1 = SignalSpec::new(
@@ -833,9 +842,12 @@ async fn simulate_one_crash_round(
 
     if let Ok(sess_rec) = Session::open(Arc::clone(storage), session_opts(Arc::clone(clock))) {
         let reg = TaskRegistry::new();
-        reg.register(Arc::new(CrashLoopHandler {
-            crash_counter: Arc::new(AtomicUsize::new(0)),
-        }));
+        assert!(
+            reg.register(Arc::new(CrashLoopHandler {
+                crash_counter: Arc::new(AtomicUsize::new(0)),
+            }))
+            .is_ok()
+        );
         let sched = TaskScheduler::new(
             sess_rec.clone(),
             reg,
@@ -907,9 +919,12 @@ async fn dst_crash_restarts_hit_limit_and_blocked_abort_orphans_with_cleanup() {
 
     if let Ok(sess) = Session::open(Arc::clone(&storage), session_opts(clock)) {
         let reg = TaskRegistry::new();
-        reg.register(Arc::new(CrashLoopHandler {
-            crash_counter: Arc::new(AtomicUsize::new(0)),
-        }));
+        assert!(
+            reg.register(Arc::new(CrashLoopHandler {
+                crash_counter: Arc::new(AtomicUsize::new(0)),
+            }))
+            .is_ok()
+        );
         let sched = TaskScheduler::new(
             sess.clone(),
             reg,

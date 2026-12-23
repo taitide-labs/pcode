@@ -4,6 +4,7 @@ use thiserror::Error;
 use crate::{ConversationId, DocumentId, EntryId, SubmissionId, TaskId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum StorageRefusal {
     #[error("storage commit batch must contain at least one write")]
     EmptyBatch,
@@ -43,6 +44,7 @@ pub enum StorageRefusal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum StorageError {
     #[error("storage backend error: {detail}")]
     Backend { detail: String },
@@ -55,6 +57,7 @@ pub enum StorageError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum SessionError {
     #[error("fatal storage failure: {0}")]
     Storage(#[from] StorageError),
@@ -113,6 +116,12 @@ pub enum SessionError {
 
     #[error("task {} is not terminal", id.get())]
     TaskNotTerminal { id: TaskId },
+
+    #[error("monotonic counter overflow: {detail}")]
+    CounterOverflow { detail: String },
+
+    #[error("scheduler mode conflict: {detail}")]
+    SchedulerModeConflict { detail: String },
 
     #[error("contract error: {0}")]
     Contract(#[from] pcode_contracts_core::ContractError),

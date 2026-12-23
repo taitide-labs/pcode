@@ -6,7 +6,8 @@ mod watch;
 pub use pcode_durable_core::*;
 pub use runtime::{TaskHandler, TaskRegistry, TaskRuntime};
 pub use scheduler::{
-    AbandonExemptFn, AbortTaskResult, OnWakeFn, SchedulerOptions, TaskScheduler, TerminalCleanupFn,
+    AbandonExemptFn, AbortTaskResult, LimitsRestartsFn, OnWakeFn, SchedulerOptions, TaskScheduler,
+    TerminalCleanupFn,
 };
 pub use session::{
     CloseListenerFn, CommitDecision, CommitOptions, Persistence, ReadTx, Session, SessionOptions,
