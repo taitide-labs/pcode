@@ -1,6 +1,7 @@
 use pcode_delta::{
-    Decoder, Encoder, JsonObject, JsonValue, NonEmptyPath, Op, PendingOps, PendingTake,
-    RESERVED_SEGMENTS, Segment, WireOp, apply, apply_immutable, diff_revisions, overlap, track,
+    Decoder, Encoder, JsonObject, JsonValue, NonEmptyPath, Op, Path, PathKey, PendingOps,
+    PendingTake, RESERVED_SEGMENTS, Segment, WireOp, apply, apply_immutable, diff_revisions,
+    overlap, track,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -15,6 +16,137 @@ fn arb_safe_key() -> impl Strategy<Value = String> {
         Just("count".to_owned()),
     ]
     .prop_filter("non-reserved", |k| !RESERVED_SEGMENTS.contains(&k.as_str()))
+}
+
+fn arb_special_safe_key() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(String::new()),
+        Just("/".to_owned()),
+        Just("~".to_owned()),
+        Just("~0".to_owned()),
+        Just("~1".to_owned()),
+        Just("a/b~0c~1d".to_owned()),
+        Just("0".to_owned()),
+        Just("quotes\"and\\slash\n\0".to_owned()),
+        Just("键名😀é".to_owned()),
+        ".{0,16}".prop_filter("non-reserved", |k| {
+            !RESERVED_SEGMENTS.contains(&k.as_str())
+        }),
+    ]
+}
+
+fn arb_segment() -> impl Strategy<Value = Segment> {
+    prop_oneof![
+        arb_special_safe_key()
+            .prop_filter_map("safe key", |k| PathKey::try_new(k).ok().map(Segment::Key)),
+        (0usize..128usize).prop_map(Segment::index),
+    ]
+}
+
+fn arb_path() -> impl Strategy<Value = Path> {
+    prop::collection::vec(arb_segment(), 0..6).prop_map(Path::from_segments)
+}
+
+fn arb_multibyte_char() -> impl Strategy<Value = char> {
+    prop_oneof![
+        prop::sample::select(vec!['a', 'b', 'c', 'Z', '0', ' ', '\n']),
+        prop::sample::select(vec!['é', 'ñ', 'ü', 'α', 'β']),
+        prop::sample::select(vec!['中', '文', '日', '本', '☃', '✓']),
+        prop::sample::select(vec!['😀', '🚀', '🔥', '✨', '💻', '🎉']),
+    ]
+}
+
+fn arb_multibyte_string() -> impl Strategy<Value = String> {
+    prop::collection::vec(arb_multibyte_char(), 0..48).prop_map(|chars| chars.into_iter().collect())
+}
+
+fn arb_untrusted_json() -> impl Strategy<Value = JsonValue> {
+    let verb_or_reserved = prop_oneof![
+        Just("define".to_owned()),
+        Just("replace".to_owned()),
+        Just("set".to_owned()),
+        Just("delete".to_owned()),
+        Just("append".to_owned()),
+        Just("truncate".to_owned()),
+        Just("splice".to_owned()),
+        Just("permute".to_owned()),
+        Just("__proto__".to_owned()),
+        Just("constructor".to_owned()),
+        Just("prototype".to_owned()),
+        arb_multibyte_string(),
+    ];
+    let leaf = prop_oneof![
+        Just(JsonValue::Null),
+        any::<bool>().prop_map(JsonValue::Bool),
+        any::<i64>().prop_map(|n| json!(n)),
+        any::<u64>().prop_map(|n| json!(n)),
+        (-1e6f64..1e6f64)
+            .prop_filter_map("finite", serde_json::Number::from_f64)
+            .prop_map(JsonValue::Number),
+        verb_or_reserved.prop_map(JsonValue::String),
+    ];
+    leaf.prop_recursive(3, 28, 6, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..6).prop_map(JsonValue::Array),
+            prop::collection::btree_map(arb_special_safe_key(), inner, 0..4).prop_map(|map| {
+                let mut obj = JsonObject::new();
+                for (k, v) in map {
+                    obj.insert(k, v);
+                }
+                JsonValue::Object(obj)
+            }),
+        ]
+    })
+}
+
+fn arb_invalid_path_value() -> impl Strategy<Value = JsonValue> {
+    prop_oneof![
+        Just(JsonValue::Null),
+        any::<bool>().prop_map(JsonValue::Bool),
+        any::<i64>().prop_map(|n| json!(n)),
+        Just(json!("/a/b")),
+        Just(json!("a~1b")),
+        Just(json!({})),
+        Just(json!([null])),
+        Just(json!([true])),
+        Just(json!([-1])),
+        Just(json!([1.5])),
+        Just(json!([[]])),
+        Just(json!([{}])),
+        prop::sample::select(RESERVED_SEGMENTS.to_vec()).prop_map(|k| json!([k])),
+        prop::sample::select(RESERVED_SEGMENTS.to_vec()).prop_map(|k| json!(["safe", k, 0])),
+    ]
+}
+
+fn arb_invalid_op_value() -> impl Strategy<Value = JsonValue> {
+    let reserved = prop::sample::select(RESERVED_SEGMENTS.to_vec());
+    prop_oneof![
+        Just(json!([])),
+        Just(json!({})),
+        Just(json!("set")),
+        Just(json!([123, []])),
+        Just(json!(["unknown", 1])),
+        Just(json!(["replace"])),
+        Just(json!(["replace", 1, 2])),
+        Just(json!(["set", ["a"]])),
+        Just(json!(["set", ["a"], 1, 2])),
+        Just(json!(["set", [], 1])),
+        Just(json!(["delete"])),
+        Just(json!(["delete", ["a"], "extra"])),
+        Just(json!(["delete", []])),
+        Just(json!(["append", ["a"]])),
+        Just(json!(["append", ["a"], 42])),
+        Just(json!(["truncate", ["a"], -1])),
+        Just(json!(["truncate", ["a"], "1"])),
+        Just(json!(["splice", ["a"], 0, 1])),
+        Just(json!(["splice", ["a"], -1, 0, []])),
+        Just(json!(["splice", ["a"], 0, 0, "bad"])),
+        Just(json!(["permute", ["a"], [0, 0]])),
+        Just(json!(["permute", ["a"], [1, 2]])),
+        Just(json!(["permute", ["a"], [-1, 0]])),
+        reserved.clone().prop_map(|k| json!(["set", [k], 1])),
+        reserved.prop_map(|k| json!(["delete", ["ok", k]])),
+    ]
 }
 
 fn arb_json() -> impl Strategy<Value = JsonValue> {
@@ -48,6 +180,102 @@ proptest! {
         let mut_res = apply(Some(before), &ops);
         prop_assert_eq!(imm.as_ref().ok(), Some(&after));
         prop_assert_eq!(mut_res.as_ref().ok(), Some(&after));
+    }
+
+    #[test]
+    fn diff_apply_roundtrip_holds_for_multibyte_unicode_strings(
+        before_text in arb_multibyte_string(),
+        after_text in arb_multibyte_string(),
+        scan in 0usize..120usize,
+    ) {
+        let n = overlap(&before_text, &after_text, scan);
+        prop_assert!(n <= before_text.len() && n <= after_text.len(), "overlap exceeds string len");
+        prop_assert!(after_text.is_char_boundary(n), "overlap must end on UTF-8 char boundary in after");
+        let suffix_start = before_text.len().saturating_sub(n);
+        prop_assert!(before_text.is_char_boundary(suffix_start), "overlap must start on UTF-8 char boundary in before");
+        prop_assert_eq!(before_text.get(suffix_start..), after_text.get(..n), "overlap slices must match");
+
+        let before = json!({ "text": before_text });
+        let after = json!({ "text": after_text });
+        let ops = diff_revisions(&before, &after);
+        let imm = apply_immutable(Some(&before), &ops);
+        let mut_res = apply(Some(before), &ops);
+        prop_assert_eq!(imm.ok(), Some(after.clone()), "immutable apply must match after");
+        prop_assert_eq!(mut_res.ok(), Some(after), "mutable apply must match after");
+    }
+
+    #[test]
+    fn path_roundtrip_and_invalid_pointer_rejection(
+        path in arb_path(),
+        bad_path in arb_invalid_path_value(),
+    ) {
+        let encoded = serde_json::to_string(&path).expect("path serialization must succeed");
+        let decoded: Path = serde_json::from_str(&encoded).expect("path deserialization must succeed");
+        prop_assert_eq!(&decoded, &path, "path JSON roundtrip must preserve exact segments");
+
+        if !path.is_empty() {
+            let non_empty: NonEmptyPath = path
+                .into_non_empty()
+                .expect("non-empty path conversion must succeed");
+            let ne_json = serde_json::to_string(&non_empty).expect("non-empty path serialization must succeed");
+            let ne_decoded: NonEmptyPath = serde_json::from_str(&ne_json)
+                .expect("non-empty path deserialization must succeed");
+            prop_assert_eq!(&ne_decoded, &non_empty, "non-empty path roundtrip must preserve segments");
+
+            let op = Op::Set { path: non_empty, value: json!(true) };
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new();
+            let wire = enc.encode(std::slice::from_ref(&op));
+            let wire_json = serde_json::to_string(&wire).expect("wire serialization must succeed");
+            let wire_back: Vec<WireOp> = serde_json::from_str(&wire_json)
+                .expect("wire deserialization must succeed");
+            let ops_back = dec.decode(&wire_back).expect("wire decode must succeed");
+            prop_assert_eq!(ops_back, vec![op], "wire roundtrip must preserve special path segments");
+        }
+
+        prop_assert!(
+            serde_json::from_value::<Path>(bad_path.clone()).is_err(),
+            "invalid path value must be rejected by Path: {bad_path}"
+        );
+        prop_assert!(
+            serde_json::from_value::<NonEmptyPath>(bad_path.clone()).is_err(),
+            "invalid path value must be rejected by NonEmptyPath: {bad_path}"
+        );
+    }
+
+    #[test]
+    fn untrusted_json_and_bytes_decoding_never_panics(
+        val in arb_untrusted_json(),
+        bytes in prop::collection::vec(any::<u8>(), 0..128),
+        bad_op in arb_invalid_op_value(),
+    ) {
+        prop_assert!(
+            serde_json::from_value::<Op>(bad_op.clone()).is_err(),
+            "malformed op must be rejected: {bad_op}"
+        );
+
+        if let Ok(op) = serde_json::from_value::<Op>(val.clone()) {
+            let reencoded = serde_json::to_string(&op);
+            prop_assert!(reencoded.is_ok(), "parsed op must re-serialize cleanly");
+        }
+
+        if let Ok(wire_ops) = serde_json::from_value::<Vec<WireOp>>(val.clone()) {
+            let mut dec = Decoder::new();
+            if let Ok(ops) = dec.decode(&wire_ops) {
+                drop(apply_immutable(Some(&json!({})), &ops));
+            }
+        }
+        if let Ok(wire_op) = serde_json::from_value::<WireOp>(val) {
+            prop_assert!(
+                serde_json::to_string(&wire_op).is_ok(),
+                "parsed wire op must re-serialize cleanly"
+            );
+        }
+
+        drop(serde_json::from_slice::<Op>(&bytes));
+        drop(serde_json::from_slice::<Vec<WireOp>>(&bytes));
+        drop(serde_json::from_slice::<Path>(&bytes));
+        drop(serde_json::from_slice::<NonEmptyPath>(&bytes));
     }
 
     #[test]
