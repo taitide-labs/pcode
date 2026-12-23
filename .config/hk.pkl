@@ -45,6 +45,7 @@ local all_steps = new Mapping {
     depends = List("rumdl")
     exclude = List("CHANGELOG.md")
     check = "typos --config .config/typos.toml {{files}}"
+    check_diff = "typos --config .config/typos.toml --diff {{files}}"
     fix = "typos --config .config/typos.toml -w {{files}}"
   }
 
