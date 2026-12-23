@@ -4,6 +4,7 @@ mod freeze_contracts;
 mod generation;
 mod generation_contracts;
 mod lifecycle_contracts;
+mod regressions;
 mod seeded_dst;
 mod snapshots;
 mod submissions_inbox;

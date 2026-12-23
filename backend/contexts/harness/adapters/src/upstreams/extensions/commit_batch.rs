@@ -480,13 +480,18 @@ impl WriteBatchCtx<'_> {
                 });
             }
         }
+        let ownership = if op.background || cid != self.self_cid {
+            TaskOwnership::Conversation
+        } else {
+            TaskOwnership::Task(self.self_tid)
+        };
         let tid = w.create_task(
             &op.kind,
             op.version,
             op.input,
             op.initial_checkpoint,
             &TaskCreateOptions {
-                ownership: TaskOwnership::Task(self.self_tid),
+                ownership,
                 conversation_id: cid,
                 background: op.background,
                 abandon_on_restart: op.abandon_on_restart,

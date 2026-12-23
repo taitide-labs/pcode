@@ -1,48 +1,19 @@
 use pcode_delta::JsonObject;
 use pcode_durable_engine::{
-    CommitOptions, ConversationId, ConversationRecord, DocumentId, EntryId, EntryQuery,
-    EntryRecord, ReadTx, ScanOrder, Session, SessionError,
+    CommitOptions, ConversationId, DocumentId, EntryId, EntryQuery, EntryRecord, ReadTx, ScanOrder,
+    Session, SessionError,
 };
 use pcode_harness_domain::{HarnessError, ValidatedWindow};
 use pcode_harness_public::{ConversationView, ConversationWindow};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use crate::shared::doc_ops::{BUILTIN_DOC_KINDS, conv_doc_addr};
+use crate::shared::doc_ops::{BUILTIN_DOC_KINDS, build_fork_segments, conv_doc_addr};
 
 const SCAN_PAGE_SIZE: usize = 256;
 
 pub(crate) struct LoadedConversationView {
     pub(crate) view: ConversationView,
     pub(crate) doc_incarnations: BTreeMap<String, (DocumentId, u32)>,
-}
-
-async fn build_fork_segments(
-    tx: &ReadTx<'_>,
-    start: &ConversationRecord,
-) -> Result<Vec<(ConversationId, Option<EntryId>)>, SessionError> {
-    let mut segments = Vec::new();
-    let mut visited = BTreeSet::new();
-    visited.insert(start.id);
-    segments.push((start.id, None));
-
-    let mut current_parent = start.parent.clone();
-    let mut bound: Option<EntryId> = None;
-    while let Some(parent) = current_parent {
-        if !visited.insert(parent.conversation_id) {
-            break;
-        }
-        let effective_max = match bound {
-            Some(prev) => Some(prev.min(parent.at)),
-            None => Some(parent.at),
-        };
-        bound = effective_max;
-        segments.push((parent.conversation_id, effective_max));
-        current_parent = tx
-            .conversation(parent.conversation_id)
-            .await?
-            .and_then(|c| c.parent);
-    }
-    Ok(segments)
 }
 
 fn min_optional_id(a: Option<EntryId>, b: Option<EntryId>) -> Option<EntryId> {

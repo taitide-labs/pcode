@@ -4,7 +4,7 @@ use pcode_durable_engine::{
     SessionError, SubmissionStatus, TaskCreateOptions, TaskId, TaskOutcome, TaskOwnership,
     TaskRecord, TaskRuntime, WriteTx,
 };
-use pcode_extension::{ToolControl, YieldHookDecision};
+use pcode_extension::{RunEnd, ToolControl, YieldHookDecision};
 use pcode_harness_domain::{
     AssistantMessage, BoundaryKind, DOC_AGENT, DOC_LIVE, ENTRY_ASSISTANT, ENTRY_RESET,
     GenerationCheckpoint, InboxState, LiveState, ModelMessage, RunFailure, RunStage, RunState,
@@ -16,7 +16,7 @@ use pcode_harness_public::{AgentState, HarnessSettings, RunFailureReason};
 use crate::commands::{BoundaryParams, apply_boundary_in_tx};
 use crate::shared::doc_ops::{
     active_range_start_from_visible, append_user_input_entry, encode_model_message,
-    load_visible_entries, mutate_doc_in_tx, read_candidate_doc_typed,
+    load_visible_entries, merge_active_head, mutate_doc_in_tx, read_candidate_doc_typed,
     read_candidate_live_and_inbox, read_doc_typed, record_model_usage_in_tx, spawn_generation_task,
     write_doc_diff,
 };
@@ -25,7 +25,8 @@ use crate::shared::model_types::{ModelResponse, ResolvedAgent, ToolContextOption
 use super::GenerationTaskHandler;
 use super::hooks::{create_hook_child_tasks, has_after_tools_terminate};
 use super::settle::{
-    completed_answer, inbox_allows_continuation, settle_run_inputs_in_tx, start_successor_if_needed,
+    completed_answer, inbox_allows_continuation, notify_run_end, settle_run_inputs_in_tx,
+    start_successor_if_needed,
 };
 
 fn spawn_one_tool_task(
@@ -166,6 +167,7 @@ struct PostToolsContext<'a> {
     cid: ConversationId,
     tid: TaskId,
     asst_eid: EntryId,
+    last_before: Option<EntryId>,
     settings: &'a HarnessSettings,
     active_start: &'a mut Option<EntryId>,
     now_ms: u64,
@@ -176,7 +178,7 @@ fn apply_post_tools_continuation_in_tx(
     live: &mut LiveState,
     inbox: &mut InboxState,
     ctx: &mut PostToolsContext<'_>,
-) -> Result<NextTaskState, SessionError> {
+) -> Result<(NextTaskState, Option<RunEnd>), SessionError> {
     live.tools.clear();
     live.nested_tools.clear();
     let applied = apply_boundary_in_tx(
@@ -216,7 +218,14 @@ fn apply_post_tools_continuation_in_tx(
             applied.placed_user_ids,
             applied.first_entry_id,
         )?;
-        return Ok(completed_answer(ctx.asst_eid));
+        let run_end = RunEnd::Unanswered {
+            task_id: ctx.tid,
+            reason: RunFailureReason::Reset.as_str().to_owned(),
+            detail: None,
+            first: first_entry,
+            last: ctx.last_before.or(Some(ctx.asst_eid)),
+        };
+        return Ok((completed_answer(ctx.asst_eid), Some(run_end)));
     }
 
     let next_gen = spawn_generation_task(w, ctx.cid)?;
@@ -224,7 +233,7 @@ fn apply_post_tools_continuation_in_tx(
         run.task_id = next_gen;
         run.inputs.extend(applied.placed_user_ids);
     }
-    Ok(completed_answer(ctx.asst_eid))
+    Ok((completed_answer(ctx.asst_eid), None))
 }
 
 impl GenerationTaskHandler {
@@ -734,42 +743,60 @@ impl GenerationTaskHandler {
         }
 
         let visible = load_visible_entries(&self.session, cid, None).await?;
+        let last_before = visible.last().map(|e| e.id);
         let mut active_start = active_range_start_from_visible(&visible);
         let settings = self.settings.clone();
         let now_ms = runtime.now_ms();
 
-        runtime
-            .commit(CommitOptions::default(), move |w, _cur| {
-                let _agent = apply_round_controls_in_tx(
-                    w,
-                    cid,
-                    tid,
-                    add_tools,
-                    handoff_text,
-                    &mut active_start,
-                )?;
-                let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
-                let next_state = if should_terminate {
-                    enter_terminate_finish_in_tx(w, &mut live, tid, asst_eid, now_ms)?
-                } else {
-                    apply_post_tools_continuation_in_tx(
+        let reset_end = runtime
+            .commit_with_read(
+                CommitOptions::default(),
+                async move |tx, _cur| tx.latest_active_head(cid).await,
+                move |w, _cur, fresh_head| {
+                    active_start = merge_active_head(active_start, fresh_head);
+                    let _agent = apply_round_controls_in_tx(
                         w,
-                        &mut live,
-                        &mut inbox,
-                        &mut PostToolsContext {
-                            cid,
-                            tid,
-                            asst_eid,
-                            settings: &settings,
-                            active_start: &mut active_start,
-                            now_ms,
-                        },
-                    )?
-                };
-                write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                Ok(Some(next_state))
-            })
-            .await
+                        cid,
+                        tid,
+                        add_tools,
+                        handoff_text,
+                        &mut active_start,
+                    )?;
+                    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
+                    let (next_state, reset_end) = if should_terminate {
+                        (
+                            enter_terminate_finish_in_tx(w, &mut live, tid, asst_eid, now_ms)?,
+                            None,
+                        )
+                    } else {
+                        apply_post_tools_continuation_in_tx(
+                            w,
+                            &mut live,
+                            &mut inbox,
+                            &mut PostToolsContext {
+                                cid,
+                                tid,
+                                asst_eid,
+                                last_before,
+                                settings: &settings,
+                                active_start: &mut active_start,
+                                now_ms,
+                            },
+                        )?
+                    };
+                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                    Ok((reset_end, Some(next_state)))
+                },
+            )
+            .await?;
+
+        if let Some(run_end) = reset_end {
+            let fresh_agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+            let resolved = self.extensions.resolve_agent(&fresh_agent);
+            let run_end_ctx = self.extensions.run_end_context(cid);
+            notify_run_end(&resolved, &run_end, &*run_end_ctx);
+        }
+        Ok(())
     }
 }
 

@@ -4,10 +4,10 @@ use pcode_backend_core::Clock;
 use pcode_contracts_core::AbortScope;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    ConversationId, ConversationOwnership, DocumentWatch, EntryId, OnWakeFn, ROOT_CONVERSATION_ID,
-    SchedulerOptions, Session, SessionError, SessionOptions, SignalDeliveryResult, SignalSpec,
-    Storage, StorageWrite, SubmissionId, SubmissionRecord, SubmissionStatus, TaskId, TaskOutcome,
-    TaskRecord, TaskRegistry, TaskScheduler, Wake, WatchEnd,
+    ConversationId, ConversationOwnership, DocumentWatch, EntryId, OnWakeFn, SchedulerOptions,
+    Session, SessionError, SessionOptions, SignalDeliveryResult, SignalSpec, Storage, StorageWrite,
+    SubmissionId, SubmissionRecord, SubmissionStatus, TaskId, TaskOutcome, TaskRecord,
+    TaskRegistry, TaskScheduler, Wake, WatchEnd,
 };
 use pcode_extension::{ExtensionBundle, HarnessReport};
 use pcode_harness_domain::{
@@ -182,17 +182,7 @@ impl Harness {
     }
 
     pub async fn root(&self) -> Result<ConversationId, HarnessError> {
-        if self
-            .session()
-            .get_conversation(ROOT_CONVERSATION_ID)
-            .await?
-            .is_some()
-        {
-            return Ok(ROOT_CONVERSATION_ID);
-        }
-        self.ensure_writable()?;
-        self.create_conversation(ConversationOwnership::Ownerless, None)
-            .await
+        commands::ensure_root_conversation(&self.session).await
     }
 
     pub async fn inspect(&self) -> Result<TaskGraph, HarnessError> {

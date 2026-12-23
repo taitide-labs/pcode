@@ -670,11 +670,18 @@ pub(super) struct CommittedToolIntent {
     pub(super) checkpoint: Option<JsonValue>,
 }
 
+struct SlotFallback {
+    details: Option<JsonValue>,
+    diagnostics: Vec<ToolDiagnostic>,
+    dropped_bytes: usize,
+    dropped_lines: usize,
+}
+
 async fn read_slot_fallback(
     session: &pcode_durable_engine::Session,
     cid: ConversationId,
     tid: TaskId,
-) -> Result<(Option<JsonValue>, Vec<ToolDiagnostic>), SessionError> {
+) -> Result<SlotFallback, SessionError> {
     let live: LiveState = read_doc_typed(session, cid, DOC_LIVE).await?;
     let slot = live
         .tools
@@ -682,14 +689,24 @@ async fn read_slot_fallback(
         .chain(live.nested_tools.iter())
         .find(|s| s.task_id == Some(tid));
     let Some(found) = slot else {
-        return Ok((None, Vec::new()));
+        return Ok(SlotFallback {
+            details: None,
+            diagnostics: Vec::new(),
+            dropped_bytes: 0,
+            dropped_lines: 0,
+        });
     };
-    let diags = found
+    let diagnostics = found
         .diagnostics
         .iter()
         .filter_map(|v| serde_json::from_value::<ToolDiagnostic>(v.clone()).ok())
         .collect();
-    Ok((found.details.clone(), diags))
+    Ok(SlotFallback {
+        details: found.details.clone(),
+        diagnostics,
+        dropped_bytes: found.dropped_bytes,
+        dropped_lines: found.dropped_lines,
+    })
 }
 
 fn validate_structured_output(
@@ -869,7 +886,9 @@ async fn build_executed_payload(
             detail: "expected ToolExecutionOutput::Result".to_owned(),
         });
     };
-    let (slot_details, mut diagnostics) = read_slot_fallback(session, cid, tid).await?;
+    let fallback = read_slot_fallback(session, cid, tid).await?;
+    let mut diagnostics = fallback.diagnostics;
+    let use_retained = explicit_output.is_none();
     let output_blocks = resolve_output_blocks(explicit_output, ctx, &mut diagnostics);
     diagnostics.extend(returned_diags);
     Ok(ToolResultPayload {
@@ -879,14 +898,22 @@ async fn build_executed_payload(
         parent,
         output: output_blocks,
         structured_output,
-        details: explicit_details.or(slot_details),
+        details: explicit_details.or(fallback.details),
         diagnostics,
         usage,
         control,
         settlement: ToolTaskSettlement::from_execution(invoke_outcome, is_error),
         skip_after_tool: false,
-        dropped_bytes: 0,
-        dropped_lines: 0,
+        dropped_bytes: if use_retained {
+            fallback.dropped_bytes
+        } else {
+            0
+        },
+        dropped_lines: if use_retained {
+            fallback.dropped_lines
+        } else {
+            0
+        },
     })
 }
 

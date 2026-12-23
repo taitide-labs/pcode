@@ -3,7 +3,7 @@ use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
     BoxFuture, CommitOptions, ConversationId, ConversationOwner, ConversationOwnership,
     DocumentAddress, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, EntryId,
-    EntryQuery, EntryRecord, Session, SignalSpec, SignalState, SubmissionId, TaskCreateOptions,
+    EntryRecord, Session, SignalSpec, SignalState, SubmissionId, TaskCreateOptions,
     TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome, TaskOwnership, TaskRecord,
     TaskRuntime, TaskScheduler, TaskStatus, WakeReason, ordinary_conversation_live_tasks,
 };
@@ -21,7 +21,9 @@ use pcode_harness_domain::{
 use pcode_harness_features::Reporter;
 use pcode_harness_features::automations::tool_call::{ResolvedOutputLimits, truncate_output};
 use pcode_harness_features::commands;
-use pcode_harness_features::doc_ops::{mutate_doc_in_tx, read_doc_typed};
+use pcode_harness_features::doc_ops::{
+    mutate_doc_in_tx, read_doc_typed, scan_visible_entries_page,
+};
 use pcode_harness_public::{AgentPatch, AgentState, HarnessSettings};
 use pcode_model::ModelRouter;
 use serde_json::json;
@@ -109,17 +111,8 @@ impl RunEndContext for ScopedRunEndContext {
         &'a self,
         query: &'a EntryPageQuery,
     ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
-        let entry_query = EntryQuery {
-            conversation_id: self.conversation_id,
-            min_entry_id: query.min_entry_id,
-            max_entry_id: query.max_entry_id,
-            order: query.order,
-        };
-        let limit = query.limit;
-        let cursor = query.cursor;
         Box::pin(async move {
-            self.session
-                .scan_entries(&entry_query, limit, cursor)
+            scan_visible_entries_page(&self.session, self.conversation_id, query)
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))
         })
@@ -705,17 +698,9 @@ impl HookContext for ScopedTaskContext<'_> {
         &'a self,
         query: &'a EntryPageQuery,
     ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
-        let entry_query = EntryQuery {
-            conversation_id: self.runtime.conversation_id(),
-            min_entry_id: query.min_entry_id,
-            max_entry_id: query.max_entry_id,
-            order: query.order,
-        };
-        let limit = query.limit;
-        let cursor = query.cursor;
+        let cid = self.runtime.conversation_id();
         Box::pin(async move {
-            self.session
-                .scan_entries(&entry_query, limit, cursor)
+            scan_visible_entries_page(&self.session, cid, query)
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))
         })
@@ -1001,17 +986,8 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
         conversation_id: ConversationId,
         query: &'a EntryPageQuery,
     ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
-        let entry_query = EntryQuery {
-            conversation_id,
-            min_entry_id: query.min_entry_id,
-            max_entry_id: query.max_entry_id,
-            order: query.order,
-        };
-        let limit = query.limit;
-        let cursor = query.cursor;
         Box::pin(async move {
-            self.session
-                .scan_entries(&entry_query, limit, cursor)
+            scan_visible_entries_page(&self.session, conversation_id, query)
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))
         })

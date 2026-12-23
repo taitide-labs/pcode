@@ -4,8 +4,8 @@ use pcode_contracts_core::{
 };
 use pcode_delta::{Change, JsonObject, JsonValue, Path, Segment};
 use pcode_durable_engine::{
-    CommitOptions, EntryQuery, JoinPolicy, NextTaskState, Persistence, Session, SessionError,
-    TaskEnvelopeData, TaskOwnership, TaskRecord, TaskRuntime, TaskStatus,
+    CommitOptions, JoinPolicy, NextTaskState, Persistence, Session, SessionError, TaskEnvelopeData,
+    TaskOwnership, TaskRecord, TaskRuntime, TaskStatus,
 };
 use pcode_extension::{AgentSnapshot, ExtensionError, HookContext};
 use pcode_harness_domain::{
@@ -22,6 +22,7 @@ use std::sync::Arc;
 use crate::commands::spawn_compaction_in_tx;
 use crate::shared::doc_ops::{
     conv_doc_addr, load_visible_entries, mutate_doc_in_tx, read_doc_typed,
+    scan_visible_entries_page,
 };
 use crate::shared::model_types::{
     DeferredPollOutcome, ModelCallOptions, ModelInfo, ModelProviderError, ModelRef, ModelRequest,
@@ -163,14 +164,7 @@ impl HookContext for OwnedGenerationHookContext {
         query: &'a EntryPageQuery,
     ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
         Box::pin(async move {
-            let durable_query = EntryQuery {
-                conversation_id: self.conversation_id,
-                min_entry_id: query.min_entry_id,
-                max_entry_id: query.max_entry_id,
-                order: query.order,
-            };
-            self.session
-                .scan_entries(&durable_query, query.limit, query.cursor)
+            scan_visible_entries_page(&self.session, self.conversation_id, query)
                 .await
                 .map_err(|err| ExtensionError::unavailable(err.to_string()))
         })

@@ -1,7 +1,7 @@
 use pcode_delta::{JsonValue, apply};
 use pcode_durable_engine::{
-    CommitObservation, CommitOptions, CommitPublication, ConversationId, DocumentContent,
-    DocumentId, DocumentScope, Session, StorageWrite, WatchEnd,
+    CommitObservation, CommitPublication, ConversationId, DocumentContent, DocumentId,
+    DocumentScope, Session, StorageWrite, WatchEnd,
 };
 use pcode_harness_domain::{HarnessError, ValidatedWindow};
 use pcode_harness_public::{ConversationView, ConversationWindow};
@@ -183,12 +183,9 @@ pub async fn watch_conversation_view(
     window: ConversationWindow,
 ) -> Result<ConversationViewWatch, HarnessError> {
     let validated = ValidatedWindow::try_from(window)?;
-    let session_for_observe = session.clone();
     let (loaded, commits) = session
-        .commit(CommitOptions::default(), async move |tx| {
-            let loaded = load_conversation_view_in_read_tx(&tx, conversation_id, validated).await?;
-            let commits = session_for_observe.observe_commits()?;
-            Ok(tx.read_only((loaded, commits)))
+        .read_and_observe_commits(async move |tx| {
+            load_conversation_view_in_read_tx(tx, conversation_id, validated).await
         })
         .await?;
 

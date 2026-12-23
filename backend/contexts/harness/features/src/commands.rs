@@ -12,7 +12,9 @@ pub use abort_conversation::{
 };
 pub use abort_submission::{AbortSubmissionResult, abort_submission};
 pub use configure_agent::{configure_agent, set_agent_state};
-pub use create_conversation::{create_conversation, create_conversation_in_tx};
+pub use create_conversation::{
+    create_conversation, create_conversation_in_tx, ensure_root_conversation,
+};
 pub use fork_conversation::fork_conversation;
 pub use reset_conversation::reset_conversation;
 pub use start_compaction::{spawn_compaction_in_tx, start_compaction};

@@ -20,7 +20,7 @@ use serde_json::json;
 use crate::commands::{BoundaryApplied, BoundaryParams, apply_boundary_in_tx};
 use crate::shared::doc_ops::{
     active_range_start_from_visible, append_user_input_entry, convert_partial_stream_in_tx,
-    encode_model_message, load_candidate_submissions, load_visible_entries,
+    encode_model_message, load_candidate_submissions, load_visible_entries, merge_active_head,
     read_candidate_live_and_inbox, read_doc_typed, record_model_usage_in_tx, settle_submission,
     spawn_generation_task, write_doc_diff,
 };
@@ -155,9 +155,10 @@ fn enter_finish_or_continue_in_tx(
         run.stage = RunStage::Active;
     }
 
-    if let Some(cont_blocks) = tr.yield_continue.take() {
-        let can_continue = inbox_allows_continuation(&inbox);
-        let applied = apply_final_boundary(
+    if let Some(cont_blocks) = tr.yield_continue.take()
+        && inbox_allows_continuation(&inbox)
+    {
+        let _applied = apply_final_boundary(
             w,
             tr.cid,
             tr.tid,
@@ -166,31 +167,12 @@ fn enter_finish_or_continue_in_tx(
             tr.active_start,
             tr.now_ms,
         )?;
-        if can_continue && applied.placed_user_ids.is_empty() && !applied.placed_reset {
-            let _ceid = append_user_input_entry(w, tr.cid, cont_blocks, None, None, Some(tr.tid))?;
-            let next_gen = spawn_generation_task(w, tr.cid)?;
-            if let Some(ref mut run) = live.run {
-                run.task_id = next_gen;
-                run.turns = 0;
-            }
-            write_doc_diff(w, tr.cid, &live_doc_spec(), &live)?;
-            return Ok(Some(completed_answer(tr.answer_eid)));
+        let _ceid = append_user_input_entry(w, tr.cid, cont_blocks, None, None, Some(tr.tid))?;
+        let next_gen = spawn_generation_task(w, tr.cid)?;
+        if let Some(ref mut run) = live.run {
+            run.task_id = next_gen;
+            run.turns = 0;
         }
-        settle_run_inputs_in_tx(
-            w,
-            &mut live,
-            SubmissionStatus::Done,
-            Some(tr.answer_eid),
-            None,
-            tr.now_ms,
-        )?;
-        start_successor_if_needed(
-            w,
-            tr.cid,
-            &mut live,
-            applied.placed_user_ids,
-            applied.first_entry_id,
-        )?;
         write_doc_diff(w, tr.cid, &live_doc_spec(), &live)?;
         return Ok(Some(completed_answer(tr.answer_eid)));
     }
@@ -220,6 +202,86 @@ fn enter_finish_or_continue_in_tx(
     Ok(Some(NextTaskState::Running {
         checkpoint: finish_cp,
     }))
+}
+
+struct TurnLimitYieldCtx<'a> {
+    cid: ConversationId,
+    tid: TaskId,
+    answer_eid: EntryId,
+    turns: u32,
+    last_before: Option<EntryId>,
+    settings: &'a HarnessSettings,
+    active_start: &'a mut Option<EntryId>,
+    now_ms: u64,
+}
+
+fn settle_turn_limit_yield_in_tx(
+    w: &mut WriteTx<'_>,
+    cont_blocks: Option<Vec<UserContentBlock>>,
+    ctx: &mut TurnLimitYieldCtx<'_>,
+) -> Result<(Option<RunEnd>, Option<NextTaskState>), SessionError> {
+    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, ctx.cid)?;
+    live.tools.clear();
+    live.nested_tools.clear();
+    if let Some(blocks) = cont_blocks
+        && inbox_allows_continuation(&inbox)
+    {
+        let _ceid = append_user_input_entry(w, ctx.cid, blocks, None, None, Some(ctx.tid))?;
+        let next_gen = spawn_generation_task(w, ctx.cid)?;
+        if let Some(ref mut run) = live.run {
+            run.task_id = next_gen;
+            run.turns = 0;
+        }
+        write_doc_diff(w, ctx.cid, &live_doc_spec(), &live)?;
+        return Ok((None, Some(completed_answer(ctx.answer_eid))));
+    }
+    let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
+    let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
+    let detail = format!("{} turns", ctx.turns);
+    settle_run_inputs_in_tx(
+        w,
+        &mut live,
+        SubmissionStatus::Unanswered,
+        None,
+        Some(RunFailureReason::TurnLimit.as_str()),
+        ctx.now_ms,
+    )?;
+    live.run_failure = Some(RunFailure {
+        task_id: ctx.tid,
+        inputs: failed_inputs,
+        reason: RunFailureReason::TurnLimit,
+        detail: Some(detail.clone()),
+        first_entry,
+    });
+    apply_after_failed_run_policy(
+        w,
+        ctx.cid,
+        &mut live,
+        &mut inbox,
+        ctx.settings,
+        ctx.active_start,
+        ctx.now_ms,
+    )?;
+    write_doc_diff(w, ctx.cid, &live_doc_spec(), &live)?;
+    let run_end = RunEnd::Unanswered {
+        task_id: ctx.tid,
+        reason: RunFailureReason::TurnLimit.as_str().to_owned(),
+        detail: Some(detail.clone()),
+        first: first_entry,
+        last: ctx.last_before,
+    };
+    Ok((
+        Some(run_end),
+        Some(NextTaskState::Terminal {
+            outcome: TaskOutcome::Failed {
+                error: TaskOutcomeError {
+                    message: detail,
+                    detail: None,
+                },
+                result: None,
+            },
+        }),
+    ))
 }
 
 impl GenerationTaskHandler {
@@ -343,41 +405,51 @@ impl GenerationTaskHandler {
         let reporter = self.reporter.clone();
 
         runtime
-            .commit(CommitOptions::default(), move |w, _cur| {
-                let answer_eid =
-                    append_answer_and_usage(w, cid, tid, &response.message, &model_key)?;
-                let spawned = create_hook_child_tasks(w, cid, tid, &tasks, &task_reg, &reporter)?;
-                if spawned.is_empty() {
-                    return enter_finish_or_continue_in_tx(
-                        w,
-                        &mut FinishTransition {
-                            cid,
-                            tid,
-                            answer_eid,
-                            yield_continue: None,
-                            settings: &settings,
-                            active_start: &mut active_start,
-                            now_ms,
-                        },
-                    );
-                }
-                let (mut live, _inbox) = read_candidate_live_and_inbox(w, cid)?;
-                live.generation_message = None;
-                if let Some(ref mut run) = live.run {
-                    run.stage = RunStage::Yielding { answer: answer_eid };
-                }
-                write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                let cp = GenerationCheckpoint::Yield {
-                    answer: answer_eid,
-                    tasks: spawned.clone(),
-                }
-                .to_json()?;
-                Ok(Some(NextTaskState::Waiting {
-                    checkpoint: cp,
-                    on: spawned,
-                    policy: JoinPolicy::AllSettled,
-                }))
-            })
+            .commit_with_read(
+                CommitOptions::default(),
+                async move |tx, _cur| tx.latest_active_head(cid).await,
+                move |w, _cur, fresh_head| {
+                    active_start = merge_active_head(active_start, fresh_head);
+                    let answer_eid =
+                        append_answer_and_usage(w, cid, tid, &response.message, &model_key)?;
+                    let spawned =
+                        create_hook_child_tasks(w, cid, tid, &tasks, &task_reg, &reporter)?;
+                    if spawned.is_empty() {
+                        let next = enter_finish_or_continue_in_tx(
+                            w,
+                            &mut FinishTransition {
+                                cid,
+                                tid,
+                                answer_eid,
+                                yield_continue: None,
+                                settings: &settings,
+                                active_start: &mut active_start,
+                                now_ms,
+                            },
+                        )?;
+                        return Ok(((), next));
+                    }
+                    let (mut live, _inbox) = read_candidate_live_and_inbox(w, cid)?;
+                    live.generation_message = None;
+                    if let Some(ref mut run) = live.run {
+                        run.stage = RunStage::Yielding { answer: answer_eid };
+                    }
+                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                    let cp = GenerationCheckpoint::Yield {
+                        answer: answer_eid,
+                        tasks: spawned.clone(),
+                    }
+                    .to_json()?;
+                    Ok((
+                        (),
+                        Some(NextTaskState::Waiting {
+                            checkpoint: cp,
+                            on: spawned,
+                            policy: JoinPolicy::AllSettled,
+                        }),
+                    ))
+                },
+            )
             .await
     }
 
@@ -427,22 +499,28 @@ impl GenerationTaskHandler {
         let now_ms = runtime.now_ms();
 
         runtime
-            .commit(CommitOptions::default(), move |w, _cur| {
-                let answer_eid =
-                    append_answer_and_usage(w, cid, tid, &response.message, &model_key)?;
-                enter_finish_or_continue_in_tx(
-                    w,
-                    &mut FinishTransition {
-                        cid,
-                        tid,
-                        answer_eid,
-                        yield_continue,
-                        settings: &settings,
-                        active_start: &mut active_start,
-                        now_ms,
-                    },
-                )
-            })
+            .commit_with_read(
+                CommitOptions::default(),
+                async move |tx, _cur| tx.latest_active_head(cid).await,
+                move |w, _cur, fresh_head| {
+                    active_start = merge_active_head(active_start, fresh_head);
+                    let answer_eid =
+                        append_answer_and_usage(w, cid, tid, &response.message, &model_key)?;
+                    let next = enter_finish_or_continue_in_tx(
+                        w,
+                        &mut FinishTransition {
+                            cid,
+                            tid,
+                            answer_eid,
+                            yield_continue,
+                            settings: &settings,
+                            active_start: &mut active_start,
+                            now_ms,
+                        },
+                    )?;
+                    Ok(((), next))
+                },
+            )
             .await
     }
 
@@ -476,80 +554,58 @@ impl GenerationTaskHandler {
         }
 
         let visible = load_visible_entries(&self.session, cid, None).await?;
+        let last_before = visible.last().map(|e| e.id);
         let mut active_start = active_range_start_from_visible(&visible);
         let settings = self.settings.clone();
         let now_ms = runtime.now_ms();
 
-        runtime
-            .commit(CommitOptions::default(), move |w, _cur| {
-                if is_turn_limit_yield {
-                    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
-                    live.tools.clear();
-                    live.nested_tools.clear();
-                    if let Some(blocks) = cont_blocks
-                        && inbox_allows_continuation(&inbox)
-                    {
-                        let _ceid = append_user_input_entry(w, cid, blocks, None, None, Some(tid))?;
-                        let next_gen = spawn_generation_task(w, cid)?;
-                        if let Some(ref mut run) = live.run {
-                            run.task_id = next_gen;
-                            run.turns = 0;
-                        }
-                        write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                        return Ok(Some(completed_answer(answer_eid)));
-                    }
-                    let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
-                    let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
-                    settle_run_inputs_in_tx(
-                        w,
-                        &mut live,
-                        SubmissionStatus::Unanswered,
-                        None,
-                        Some(RunFailureReason::TurnLimit.as_str()),
-                        now_ms,
-                    )?;
-                    live.run_failure = Some(RunFailure {
-                        task_id: tid,
-                        inputs: failed_inputs,
-                        reason: RunFailureReason::TurnLimit,
-                        detail: Some(format!("{turns} turns")),
-                        first_entry,
-                    });
-                    apply_after_failed_run_policy(
-                        w,
-                        cid,
-                        &mut live,
-                        &mut inbox,
-                        &settings,
-                        &mut active_start,
-                        now_ms,
-                    )?;
-                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                    return Ok(Some(NextTaskState::Terminal {
-                        outcome: TaskOutcome::Failed {
-                            error: TaskOutcomeError {
-                                message: format!("{turns} turns"),
-                                detail: None,
+        let turn_limit_end = runtime
+            .commit_with_read(
+                CommitOptions::default(),
+                async move |tx, _cur| tx.latest_active_head(cid).await,
+                move |w, _cur, fresh_head| {
+                    active_start = merge_active_head(active_start, fresh_head);
+                    if is_turn_limit_yield {
+                        return settle_turn_limit_yield_in_tx(
+                            w,
+                            cont_blocks,
+                            &mut TurnLimitYieldCtx {
+                                cid,
+                                tid,
+                                answer_eid,
+                                turns,
+                                last_before,
+                                settings: &settings,
+                                active_start: &mut active_start,
+                                now_ms,
                             },
-                            result: None,
-                        },
-                    }));
-                }
+                        );
+                    }
 
-                enter_finish_or_continue_in_tx(
-                    w,
-                    &mut FinishTransition {
-                        cid,
-                        tid,
-                        answer_eid,
-                        yield_continue: cont_blocks,
-                        settings: &settings,
-                        active_start: &mut active_start,
-                        now_ms,
-                    },
-                )
-            })
-            .await
+                    let next = enter_finish_or_continue_in_tx(
+                        w,
+                        &mut FinishTransition {
+                            cid,
+                            tid,
+                            answer_eid,
+                            yield_continue: cont_blocks,
+                            settings: &settings,
+                            active_start: &mut active_start,
+                            now_ms,
+                        },
+                    )?;
+                    Ok((None, next))
+                },
+            )
+            .await?;
+
+        if let Some(run_end) = turn_limit_end {
+            let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+            let resolved = self.extensions.resolve_agent(&agent);
+            let run_end_ctx = self.extensions.run_end_context(cid);
+            notify_run_end(&resolved, &run_end, &*run_end_ctx);
+        }
+        Ok(())
     }
 
     pub(super) async fn run_finish_phase(
@@ -579,8 +635,9 @@ impl GenerationTaskHandler {
         let ended_now = runtime
             .commit_with_read(
                 CommitOptions::default(),
-                async move |_tx, _cur| Ok(()),
-                move |w, _cur, ()| {
+                async move |tx, _cur| tx.latest_active_head(cid).await,
+                move |w, _cur, fresh_head| {
+                    active_start = merge_active_head(active_start, fresh_head);
                     if !after_run_reqs.is_empty() {
                         let spawned = create_hook_child_tasks(
                             w,
@@ -660,28 +717,33 @@ impl GenerationTaskHandler {
         let now_ms = runtime.now_ms();
 
         runtime
-            .commit(CommitOptions::default(), move |w, _cur| {
-                let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
-                live.run = None;
-                let applied = apply_final_boundary(
-                    w,
-                    cid,
-                    tid,
-                    &mut inbox,
-                    &settings,
-                    &mut active_start,
-                    now_ms,
-                )?;
-                start_successor_if_needed(
-                    w,
-                    cid,
-                    &mut live,
-                    applied.placed_user_ids,
-                    applied.first_entry_id,
-                )?;
-                write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                Ok(Some(completed_answer(answer_eid)))
-            })
+            .commit_with_read(
+                CommitOptions::default(),
+                async move |tx, _cur| tx.latest_active_head(cid).await,
+                move |w, _cur, fresh_head| {
+                    active_start = merge_active_head(active_start, fresh_head);
+                    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
+                    live.run = None;
+                    let applied = apply_final_boundary(
+                        w,
+                        cid,
+                        tid,
+                        &mut inbox,
+                        &settings,
+                        &mut active_start,
+                        now_ms,
+                    )?;
+                    start_successor_if_needed(
+                        w,
+                        cid,
+                        &mut live,
+                        applied.placed_user_ids,
+                        applied.first_entry_id,
+                    )?;
+                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                    Ok(((), Some(completed_answer(answer_eid))))
+                },
+            )
             .await?;
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
@@ -718,8 +780,9 @@ impl GenerationTaskHandler {
         let (first_entry, partial_eid) = runtime
             .commit_with_read(
                 CommitOptions::default(),
-                async move |_tx, _cur| Ok(()),
-                move |w, _cur, ()| {
+                async move |tx, _cur| tx.latest_active_head(cid).await,
+                move |w, _cur, fresh_head| {
+                    active_start = merge_active_head(active_start, fresh_head);
                     let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
                     let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
                     let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
