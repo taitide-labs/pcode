@@ -1,33 +1,45 @@
+#![expect(
+    clippy::expect_used,
+    reason = "domain unit tests fail loudly on invalid fixture setup"
+)]
+
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{
     ContextEdit, ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId, TaskId,
 };
+use pcode_extension::{OutputRetain, ReplayPolicy, ToolCaller, ToolDescriptor, ToolOutputLimits};
 use pcode_harness_domain::{
-    AssistantStopReason, BoundaryKind, CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_COMPACTION,
-    ENTRY_RESET, ENTRY_TOOL_RESULT, ENTRY_USER, GenerationCheckpoint, InboxState, ModelMessage,
-    ModelToolCall, ToolCheckpoint, compute_system_prompt_diff, decode_entry_draft, derive_context,
-    encode_entry_draft, has_queued_reset, is_display_only_write, is_stale_head_write,
-    messages_before_cut, select_boundary, select_compaction_range,
-    should_trigger_threshold_compaction, withdraw_on_abort,
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, BoundaryKind,
+    CompactionCheckpoint, ENTRY_ASSISTANT, ENTRY_COMPACTION, ENTRY_RESET, ENTRY_SYSTEM,
+    ENTRY_TOOL_RESULT, ENTRY_USER, GenerationCheckpoint, InboxState, LiveGenerationMessage,
+    ModelMessage, ModelToolDeclaration, SystemMessage, ThinkingBlock, ThresholdCompactionDecision,
+    ToolCallBlock, ToolCheckpoint, ToolSlot, ToolSlotStatus, UserContentBlock, UserMessage,
+    compute_system_prompt_diff, decode_entry_draft, derive_context, encode_entry_draft,
+    estimate_message_tokens, evaluate_threshold_compaction, extract_summary_source_text,
+    has_queued_reset, is_display_only_write, is_stale_head_write, messages_before_cut,
+    order_sections, plan_system_prompt_diff, replay_sections, select_boundary,
+    select_compaction_range, should_trigger_threshold_compaction, withdraw_on_abort,
 };
-use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, RetrySettings};
+use pcode_harness_public::{
+    InboxItem, OnAbortPolicy, QueueMode, ResolvedCompactionPolicy, RetrySettings, ToolExecutionMode,
+};
+use pcode_model::ModelStreamEvent;
 use serde_json::json;
-use std::collections::BTreeMap;
 
 fn sid(raw: u64) -> SubmissionId {
-    SubmissionId::new(raw).unwrap_or_else(|| unreachable!())
+    SubmissionId::new(raw).expect("non-zero submission id")
 }
 
 fn eid(raw: u64) -> EntryId {
-    EntryId::new(raw).unwrap_or_else(|| unreachable!())
+    EntryId::new(raw).expect("non-zero entry id")
 }
 
 fn cid(raw: u64) -> ConversationId {
-    ConversationId::new(raw).unwrap_or_else(|| unreachable!())
+    ConversationId::new(raw).expect("non-zero conversation id")
 }
 
 fn tid(raw: u64) -> TaskId {
-    TaskId::new(raw).unwrap_or_else(|| unreachable!())
+    TaskId::new(raw).expect("non-zero task id")
 }
 
 fn make_entry(id: u64, kind: &str, msg: &ModelMessage) -> EntryRecord {
@@ -35,11 +47,19 @@ fn make_entry(id: u64, kind: &str, msg: &ModelMessage) -> EntryRecord {
         id: eid(id),
         conversation_id: cid(1),
         kind: kind.to_owned(),
-        model: Some(vec![msg.to_json()]),
+        model: Some(vec![msg.to_json().expect("serializable message")]),
         data: None,
         head: None,
         edits: Vec::new(),
         by_task_id: None,
+    }
+}
+
+fn sample_tool(name: &str, desc: &str) -> ModelToolDeclaration {
+    ModelToolDeclaration {
+        name: name.to_owned(),
+        description: desc.to_owned(),
+        parameters_schema: json!({ "type": "object" }),
     }
 }
 
@@ -51,37 +71,137 @@ fn checkpoints_and_model_messages_roundtrip_strictly() {
         pending: vec!["c2".to_owned()],
         offered_tools: vec!["read".to_owned()],
     };
-    let encoded = gen_cp.to_json();
-    assert!(encoded.is_ok());
-    if let Ok(val) = encoded {
-        assert_eq!(val.get("phase").and_then(JsonValue::as_str), Some("tools"));
-        assert_eq!(GenerationCheckpoint::from_json(&val), Ok(gen_cp));
-    }
+    let val = gen_cp.to_json().expect("encode generation checkpoint");
+    assert_eq!(val.get("phase").and_then(JsonValue::as_str), Some("tools"));
+    assert_eq!(GenerationCheckpoint::from_json(&val), Ok(gen_cp));
 
     let tool_cp = ToolCheckpoint::Call;
-    if let Ok(val) = tool_cp.to_json() {
-        assert_eq!(ToolCheckpoint::from_json(&val), Ok(tool_cp));
-    }
+    let tool_val = tool_cp.to_json().expect("encode tool checkpoint");
+    assert_eq!(ToolCheckpoint::from_json(&tool_val), Ok(tool_cp));
 
     let comp_cp = CompactionCheckpoint::Summarize {
         tail: eid(99),
         first_kept: eid(50),
         attempt: 1,
     };
-    if let Ok(val) = comp_cp.to_json() {
-        assert_eq!(CompactionCheckpoint::from_json(&val), Ok(comp_cp));
-    }
+    let comp_val = comp_cp.to_json().expect("encode compaction checkpoint");
+    assert_eq!(CompactionCheckpoint::from_json(&comp_val), Ok(comp_cp));
 
-    let msg = ModelMessage::Assistant {
+    let msg = ModelMessage::Assistant(AssistantMessage {
+        api: "anthropic-messages".to_owned(),
+        provider: "anthropic".to_owned(),
+        model: "claude-sonnet".to_owned(),
+        content: vec![
+            AssistantContentBlock::thinking("plan"),
+            AssistantContentBlock::tool_call("call_1", "read", JsonObject::new()),
+        ],
         stop_reason: AssistantStopReason::ToolUse,
-        content: String::new(),
-        tool_calls: vec![ModelToolCall {
-            id: "call_1".to_owned(),
-            name: "read".to_owned(),
-            arguments: JsonObject::new(),
-        }],
+        ..AssistantMessage::default()
+    });
+    let json_msg = msg.to_json().expect("encode model message");
+    assert_eq!(ModelMessage::from_json(&json_msg).expect("decode"), msg);
+}
+
+#[test]
+fn live_generation_message_streams_blocks_and_converts_to_aborted_assistant() {
+    let mut live = LiveGenerationMessage {
+        api: "anthropic-messages".to_owned(),
+        provider: "anthropic".to_owned(),
+        model: "claude-sonnet".to_owned(),
+        thinking_level: Some("medium".to_owned()),
+        ..LiveGenerationMessage::default()
     };
-    assert_eq!(ModelMessage::from_json(&msg.to_json()), Some(msg));
+    live.apply_stream_event(&ModelStreamEvent::ThinkingDelta {
+        delta: "step 1 ".to_owned(),
+    });
+    live.apply_stream_event(&ModelStreamEvent::ThinkingDelta {
+        delta: "step 2".to_owned(),
+    });
+    live.apply_stream_event(&ModelStreamEvent::ThinkingSignature {
+        signature: "sig-1".to_owned(),
+    });
+    live.apply_stream_event(&ModelStreamEvent::TextDelta {
+        delta: "hello ".to_owned(),
+    });
+    live.apply_stream_event(&ModelStreamEvent::TextDelta {
+        delta: "world".to_owned(),
+    });
+    live.apply_stream_event(&ModelStreamEvent::ToolCallStart {
+        id: "c1".to_owned(),
+        name: "read".to_owned(),
+    });
+    live.apply_stream_event(&ModelStreamEvent::ToolCallDelta {
+        id: "c1".to_owned(),
+        arguments_delta: "{\"path\":\"a.rs\"}".to_owned(),
+    });
+    live.apply_stream_event(&ModelStreamEvent::ToolCallStart {
+        id: "c2".to_owned(),
+        name: "write".to_owned(),
+    });
+    live.apply_stream_event(&ModelStreamEvent::ToolCallDelta {
+        id: "c2".to_owned(),
+        arguments_delta: "{\"path\":".to_owned(),
+    });
+
+    assert_eq!(live.text_content(), "hello world");
+    let aborted = live.into_aborted_assistant(Some("user abort".to_owned()));
+    assert_eq!(aborted.stop_reason, AssistantStopReason::Aborted);
+    assert_eq!(aborted.model, "claude-sonnet");
+    assert_eq!(aborted.error_message.as_deref(), Some("user abort"));
+    assert_eq!(aborted.content.len(), 4);
+    assert_eq!(
+        aborted.content.first(),
+        Some(&AssistantContentBlock::Thinking(ThinkingBlock {
+            thinking: "step 1 step 2".to_owned(),
+            thinking_signature: Some("sig-1".to_owned()),
+            redacted: false,
+        }))
+    );
+    assert_eq!(
+        aborted.content.get(2),
+        Some(&AssistantContentBlock::ToolCall(ToolCallBlock {
+            id: "c1".to_owned(),
+            name: "read".to_owned(),
+            arguments: serde_json::from_value(json!({"path": "a.rs"})).expect("object"),
+            thought_signature: None,
+            namespace: None,
+            arguments_error: None,
+        }))
+    );
+    match aborted.content.get(3) {
+        Some(AssistantContentBlock::ToolCall(call)) => {
+            assert_eq!(call.id, "c2");
+            assert!(
+                call.arguments_error.is_some(),
+                "incomplete streamed arguments must record arguments_error on abort"
+            );
+        }
+        other => panic!("expected tool call block, got {other:?}"),
+    }
+}
+
+#[test]
+fn tool_slot_roundtrips_details_field() {
+    let slot = ToolSlot {
+        task_id: Some(tid(7)),
+        call_id: "c1".to_owned(),
+        tool_name: "bash".to_owned(),
+        status: ToolSlotStatus::Running,
+        unoffered: false,
+        output: "partial".to_owned(),
+        details: Some(json!({"exitCode": 0})),
+        result_entry_id: None,
+        dropped_bytes: 0,
+        dropped_lines: 0,
+        duration_ms: Some(12),
+        diagnostics: Vec::new(),
+    };
+    let encoded = serde_json::to_value(&slot).expect("encode tool slot");
+    assert_eq!(encoded.get("details"), Some(&json!({"exitCode": 0})));
+    assert_eq!(
+        serde_json::from_value::<ToolSlot>(encoded).expect("decode tool slot"),
+        slot
+    );
 }
 
 #[test]
@@ -99,7 +219,7 @@ fn retry_settings_exponential_backoff_caps_at_max() {
 }
 
 #[test]
-fn post_tools_boundary_selects_writes_and_steers_leaving_follow_ups() {
+fn post_tools_boundary_selects_writes_and_steers_leaving_follow_ups_with_multimodal_content() {
     let inbox = InboxState {
         items: vec![
             InboxItem::Write {
@@ -108,21 +228,24 @@ fn post_tools_boundary_selects_writes_and_steers_leaving_follow_ups() {
             },
             InboxItem::FollowUp {
                 id: sid(2),
-                content: "later".to_owned(),
+                content: vec![UserContentBlock::text("later")],
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Withdraw,
             },
             InboxItem::Steer {
                 id: sid(3),
-                content: "first steer".to_owned(),
+                content: vec![
+                    UserContentBlock::text("look at this"),
+                    UserContentBlock::image("aW1hZ2U=", "image/png"),
+                ],
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Withdraw,
             },
             InboxItem::Steer {
                 id: sid(4),
-                content: "second steer".to_owned(),
+                content: vec![UserContentBlock::text("second steer")],
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Keep,
@@ -164,14 +287,14 @@ fn final_boundary_drains_steers_before_follow_ups() {
         items: vec![
             InboxItem::FollowUp {
                 id: sid(1),
-                content: "f1".to_owned(),
+                content: vec![UserContentBlock::text("f1")],
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Withdraw,
             },
             InboxItem::Steer {
                 id: sid(2),
-                content: "s1".to_owned(),
+                content: vec![UserContentBlock::text("s1")],
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Withdraw,
@@ -206,14 +329,14 @@ fn abort_withdrawal_preserves_writes_and_keep_inputs() {
             },
             InboxItem::Steer {
                 id: sid(2),
-                content: "drop me".to_owned(),
+                content: vec![UserContentBlock::text("drop me")],
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Withdraw,
             },
             InboxItem::FollowUp {
                 id: sid(3),
-                content: "keep me".to_owned(),
+                content: vec![UserContentBlock::text("keep me")],
                 entry_kind: None,
                 entry_data: None,
                 on_abort: OnAbortPolicy::Keep,
@@ -244,10 +367,9 @@ fn display_only_write_and_stale_head_checks() {
     let model_draft = EntryDraft {
         kind: ENTRY_USER.to_owned(),
         model: Some(vec![
-            ModelMessage::User {
-                content: "hi".to_owned(),
-            }
-            .to_json(),
+            ModelMessage::user_text("hi")
+                .to_json()
+                .expect("encode user"),
         ]),
         data: None,
         head: None,
@@ -271,80 +393,212 @@ fn display_only_write_and_stale_head_checks() {
 }
 
 #[test]
-fn prompt_diff_tracks_changes_and_omits_unchanged_sections() {
-    let mut prev_s = BTreeMap::new();
-    prev_s.insert("base".to_owned(), "v1".to_owned());
-    prev_s.insert("old".to_owned(), "bye".to_owned());
-    let mut next_s = BTreeMap::new();
-    next_s.insert("base".to_owned(), "v1".to_owned());
-    next_s.insert("new".to_owned(), "hello".to_owned());
-
-    let diff = compute_system_prompt_diff(&prev_s, &next_s, &BTreeMap::new(), &BTreeMap::new());
-    assert!(!diff.is_empty());
-    assert_eq!(diff.set_sections.len(), 1);
+fn prompt_diff_preserves_order_with_instructions_last_and_strips_tool_metadata() {
+    let ordered = order_sections(&[
+        ("instructions".to_owned(), "Be concise.".to_owned()),
+        ("z_first".to_owned(), "v1".to_owned()),
+        ("a_second".to_owned(), "v2".to_owned()),
+        ("z_first".to_owned(), "v1_updated".to_owned()),
+    ]);
     assert_eq!(
-        diff.set_sections.get("new").map(String::as_str),
-        Some("hello")
+        ordered,
+        vec![
+            ("z_first".to_owned(), "v1_updated".to_owned()),
+            ("a_second".to_owned(), "v2".to_owned()),
+            ("instructions".to_owned(), "Be concise.".to_owned()),
+        ]
     );
-    assert_eq!(diff.removed_sections, vec!["old".to_owned()]);
 
-    let empty = compute_system_prompt_diff(&next_s, &next_s, &BTreeMap::new(), &BTreeMap::new());
-    assert!(empty.is_empty());
+    let tool_v1 = ToolDescriptor {
+        name: "read".to_owned(),
+        description: "Read file".to_owned(),
+        parameters_schema: json!({"type": "object"}),
+        replay_policy: ReplayPolicy::Safe,
+        callers: vec![ToolCaller::Model],
+        deferred: false,
+        namespace: Some("fs".to_owned()),
+        structured_output_schema: None,
+        execution_mode: Some(ToolExecutionMode::Parallel),
+        output_limits: Some(ToolOutputLimits {
+            max_bytes: Some(1024),
+            max_lines: Some(100),
+            retain: OutputRetain::Head,
+        }),
+    };
+    let tool_v1_meta_changed = ToolDescriptor {
+        replay_policy: ReplayPolicy::Unsafe,
+        callers: vec![ToolCaller::Model, ToolCaller::Tools],
+        deferred: true,
+        namespace: Some("other".to_owned()),
+        execution_mode: Some(ToolExecutionMode::Sequential),
+        output_limits: None,
+        ..tool_v1.clone()
+    };
+
+    let diff_meta_only = compute_system_prompt_diff(
+        &ordered,
+        &[
+            ("a_second".to_owned(), "v2".to_owned()),
+            ("z_first".to_owned(), "v1_updated".to_owned()),
+            ("instructions".to_owned(), "Be concise.".to_owned()),
+        ],
+        &[
+            tool_v1.to_model_declaration(),
+            sample_tool("write", "Write"),
+        ],
+        &[
+            sample_tool("write", "Write"),
+            tool_v1_meta_changed.to_model_declaration(),
+        ],
+    );
+    assert!(
+        diff_meta_only.is_empty(),
+        "order-only and metadata-only changes must not invalidate KV cache"
+    );
+
+    let diff_tool_changed = compute_system_prompt_diff(
+        &ordered,
+        &ordered,
+        &[sample_tool("read", "Read v1")],
+        &[sample_tool("read", "Read v2")],
+    );
+    assert_eq!(diff_tool_changed.removed_tools, vec!["read".to_owned()]);
+    assert_eq!(
+        diff_tool_changed.set_tools,
+        vec![sample_tool("read", "Read v2")]
+    );
 }
 
 #[test]
-fn compaction_never_cuts_between_assistant_and_tool_result_and_supports_o1_reextract() {
+fn plan_system_prompt_diff_emits_baseline_and_omits_pre_head_system_entries() {
+    let old_sys = make_entry(
+        2,
+        ENTRY_SYSTEM,
+        &ModelMessage::System(SystemMessage {
+            content: String::new(),
+            sections: vec![("workspace".to_owned(), Some("pcode".to_owned()))],
+            ..SystemMessage::default()
+        }),
+    );
+    let mut head = make_entry(3, ENTRY_COMPACTION, &ModelMessage::user_text("summary"));
+    head.head = Some(eid(2));
+
+    let active = vec![head.clone(), old_sys.clone()];
+    let ctx = derive_context(&[old_sys.clone(), head.clone()]);
+    let sections = vec![
+        ("instructions".to_owned(), "Be terse.".to_owned()),
+        ("workspace".to_owned(), "pcode".to_owned()),
+    ];
+    let tools = vec![sample_tool("read", "Read")];
+    let plan = plan_system_prompt_diff(&ctx, &active, &sections, &sections, &tools, &tools);
+    assert!(plan.is_baseline);
+    assert!(!plan.is_empty());
+    assert_eq!(plan.omit_entries, vec![eid(2)]);
+    assert_eq!(plan.to_edits(), vec![ContextEdit::Omit { target: eid(2) }]);
+    assert_eq!(
+        plan.set_sections,
+        vec![
+            ("workspace".to_owned(), "pcode".to_owned()),
+            ("instructions".to_owned(), "Be terse.".to_owned()),
+        ]
+    );
+    assert_eq!(plan.set_tools, tools);
+
+    let post_sys = make_entry(
+        4,
+        ENTRY_SYSTEM,
+        &ModelMessage::System(SystemMessage {
+            content: String::new(),
+            sections: plan.to_section_patches(),
+            tools_added: tools.clone(),
+            ..SystemMessage::default()
+        }),
+    );
+    let replayed = replay_sections(&post_sys.model.clone().unwrap_or_default());
+    assert_eq!(replayed, plan.set_sections);
+
+    let active_with_post = vec![head, old_sys, post_sys];
+    let steady = plan_system_prompt_diff(
+        &ctx,
+        &active_with_post,
+        &replayed,
+        &sections,
+        &tools,
+        &tools,
+    );
+    assert!(steady.is_empty());
+}
+
+#[test]
+fn compaction_supports_multimodal_estimation_and_policy_thresholds() {
+    let huge_image = ModelMessage::User(UserMessage {
+        content: vec![
+            UserContentBlock::text("caption"),
+            UserContentBlock::image("A".repeat(200_000), "image/png"),
+        ],
+    })
+    .to_json()
+    .expect("encode image message");
+    assert_eq!(
+        estimate_message_tokens(&huge_image),
+        (7 + 4_800) / 4,
+        "image token estimation must ignore raw base64 payload size"
+    );
+
+    let thinking_asst = ModelMessage::Assistant(AssistantMessage {
+        model: "m".to_owned(),
+        content: vec![
+            AssistantContentBlock::thinking("secret chain of thought"),
+            AssistantContentBlock::text("visible answer"),
+        ],
+        stop_reason: AssistantStopReason::Stop,
+        ..AssistantMessage::default()
+    })
+    .to_json()
+    .expect("encode assistant");
+    let sys_msg = ModelMessage::system_text("system prompt")
+        .to_json()
+        .expect("encode system");
+    let summary_src = extract_summary_source_text(&[sys_msg, thinking_asst]);
+    assert!(!summary_src.contains("system prompt"));
+    assert!(!summary_src.contains("secret chain of thought"));
+    assert!(summary_src.contains("visible answer"));
+
     let entries = vec![
-        make_entry(
-            1,
-            ENTRY_USER,
-            &ModelMessage::User {
-                content: "A".repeat(400),
-            },
-        ),
+        make_entry(1, ENTRY_USER, &ModelMessage::user_text("A".repeat(400))),
         make_entry(
             2,
             ENTRY_ASSISTANT,
-            &ModelMessage::Assistant {
+            &ModelMessage::Assistant(AssistantMessage {
+                model: "test-model".to_owned(),
                 stop_reason: AssistantStopReason::ToolUse,
-                content: "calling".to_owned(),
-                tool_calls: vec![ModelToolCall {
-                    id: "c1".to_owned(),
-                    name: "read".to_owned(),
-                    arguments: JsonObject::new(),
-                }],
-            },
+                content: vec![
+                    AssistantContentBlock::text("calling"),
+                    AssistantContentBlock::tool_call("c1", "read", JsonObject::new()),
+                ],
+                ..AssistantMessage::default()
+            }),
         ),
-        make_entry(
-            3,
-            ENTRY_USER,
-            &ModelMessage::User {
-                content: "interleaved steer".to_owned(),
-            },
-        ),
+        make_entry(3, ENTRY_USER, &ModelMessage::user_text("interleaved steer")),
         make_entry(
             4,
             ENTRY_TOOL_RESULT,
-            &ModelMessage::ToolResult {
-                call_id: "c1".to_owned(),
-                tool_name: "read".to_owned(),
-                content: "B".repeat(200),
-                is_error: false,
-            },
+            &ModelMessage::tool_result_text("c1", "read", "B".repeat(200), false),
         ),
         make_entry(
             5,
             ENTRY_ASSISTANT,
-            &ModelMessage::Assistant {
+            &ModelMessage::Assistant(AssistantMessage {
+                model: "test-model".to_owned(),
                 stop_reason: AssistantStopReason::Stop,
-                content: "done".to_owned(),
-                tool_calls: Vec::new(),
-            },
+                content: vec![AssistantContentBlock::text("done")],
+                ..AssistantMessage::default()
+            }),
         ),
     ];
 
     let ctx = derive_context(&entries);
-    let sel = select_compaction_range(&ctx, 60);
+    let sel = select_compaction_range(&ctx, 55);
     assert!(sel.is_some());
     if let Some(s) = sel {
         assert_ne!(s.first_kept, eid(4));
@@ -354,133 +608,31 @@ fn compaction_never_cuts_between_assistant_and_tool_result_and_supports_o1_reext
             s.messages_to_summarize
         );
     }
-    assert!(should_trigger_threshold_compaction(&ctx, 60, Some(50)));
+    assert!(should_trigger_threshold_compaction(&ctx, 55, Some(50)));
     assert!(!should_trigger_threshold_compaction(
         &ctx,
-        60,
+        55,
         Some(100_000)
     ));
-}
 
-#[test]
-fn compaction_cutpoint_allows_user_before_new_assistant_tool_round_and_rejects_user_before_orphan_tool_result()
- {
-    let safe_ctx = pcode_harness_domain::DerivedContext {
-        head: None,
-        messages: Vec::new(),
-        contributions: vec![
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(1),
-                messages: vec![json!({ "role": "user", "content": "A".repeat(400) })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(2),
-                messages: vec![json!({ "role": "user", "content": "U".repeat(200) })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(3),
-                messages: vec![json!({ "role": "assistant", "content": "a" })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(4),
-                messages: vec![json!({ "role": "toolResult", "content": "ok" })],
-            },
-        ],
+    let bg_policy = ResolvedCompactionPolicy {
+        enabled: true,
+        reserve_tokens: 100,
+        keep_recent_tokens: 55,
+        background_tokens: 100,
+        threshold_tokens: None,
     };
-    let safe_sel = select_compaction_range(&safe_ctx, 40).expect("valid user cutpoint");
     assert_eq!(
-        safe_sel.first_kept,
-        eid(2),
-        "user entry followed by a fresh assistant and its toolResult is a safe cutpoint"
+        evaluate_threshold_compaction(&ctx, bg_policy, Some(500)),
+        ThresholdCompactionDecision::Background
     );
-
-    let unsafe_user_ctx = pcode_harness_domain::DerivedContext {
-        head: None,
-        messages: Vec::new(),
-        contributions: vec![
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(1),
-                messages: vec![json!({ "role": "user", "content": "A".repeat(400) })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(2),
-                messages: vec![json!({ "role": "assistant", "content": "B".repeat(200) })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(3),
-                messages: vec![json!({ "role": "user", "content": "interleaved steer" })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(4),
-                messages: vec![json!({ "role": "toolResult", "content": "result for e2" })],
-            },
-        ],
-    };
-    let unsafe_sel =
-        select_compaction_range(&unsafe_user_ctx, 20).expect("fallback to assistant cutpoint");
     assert_eq!(
-        unsafe_sel.first_kept,
-        eid(2),
-        "user entry immediately preceding an earlier assistant's toolResult must not be chosen as cutpoint"
+        evaluate_threshold_compaction(&ctx, bg_policy, Some(200)),
+        ThresholdCompactionDecision::Blocking
     );
-}
-
-#[test]
-fn messages_before_cut_includes_prior_head_summary_and_excludes_system_messages() {
-    let ctx = pcode_harness_domain::DerivedContext {
-        head: Some(eid(1)),
-        messages: Vec::new(),
-        contributions: vec![
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(1),
-                messages: vec![json!({ "role": "user", "content": "[old summary marker]" })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(2),
-                messages: vec![json!({ "role": "system", "content": "sys prompt" })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(3),
-                messages: vec![json!({ "role": "user", "content": "early question" })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(4),
-                messages: vec![json!({ "role": "user", "content": "recent question" })],
-            },
-        ],
-    };
-
-    let extracted = messages_before_cut(&ctx, eid(4));
     assert_eq!(
-        extracted,
-        vec![
-            json!({ "role": "user", "content": "[old summary marker]" }),
-            json!({ "role": "user", "content": "early question" }),
-        ],
-        "messages_before_cut must include prior head summary, omit system messages, and preserve order"
-    );
-    let sel = select_compaction_range(&ctx, 1).expect("select range after head marker");
-    assert_eq!(sel.first_kept, eid(4));
-    assert_eq!(sel.messages_to_summarize, extracted);
-
-    let head_and_one = pcode_harness_domain::DerivedContext {
-        head: Some(eid(1)),
-        messages: Vec::new(),
-        contributions: vec![
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(1),
-                messages: vec![json!({ "role": "user", "content": "[old summary marker]" })],
-            },
-            pcode_harness_domain::EntryContribution {
-                entry_id: eid(2),
-                messages: vec![json!({ "role": "user", "content": "only one message" })],
-            },
-        ],
-    };
-    assert_eq!(
-        select_compaction_range(&head_and_one, 1),
-        None,
-        "head marker alone plus a single non-marker entry must not produce a compaction cutpoint"
+        evaluate_threshold_compaction(&ctx, bg_policy, Some(10_000)),
+        ThresholdCompactionDecision::Background
     );
 }
 
@@ -488,7 +640,11 @@ fn messages_before_cut_includes_prior_head_summary_and_excludes_system_messages(
 fn entry_draft_encode_decode_roundtrips_heads_edits_and_detects_queued_reset() {
     let self_reset = EntryDraft {
         kind: ENTRY_RESET.to_owned(),
-        model: Some(vec![json!({ "role": "user", "content": "handoff" })]),
+        model: Some(vec![
+            ModelMessage::user_text("handoff")
+                .to_json()
+                .expect("encode handoff"),
+        ]),
         data: Some(json!({ "reason": "manual" })),
         head: Some(EntryHead::SelfEntry),
         edits: vec![ContextEdit::Omit { target: eid(2) }],

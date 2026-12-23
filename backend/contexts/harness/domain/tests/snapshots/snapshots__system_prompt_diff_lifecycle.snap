@@ -4,35 +4,42 @@ expression: "json!({ \"initial\": initial, \"delta\": delta, })"
 ---
 {
   "delta": {
-    "removedSections": [],
     "removedTools": [
       "write"
     ],
-    "setSections": {
-      "workspace": "Repo: pcode (updated)"
-    },
-    "setTools": {}
+    "setSections": [
+      [
+        "workspace",
+        "Repo: pcode (updated)"
+      ]
+    ]
   },
   "initial": {
-    "removedSections": [],
-    "removedTools": [],
-    "setSections": {
-      "instructions": "Be concise.",
-      "workspace": "Repo: pcode"
-    },
-    "setTools": {
-      "read": {
+    "setSections": [
+      [
+        "workspace",
+        "Repo: pcode"
+      ],
+      [
+        "instructions",
+        "Be concise."
+      ]
+    ],
+    "setTools": [
+      {
         "description": "Read a file",
-        "parameters": {
+        "name": "read",
+        "parametersSchema": {
           "type": "object"
         }
       },
-      "write": {
+      {
         "description": "Write a file",
-        "parameters": {
+        "name": "write",
+        "parametersSchema": {
           "type": "object"
         }
       }
-    }
+    ]
   }
 }

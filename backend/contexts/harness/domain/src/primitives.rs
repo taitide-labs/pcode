@@ -82,7 +82,7 @@ impl TryFrom<ConversationWindow> for ValidatedWindow {
     type Error = HarnessError;
 
     fn try_from(window: ConversationWindow) -> Result<Self, Self::Error> {
-        Self::try_new(window.from, window.min, window.max)
+        Self::try_new(window.from(), window.min(), window.max())
     }
 }
 

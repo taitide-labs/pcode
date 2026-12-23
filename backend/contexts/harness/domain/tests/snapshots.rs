@@ -2,10 +2,9 @@ use insta::assert_json_snapshot;
 use pcode_durable_core::{ContextEdit, ConversationId, EntryId, EntryRecord};
 use pcode_harness_domain::{
     ENTRY_ASSISTANT, ENTRY_COMPACTION, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER,
-    compute_system_prompt_diff, derive_context,
+    ModelToolDeclaration, compute_system_prompt_diff, derive_context,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
 
 fn make_entry(
     id: u64,
@@ -33,12 +32,14 @@ fn make_entry(
 fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
     let conv = ConversationId::new(1)?;
     let target_kept = EntryId::new(2)?;
+    let user_msg =
+        |text: &str| json!({ "role": "user", "content": [{ "type": "text", "text": text }] });
     Some(vec![
         make_entry(
             1,
             conv,
             ENTRY_USER,
-            Some(vec![json!({ "role": "user", "content": "ancient" })]),
+            Some(vec![user_msg("ancient")]),
             None,
             Vec::new(),
         )?,
@@ -46,7 +47,7 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             2,
             conv,
             ENTRY_USER,
-            Some(vec![json!({ "role": "user", "content": "kept prompt" })]),
+            Some(vec![user_msg("kept prompt")]),
             None,
             Vec::new(),
         )?,
@@ -54,7 +55,7 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             3,
             conv,
             ENTRY_COMPACTION,
-            Some(vec![json!({ "role": "user", "content": "[summary]" })]),
+            Some(vec![user_msg("[summary]")]),
             Some(2),
             Vec::new(),
         )?,
@@ -72,8 +73,9 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             ENTRY_ASSISTANT,
             Some(vec![json!({
                 "role": "assistant",
+                "model": "test-model",
                 "stopReason": "aborted",
-                "content": "partial aborted"
+                "content": [{ "type": "text", "text": "partial aborted" }]
             })]),
             None,
             Vec::new(),
@@ -84,11 +86,11 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             ENTRY_ASSISTANT,
             Some(vec![json!({
                 "role": "assistant",
+                "model": "test-model",
                 "stopReason": "toolUse",
-                "content": "",
-                "toolCalls": [
-                    { "id": "call-a", "name": "read", "arguments": { "path": "a.rs" } },
-                    { "id": "call-b", "name": "grep", "arguments": { "q": "foo" } }
+                "content": [
+                    { "type": "toolCall", "id": "call-a", "name": "read", "arguments": { "path": "a.rs" } },
+                    { "type": "toolCall", "id": "call-b", "name": "grep", "arguments": { "q": "foo" } }
                 ]
             })]),
             None,
@@ -102,7 +104,7 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
                 "role": "toolResult",
                 "toolCallId": "call-b",
                 "toolName": "grep",
-                "content": "hit",
+                "content": [{ "type": "text", "text": "hit" }],
                 "isError": false
             })]),
             None,
@@ -116,7 +118,7 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             None,
             vec![ContextEdit::Replace {
                 target: target_kept,
-                messages: vec![json!({ "role": "user", "content": "edited kept prompt" })],
+                messages: vec![user_msg("edited kept prompt")],
             }],
         )?,
     ])
@@ -137,22 +139,26 @@ fn derive_context_snapshot_covers_head_edits_baseline_hoist_and_tool_alignment()
 
 #[test]
 fn system_prompt_diff_snapshot_covers_initial_addition_update_and_removal() {
-    let empty_sections = BTreeMap::new();
-    let empty_tools = BTreeMap::new();
+    let empty_sections = Vec::new();
+    let empty_tools = Vec::new();
 
-    let mut sections_v1 = BTreeMap::new();
-    sections_v1.insert("instructions".to_owned(), "Be concise.".to_owned());
-    sections_v1.insert("workspace".to_owned(), "Repo: pcode".to_owned());
+    let sections_v1 = vec![
+        ("instructions".to_owned(), "Be concise.".to_owned()),
+        ("workspace".to_owned(), "Repo: pcode".to_owned()),
+    ];
 
-    let mut tools_v1 = BTreeMap::new();
-    tools_v1.insert(
-        "read".to_owned(),
-        json!({ "description": "Read a file", "parameters": { "type": "object" } }),
-    );
-    tools_v1.insert(
-        "write".to_owned(),
-        json!({ "description": "Write a file", "parameters": { "type": "object" } }),
-    );
+    let tools_v1 = vec![
+        ModelToolDeclaration {
+            name: "read".to_owned(),
+            description: "Read a file".to_owned(),
+            parameters_schema: json!({ "type": "object" }),
+        },
+        ModelToolDeclaration {
+            name: "write".to_owned(),
+            description: "Write a file".to_owned(),
+            parameters_schema: json!({ "type": "object" }),
+        },
+    ];
 
     let initial =
         compute_system_prompt_diff(&empty_sections, &sections_v1, &empty_tools, &tools_v1);
@@ -162,15 +168,16 @@ fn system_prompt_diff_snapshot_covers_initial_addition_update_and_removal() {
         "identical sections and tool declarations must produce an empty diff"
     );
 
-    let mut sections_v2 = BTreeMap::new();
-    sections_v2.insert("instructions".to_owned(), "Be concise.".to_owned());
-    sections_v2.insert("workspace".to_owned(), "Repo: pcode (updated)".to_owned());
+    let sections_v2 = vec![
+        ("instructions".to_owned(), "Be concise.".to_owned()),
+        ("workspace".to_owned(), "Repo: pcode (updated)".to_owned()),
+    ];
 
-    let mut tools_v2 = BTreeMap::new();
-    tools_v2.insert(
-        "read".to_owned(),
-        json!({ "description": "Read a file", "parameters": { "type": "object" } }),
-    );
+    let tools_v2 = vec![ModelToolDeclaration {
+        name: "read".to_owned(),
+        description: "Read a file".to_owned(),
+        parameters_schema: json!({ "type": "object" }),
+    }];
 
     let delta = compute_system_prompt_diff(&sections_v1, &sections_v2, &tools_v1, &tools_v2);
 

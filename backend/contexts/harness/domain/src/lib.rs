@@ -14,7 +14,9 @@ pub use checkpoints::{
     PrepareTrigger, ToolCheckpoint, ToolTaskInput, ToolTaskResult,
 };
 pub use compaction::{
-    CompactionSelection, estimate_context_tokens, estimate_message_tokens, messages_before_cut,
+    CompactionSelection, ThresholdCompactionDecision, background_compaction_threshold,
+    blocking_compaction_threshold, estimate_context_tokens, estimate_message_tokens,
+    evaluate_threshold_compaction, extract_summary_source_text, messages_before_cut,
     select_compaction_range, should_trigger_threshold_compaction,
 };
 pub use context::{DerivedContext, EntryContribution, derive_context};
@@ -35,14 +37,19 @@ pub use inbox::{
 };
 pub use live::{
     CompactionFailure, CompactionRetry, CompactionStatus, LiveGenerationMessage, LiveState,
-    ProviderState, RunFailure, RunStage, RunState, ToolSlot, ToolSlotStatus, UsageCounters,
-    UsageState,
+    ProviderState, RunFailure, RunStage, RunState, ToolSlot, ToolSlotStatus, UsageState,
 };
 pub use messages::{
-    AssistantStopReason, MessageRole, ModelMessage, ModelToolCall, ParsedMessage, ToolCallRef,
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, DeferredHandle, ImageBlock,
+    MessageRole, ModelMessage, ModelToolDeclaration, ModelUsage, ParsedMessage, SystemMessage,
+    TextBlock, ThinkingBlock, ToolCallBlock, ToolCallRef, ToolResultContentBlock,
+    ToolResultMessage, UserContentBlock, UserMessage,
 };
 pub use primitives::{
     BuiltinTaskKind, EntryKind, RequestId, SubmissionKind, UnansweredReason, ValidatedWindow,
     WriteKind,
 };
-pub use prompt::{PromptDiff, compute_system_prompt_diff};
+pub use prompt::{
+    INSTRUCTIONS_SECTION_KEY, PromptDiff, compute_system_prompt_diff, order_sections,
+    plan_system_prompt_diff, replay_sections,
+};

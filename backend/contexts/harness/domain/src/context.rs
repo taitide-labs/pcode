@@ -41,13 +41,14 @@ fn synthesize_missing_tool_result(
     call_id: &str,
     call_name: &str,
 ) -> TaggedMessage {
-    let raw = ModelMessage::ToolResult {
-        call_id: call_id.to_owned(),
-        tool_name: call_name.to_owned(),
-        content: "Tool execution interrupted or missing result".to_owned(),
-        is_error: true,
-    }
-    .to_json();
+    let raw = ModelMessage::tool_result_text(
+        call_id,
+        call_name,
+        "Tool execution interrupted or missing result",
+        true,
+    )
+    .to_json()
+    .unwrap_or(JsonValue::Null);
     TaggedMessage::from_raw(entry_id, raw)
 }
 
@@ -57,6 +58,7 @@ fn collect_edits<'a>(range: &[&'a EntryRecord]) -> BTreeMap<EntryId, &'a Context
         for edit in &entry.edits {
             let target = match edit {
                 ContextEdit::Omit { target } | ContextEdit::Replace { target, .. } => *target,
+                _ => continue,
             };
             map.insert(target, edit);
         }
@@ -71,7 +73,7 @@ fn entry_effective_messages(
     let raw = match edits.get(&entry.id) {
         Some(ContextEdit::Omit { .. }) => return Vec::new(),
         Some(ContextEdit::Replace { messages, .. }) => messages.as_slice(),
-        None => match entry.model {
+        Some(_) | None => match entry.model {
             Some(ref messages) => messages.as_slice(),
             None => return Vec::new(),
         },
@@ -110,7 +112,9 @@ fn reorder_tool_results(raw: &[TaggedMessage]) -> Vec<TaggedMessage> {
                         ParsedMessage::Assistant { .. } => break,
                         ParsedMessage::ToolResult { call_id } => {
                             if let Some(cid) = call_id {
-                                results_by_call.insert(cid.clone(), next_item.clone());
+                                results_by_call
+                                    .entry(cid.clone())
+                                    .or_insert_with(|| next_item.clone());
                             }
                         }
                         ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {
@@ -189,6 +193,30 @@ fn find_baseline_system_entry(
     None
 }
 
+fn contribution_bounds(
+    messages: &[TaggedMessage],
+    idx: usize,
+    entry_id: EntryId,
+) -> (usize, usize) {
+    let mut start = idx;
+    while start > 0 {
+        let prev_idx = start.saturating_sub(1);
+        if messages
+            .get(prev_idx)
+            .is_some_and(|m| m.entry_id == entry_id)
+        {
+            start = prev_idx;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx.saturating_add(1);
+    while messages.get(end).is_some_and(|m| m.entry_id == entry_id) {
+        end = end.saturating_add(1);
+    }
+    (start, end)
+}
+
 fn hoist_baseline_system(messages: &mut [TaggedMessage], baseline_entry: Option<EntryId>) {
     let target_idx = match baseline_entry {
         Some(base_id) => messages
@@ -204,11 +232,19 @@ fn hoist_baseline_system(messages: &mut [TaggedMessage], baseline_entry: Option<
             }),
     };
 
-    if let Some(idx) = target_idx
-        && idx > 0
-        && let Some(prefix) = messages.get_mut(..=idx)
-    {
-        prefix.rotate_right(1);
+    let Some(idx) = target_idx else {
+        return;
+    };
+    let Some(entry_id) = messages.get(idx).map(|m| m.entry_id) else {
+        return;
+    };
+    let (start, end) = contribution_bounds(messages, idx, entry_id);
+    if start == 0 {
+        return;
+    }
+    let group_len = end.saturating_sub(start);
+    if let Some(prefix) = messages.get_mut(..end) {
+        prefix.rotate_right(group_len);
     }
 }
 
