@@ -2572,11 +2572,11 @@ dependencies = [
  "pcode-backend-core",
  "pcode-delta",
  "pcode-durable-core",
+ "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-adapters",
- "pcode-harness-domain",
- "pcode-harness-features",
  "pcode-harness-public",
+ "pcode-model",
  "serde_json",
  "tokio",
 ]
