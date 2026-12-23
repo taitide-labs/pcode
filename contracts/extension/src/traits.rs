@@ -1,15 +1,19 @@
 use pcode_contracts_core::{
-    BoxFuture, ConversationId, DocumentAddress, EntryId, SignalSpec, SignalState, SubmissionId,
-    TaskId, TaskOutcome, WakeReason,
+    AbortScope, BoxFuture, CancelToken, ConversationId, DocumentAddress, EntryId, EntryPageQuery,
+    EntryRecord, Page, SignalSpec, SignalState, SubmissionId, TaskId, TaskOutcome, TaskRecord,
+    WakeReason,
 };
 use pcode_delta::{JsonObject, JsonValue};
+use pcode_model::{AssistantMessage, ModelInfo, ModelMessage, ModelRouter};
 use std::sync::Arc;
 
 use crate::{
-    AfterToolDecision, AfterToolInput, AfterToolsDecision, BeforeCompactDecision,
-    BeforeCompactInput, BeforeToolDecision, ExtensionError, ExtensionMetadata, ExtensionNamespace,
-    ExtensionTaskStep, HookTaskRequest, NestedToolOutcome, NestedToolRequest, PromptInput,
-    RunEndSummary, ToolDescriptor, ToolExecutionOutput, YieldHookDecision,
+    AfterToolDecision, AfterToolInput, AfterToolsDecision, AgentSnapshot, BeforeCompactDecision,
+    BeforeCompactInput, BeforeToolDecision, ExtensionCommitBatch, ExtensionCommitReceipt,
+    ExtensionError, ExtensionMetadata, ExtensionNamespace, ExtensionSubmitDraft, ExtensionTaskStep,
+    HookTaskRequest, NestedToolOutcome, NestedToolRequest, OutputSkip, OutputWindow, PromptInput,
+    RetainedOutput, RunEnd, RunSummary, ToolDescriptor, ToolDiagnostic, ToolExecutionOutput,
+    ToolHookCall, ToolSubjectOutcome, YieldHookDecision,
 };
 
 pub trait HookContext: Send + Sync {
@@ -35,6 +39,47 @@ pub trait HookContext: Send + Sync {
         &'a self,
         address: &'a DocumentAddress,
     ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, ExtensionError>>;
+
+    fn get_entry(
+        &self,
+        entry_id: EntryId,
+    ) -> BoxFuture<'_, Result<Option<EntryRecord>, ExtensionError>>;
+
+    fn list_entries<'a>(
+        &'a self,
+        query: &'a EntryPageQuery,
+    ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>>;
+
+    fn agent_snapshot(&self) -> BoxFuture<'_, Result<AgentSnapshot, ExtensionError>>;
+
+    fn models(&self) -> Option<ModelRouter> {
+        None
+    }
+}
+
+pub trait RunEndContext: Send + Sync {
+    fn conversation_id(&self) -> ConversationId;
+
+    fn now_ms(&self) -> u64;
+
+    fn snapshot_doc<'a>(
+        &'a self,
+        address: &'a DocumentAddress,
+    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, ExtensionError>>;
+
+    fn get_entry(
+        &self,
+        entry_id: EntryId,
+    ) -> BoxFuture<'_, Result<Option<EntryRecord>, ExtensionError>>;
+
+    fn list_entries<'a>(
+        &'a self,
+        query: &'a EntryPageQuery,
+    ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>>;
+
+    fn models(&self) -> Option<ModelRouter> {
+        None
+    }
 }
 
 pub trait ToolExecutionContext: HookContext {
@@ -44,13 +89,54 @@ pub trait ToolExecutionContext: HookContext {
 
     fn checkpoint(&self) -> Option<&JsonValue>;
 
-    fn is_cancelled(&self) -> bool {
-        false
+    fn cancel_token(&self) -> CancelToken {
+        CancelToken::never()
     }
 
-    fn report_output(&self, chunk: String) -> BoxFuture<'_, Result<(), ExtensionError>> {
-        drop(chunk);
+    fn is_cancelled(&self) -> bool {
+        self.cancel_token().is_cancelled()
+    }
+
+    fn output_window(&self) -> Option<OutputWindow> {
+        None
+    }
+
+    fn report_output(
+        &self,
+        chunk: String,
+        skipped: Option<OutputSkip>,
+    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
+        drop((chunk, skipped));
         Box::pin(async { Ok(()) })
+    }
+
+    fn retained_output(&self) -> RetainedOutput {
+        RetainedOutput::default()
+    }
+
+    fn report_details(&self, value: JsonValue) -> BoxFuture<'_, Result<(), ExtensionError>> {
+        drop(value);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn record_diagnostic(
+        &self,
+        diagnostic: ToolDiagnostic,
+    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
+        drop(diagnostic);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn commit_batch(
+        &self,
+        batch: ExtensionCommitBatch,
+    ) -> BoxFuture<'_, Result<ExtensionCommitReceipt, ExtensionError>> {
+        drop(batch);
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "commit_batch is not supported in this context",
+            ))
+        })
     }
 
     fn create_owned_conversation(
@@ -58,12 +144,81 @@ pub trait ToolExecutionContext: HookContext {
         agent_patch: Option<JsonObject>,
     ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>>;
 
-    fn submit_input(
+    fn submit(
         &self,
-        target_conversation_id: ConversationId,
-        content: String,
-        notify_key: Option<String>,
+        conversation_id: ConversationId,
+        draft: ExtensionSubmitDraft,
     ) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>>;
+
+    fn abort_conversation(
+        &self,
+        _conversation_id: ConversationId,
+        _scope: AbortScope,
+    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "abort_conversation is not supported in this context",
+            ))
+        })
+    }
+
+    fn wait_for_idle(
+        &self,
+        _conversation_id: ConversationId,
+    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "wait_for_idle is not supported in this context",
+            ))
+        })
+    }
+
+    fn configure_agent(
+        &self,
+        _conversation_id: ConversationId,
+        patch: JsonObject,
+    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
+        drop(patch);
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "configure_agent is not supported in this context",
+            ))
+        })
+    }
+
+    fn conversation_entries<'a>(
+        &'a self,
+        _conversation_id: ConversationId,
+        _query: &'a EntryPageQuery,
+    ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "conversation_entries is not supported in this context",
+            ))
+        })
+    }
+
+    fn get_task(
+        &self,
+        _task_id: TaskId,
+    ) -> BoxFuture<'_, Result<Option<TaskRecord>, ExtensionError>> {
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "get_task is not supported in this context",
+            ))
+        })
+    }
+
+    fn wait_for_task(
+        &self,
+        _task_id: TaskId,
+    ) -> BoxFuture<'_, Result<TaskOutcome, ExtensionError>> {
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "wait_for_task is not supported in this context",
+            ))
+        })
+    }
 
     fn task_outcomes<'a>(
         &'a self,
@@ -86,12 +241,40 @@ pub trait ToolExecutionContext: HookContext {
 }
 
 pub trait ExtensionTaskRuntime: HookContext {
+    fn cancel_token(&self) -> CancelToken {
+        CancelToken::never()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_token().is_cancelled()
+    }
+
     fn memo_get<'a>(
         &'a self,
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<JsonValue>, ExtensionError>>;
 
-    fn submit_steer(&self, content: String) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>>;
+    fn commit(
+        &self,
+        batch: ExtensionCommitBatch,
+        next_state: Option<ExtensionTaskStep>,
+    ) -> BoxFuture<'_, Result<ExtensionCommitReceipt, ExtensionError>>;
+
+    fn outcomes<'a>(
+        &'a self,
+        ids: &'a [TaskId],
+    ) -> BoxFuture<'a, Result<Vec<TaskOutcome>, ExtensionError>>;
+
+    fn abort_owned(&self, task_id: TaskId) -> BoxFuture<'_, Result<(), ExtensionError>>;
+
+    fn get_task(
+        &self,
+        task_id: TaskId,
+    ) -> BoxFuture<'_, Result<Option<TaskRecord>, ExtensionError>>;
+
+    fn wait_for_task(&self, task_id: TaskId) -> BoxFuture<'_, Result<TaskOutcome, ExtensionError>>;
+
+    fn report_error(&self, message: String);
 }
 
 pub trait ExtensionTaskHandler: Send + Sync {
@@ -140,6 +323,10 @@ pub trait ExtensionTaskHandler: Send + Sync {
 pub trait ToolHandler: Send + Sync {
     fn descriptor(&self) -> ToolDescriptor;
 
+    fn prepare_arguments(&self, raw: JsonObject) -> JsonObject {
+        raw
+    }
+
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
@@ -154,7 +341,11 @@ pub trait ToolHandler: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    fn subject(&self, _arguments: &JsonObject, _outcome: Option<&str>) -> Option<JsonValue> {
+    fn subject(
+        &self,
+        _arguments: &JsonObject,
+        _outcome: Option<&ToolSubjectOutcome>,
+    ) -> Option<JsonObject> {
         None
     }
 }
@@ -163,23 +354,28 @@ pub trait PromptSectionHandler: Send + Sync {
     fn key(&self) -> &str;
 
     fn tagged(&self) -> bool {
-        false
+        true
     }
 
-    fn render<'a>(&'a self, input: &'a PromptInput) -> BoxFuture<'a, Option<String>>;
+    fn render<'a>(
+        &'a self,
+        input: &'a PromptInput,
+        ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Option<String>>;
 }
 
 pub trait ExtensionHooks: Send + Sync {
     fn before_request<'a>(
         &'a self,
-        messages: Vec<JsonValue>,
+        messages: Vec<ModelMessage>,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Vec<JsonValue>, ExtensionError>> {
+    ) -> BoxFuture<'a, Result<Vec<ModelMessage>, ExtensionError>> {
         Box::pin(async move { Ok(messages) })
     }
 
     fn before_provider_request<'a>(
         &'a self,
+        _model: &'a ModelInfo,
         payload: JsonValue,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>> {
@@ -188,20 +384,23 @@ pub trait ExtensionHooks: Send + Sync {
 
     fn after_response<'a>(
         &'a self,
-        _stop_reason: &'a str,
-        _content: &'a str,
-        _tool_call_count: usize,
+        _message: &'a AssistantMessage,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         Box::pin(async { Ok(()) })
     }
 
-    fn on_run_end(&self, _summary: &RunEndSummary) {}
+    fn on_yield<'a>(
+        &'a self,
+        _answer: &'a AssistantMessage,
+        _ctx: &'a dyn HookContext,
+    ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, ExtensionError>> {
+        Box::pin(async { Ok(None) })
+    }
 
     fn before_tool<'a>(
         &'a self,
-        _tool_name: &'a str,
-        _arguments: &'a JsonObject,
+        _call: &'a ToolHookCall,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<BeforeToolDecision, ExtensionError>> {
         Box::pin(async { Ok(BeforeToolDecision::Allow { arguments: None }) })
@@ -209,6 +408,7 @@ pub trait ExtensionHooks: Send + Sync {
 
     fn after_tool<'a>(
         &'a self,
+        _call: &'a ToolHookCall,
         _input: &'a AfterToolInput,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<Option<AfterToolDecision>, ExtensionError>> {
@@ -224,21 +424,15 @@ pub trait ExtensionHooks: Send + Sync {
         Box::pin(async { Ok(AfterToolsDecision::default()) })
     }
 
-    fn on_yield<'a>(
-        &'a self,
-        _answer_text: &'a str,
-        _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, ExtensionError>> {
-        Box::pin(async { Ok(None) })
-    }
-
     fn after_run<'a>(
         &'a self,
-        _answer_entry: EntryId,
+        _summary: &'a RunSummary,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<Vec<HookTaskRequest>, ExtensionError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    fn on_run_end(&self, _end: &RunEnd, _ctx: &dyn RunEndContext) {}
 
     fn before_compact<'a>(
         &'a self,

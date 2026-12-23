@@ -1,5 +1,12 @@
-use pcode_contracts_core::{ConversationId, EntryId, JoinPolicy, SignalKey, TaskId, TaskOutcome};
+use pcode_contracts_core::{
+    ConversationId, EntryId, EntryRecord, JoinPolicy, SignalKey, TaskId, TaskOutcome,
+    ToolExecutionMode,
+};
 use pcode_delta::{JsonObject, JsonValue};
+use pcode_model::{
+    ModelMessage, ModelRef, ModelToolDeclaration, ModelUsage, ToolResultContentBlock,
+    UserContentBlock,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -11,6 +18,10 @@ pub struct ExtensionMetadata {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-way crash replay safety policy"
+)]
 pub enum ReplayPolicy {
     Safe,
     #[default]
@@ -19,6 +30,7 @@ pub enum ReplayPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum ToolCaller {
     Model,
     Tools,
@@ -26,6 +38,110 @@ pub enum ToolCaller {
 
 fn default_callers() -> Vec<ToolCaller> {
     vec![ToolCaller::Model, ToolCaller::Tools]
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-way output truncation retention side"
+)]
+pub enum OutputRetain {
+    #[default]
+    Head,
+    Tail,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutputLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<usize>,
+    #[serde(default)]
+    pub retain: OutputRetain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputWindow {
+    pub max_bytes: usize,
+    pub max_lines: usize,
+    pub min_interval_ms: u64,
+    pub bytes_per_second: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSkip {
+    pub bytes: usize,
+    pub lines: usize,
+    #[serde(default)]
+    pub ends_with_newline: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetainedOutput {
+    pub text: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum DiagnosticSeverity {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDiagnostic {
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+impl ToolDiagnostic {
+    #[must_use]
+    pub fn info(message: impl Into<String>, code: Option<String>) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Info,
+            message: message.into(),
+            code,
+        }
+    }
+
+    #[must_use]
+    pub fn warn(message: impl Into<String>, code: Option<String>) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Warn,
+            message: message.into(),
+            code,
+        }
+    }
+
+    #[must_use]
+    pub fn error(message: impl Into<String>, code: Option<String>) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Error,
+            message: message.into(),
+            code,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSubjectOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<JsonValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +160,21 @@ pub struct ToolDescriptor {
     pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output_schema: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<ToolExecutionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_limits: Option<ToolOutputLimits>,
+}
+
+impl ToolDescriptor {
+    #[must_use]
+    pub fn to_model_declaration(&self) -> ModelToolDeclaration {
+        ModelToolDeclaration {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            parameters_schema: self.parameters_schema.clone(),
+        }
+    }
 }
 
 impl Default for ToolDescriptor {
@@ -57,6 +188,8 @@ impl Default for ToolDescriptor {
             deferred: false,
             namespace: None,
             structured_output_schema: None,
+            execution_mode: None,
+            output_limits: None,
         }
     }
 }
@@ -73,51 +206,111 @@ pub struct ExtensionNamespace {
     pub pending: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offered_tools: Vec<ToolDescriptor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callable_tools: Vec<ToolDescriptor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_tools: Vec<ToolDescriptor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub namespaces: Vec<ExtensionNamespace>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NestedToolRequest {
-    pub key: String,
+    pub key: Option<String>,
     pub tool_name: String,
     pub arguments: JsonObject,
     pub namespace: Option<String>,
     pub wait: bool,
+    pub progress: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NestedToolExecutionResult {
+    pub task_id: TaskId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<JsonValue>,
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<ToolDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ModelUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<JsonObject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-way nested tool return: completed result or deferred handle"
+)]
+pub enum NestedToolOutcome {
+    Completed(Box<NestedToolExecutionResult>),
+    Handle { task_id: TaskId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum RunAnswerReason {
+    Answer,
+    Terminate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NestedToolExecutionResult {
-    pub task_id: TaskId,
-    pub content: String,
-    pub is_error: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subject: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<JsonValue>,
+pub struct RunSummary {
+    pub reason: RunAnswerReason,
+    pub first: EntryId,
+    pub answer: EntryId,
+    pub last: EntryId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NestedToolOutcome {
-    Completed(NestedToolExecutionResult),
-    Handle { task_id: TaskId },
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunCut {
+    Aborted,
+    Faulted,
+    Orphaned,
+    RestartLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-pub enum RunEndKind {
-    Answered { answer_entry_id: EntryId },
-    Unanswered { reason: String },
-    Cut,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RunEndSummary {
-    pub conversation_id: ConversationId,
-    pub task_id: TaskId,
-    pub end: RunEndKind,
+#[non_exhaustive]
+pub enum RunEnd {
+    Answered {
+        task_id: TaskId,
+        summary: RunSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut: Option<RunCut>,
+    },
+    Unanswered {
+        task_id: TaskId,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first: Option<EntryId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last: Option<EntryId>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -161,6 +354,7 @@ pub struct ToolControl {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum ToolPark {
     Sleep {
         checkpoint: JsonValue,
@@ -174,18 +368,58 @@ pub enum ToolPark {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-way tool execution outcome: terminal result or park"
+)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Result is the primary hot-path variant returned directly by tools"
+)]
 pub enum ToolExecutionOutput {
     Result {
-        content: String,
+        output: Option<Vec<ToolResultContentBlock>>,
+        structured_output: Option<JsonValue>,
         details: Option<JsonValue>,
+        diagnostics: Vec<ToolDiagnostic>,
+        usage: Option<ModelUsage>,
         is_error: bool,
         control: ToolControl,
     },
     Park(ToolPark),
 }
 
+impl ToolExecutionOutput {
+    #[must_use]
+    pub fn text(content: impl Into<String>) -> Self {
+        Self::Result {
+            output: Some(vec![ToolResultContentBlock::text(content)]),
+            structured_output: None,
+            details: None,
+            diagnostics: Vec::new(),
+            usage: None,
+            is_error: false,
+            control: ToolControl::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn error_text(content: impl Into<String>) -> Self {
+        Self::Result {
+            output: Some(vec![ToolResultContentBlock::text(content)]),
+            structured_output: None,
+            details: None,
+            diagnostics: Vec::new(),
+            usage: None,
+            is_error: true,
+            control: ToolControl::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExtensionTaskStep {
     Running {
         checkpoint: JsonValue,
@@ -205,7 +439,26 @@ pub enum ExtensionTaskStep {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParentCallRef {
+    pub task_id: TaskId,
+    pub call_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolHookCall {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: JsonObject,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ParentCallRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BeforeToolDecision {
     Allow {
         arguments: Option<JsonObject>,
@@ -219,20 +472,25 @@ pub enum BeforeToolDecision {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AfterToolInput {
-    pub call_id: String,
-    pub tool_name: String,
-    pub content: String,
+    pub output: Vec<ToolResultContentBlock>,
+    pub structured_output: Option<JsonValue>,
     pub details: Option<JsonValue>,
+    pub diagnostics: Vec<ToolDiagnostic>,
+    pub usage: Option<ModelUsage>,
     pub is_error: bool,
+    pub control: ToolControl,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AfterToolDecision {
-    pub content: Option<String>,
+    pub output: Option<Vec<ToolResultContentBlock>>,
+    pub structured_output: Option<JsonValue>,
     pub details: Option<JsonValue>,
+    pub diagnostics: Option<Vec<ToolDiagnostic>>,
     pub is_error: Option<bool>,
+    pub control: Option<ToolControl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,21 +506,24 @@ pub struct AfterToolsDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum YieldHookDecision {
-    Continue { content: String },
+    Continue { content: Vec<UserContentBlock> },
     Tasks { tasks: Vec<HookTaskRequest> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BeforeCompactInput {
     pub conversation_id: ConversationId,
     pub reason: String,
     pub first_kept: EntryId,
-    pub messages: Vec<JsonValue>,
+    pub entries: Vec<EntryRecord>,
+    pub messages: Vec<ModelMessage>,
     pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BeforeCompactDecision {
     Decline,
     Summary { summary: String },
@@ -271,7 +532,7 @@ pub enum BeforeCompactDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptInput {
     pub conversation_id: ConversationId,
-    pub offered_tools: Vec<String>,
+    pub agent: AgentSnapshot,
     pub shown_sections: BTreeMap<String, String>,
     pub latest_entry_id: Option<EntryId>,
 }

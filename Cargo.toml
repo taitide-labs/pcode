@@ -4,6 +4,7 @@ members = [
   "contracts/core",
   "contracts/delta",
   "contracts/extension",
+  "contracts/model",
   "client/sdk/port",
   "client/sdk/transports",
   "client/sdk/fakes",
@@ -50,6 +51,7 @@ pcode-backend-infra = { path = "backend/platform/infra", default-features = fals
 pcode-contracts-core = { path = "contracts/core", default-features = false }
 pcode-delta = { path = "contracts/delta", default-features = false }
 pcode-extension = { path = "contracts/extension", default-features = false }
+pcode-model = { path = "contracts/model", default-features = false }
 pcode-harness-adapters = { path = "backend/contexts/harness/adapters", default-features = false }
 pcode-harness-domain = { path = "backend/contexts/harness/domain", default-features = false }
 pcode-harness-features = { path = "backend/contexts/harness/features", default-features = false }
@@ -105,6 +107,7 @@ wildcard_enum_match_arm = "deny"
 fallible_impl_from = "deny"
 
 fn_to_numeric_cast_any = "deny"
+as_conversions = "deny"
 
 rc_buffer = "deny"
 string_add = "deny"
