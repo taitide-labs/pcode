@@ -6,9 +6,9 @@ use pcode_durable_engine::{
     SubmissionStatus, TaskCreateOptions, TaskId, TaskOwnership, WriteTx, visible_entries,
 };
 use pcode_harness_domain::{
-    AssistantStopReason, DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT,
-    ENTRY_USER, GenerationCheckpoint, InboxState, LiveState, ModelMessage, PrepareTrigger,
-    ProviderState, TASK_GENERATION, UsageCounters, UsageState, agent_doc_spec, inbox_doc_spec,
+    DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT, ENTRY_USER,
+    GenerationCheckpoint, InboxState, LiveState, ModelMessage, ModelUsage, PrepareTrigger,
+    ProviderState, TASK_GENERATION, UsageState, UserContentBlock, agent_doc_spec, inbox_doc_spec,
     live_doc_spec, provider_doc_spec, submission_settled_signal_spec, usage_doc_spec,
 };
 use pcode_harness_public::{AgentState, SubmissionNotify};
@@ -26,6 +26,12 @@ pub fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> DocumentAdd
     }
 }
 
+pub(crate) fn encode_model_message(msg: &ModelMessage) -> Result<JsonValue, SessionError> {
+    msg.to_json().map_err(|err| SessionError::InvalidTaskState {
+        detail: format!("failed to encode model message: {err}"),
+    })
+}
+
 fn mint_provider_session_id(now_ms: u64, conversation_id: ConversationId) -> String {
     let cid = conversation_id.get();
     let ts_hi = (now_ms >> 16) & 0xffff_ffff;
@@ -36,28 +42,49 @@ fn mint_provider_session_id(now_ms: u64, conversation_id: ConversationId) -> Str
     format!("{ts_hi:08x}-{ts_lo:04x}-{ver:04x}-{var:04x}-{node:012x}")
 }
 
+pub(crate) fn model_usage_is_non_empty(usage: ModelUsage) -> bool {
+    usage.input_tokens > 0
+        || usage.output_tokens > 0
+        || usage.cache_read_tokens > 0
+        || usage.cache_write_tokens > 0
+        || usage.total_tokens > 0
+        || usage.cache_write_1h_tokens.unwrap_or(0) > 0
+        || usage.reasoning_tokens.unwrap_or(0) > 0
+        || usage.cost.total > 0.0
+}
+
 pub(crate) fn convert_partial_stream_in_tx(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
     task_id: TaskId,
     live: &mut LiveState,
+    error_message: Option<String>,
 ) -> Result<Option<EntryId>, SessionError> {
     let Some(partial) = live.generation_message.take() else {
         return Ok(None);
     };
-    if partial.content.is_empty() {
+    if partial.is_empty() {
         return Ok(None);
     }
-    let msg = ModelMessage::Assistant {
-        stop_reason: AssistantStopReason::Aborted,
-        content: partial.content,
-        tool_calls: Vec::new(),
+    let assistant = partial.into_aborted_assistant(error_message);
+    let usage = assistant.usage;
+    let model_key = if assistant.provider.is_empty() {
+        assistant.model.clone()
+    } else if assistant.model.is_empty() {
+        assistant.provider.clone()
+    } else {
+        format!("{}/{}", assistant.provider, assistant.model)
     };
+    if !model_key.is_empty() && model_usage_is_non_empty(usage) {
+        record_model_usage_in_tx(w, conversation_id, &model_key, usage)?;
+    }
+    let msg = ModelMessage::assistant(assistant);
+    let encoded = encode_model_message(&msg)?;
     let eid = w.append_entry(
         conversation_id,
         EntryDraft {
             kind: ENTRY_ASSISTANT.to_owned(),
-            model: Some(vec![msg.to_json()]),
+            model: Some(vec![encoded]),
             data: None,
             head: None,
             edits: Vec::new(),
@@ -307,19 +334,18 @@ pub(crate) fn settle_submission(
 pub(crate) fn append_user_input_entry(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
-    content: &str,
+    content: Vec<UserContentBlock>,
     entry_kind: Option<String>,
     entry_data: Option<JsonValue>,
     by_task_id: Option<TaskId>,
 ) -> Result<EntryId, SessionError> {
-    let msg = ModelMessage::User {
-        content: content.to_owned(),
-    };
+    let msg = ModelMessage::user(content);
+    let encoded = encode_model_message(&msg)?;
     w.append_entry(
         conversation_id,
         EntryDraft {
             kind: entry_kind.unwrap_or_else(|| ENTRY_USER.to_owned()),
-            model: Some(vec![msg.to_json()]),
+            model: Some(vec![encoded]),
             data: entry_data,
             head: None,
             edits: Vec::new(),
@@ -356,33 +382,34 @@ pub(crate) fn record_model_usage_in_tx(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
     model_key: &str,
-    input_tokens: u64,
-    output_tokens: u64,
+    model_usage: ModelUsage,
 ) -> Result<(), SessionError> {
     let key = model_key.to_owned();
     mutate_doc_in_tx::<UsageState, _, _>(w, conversation_id, &usage_doc_spec(), move |usage| {
-        let entry = usage.models.entry(key).or_default();
-        *entry += UsageCounters {
-            input_tokens,
-            output_tokens,
-            calls: 1,
-        };
+        usage.record_model(&key, model_usage);
         Ok(())
     })
 }
 
-pub(crate) async fn read_builtin_docs_map(
-    session: &Session,
+pub(crate) fn record_tool_usage_in_tx(
+    w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
-) -> Result<BTreeMap<String, JsonObject>, SessionError> {
-    let mut docs = BTreeMap::new();
-    for kind in [DOC_AGENT, DOC_LIVE, DOC_INBOX, DOC_PROVIDER, DOC_USAGE] {
-        let addr = conv_doc_addr(conversation_id, kind);
-        if let Some(snap) = session.snapshot_doc(&addr).await? {
-            docs.insert(kind.to_owned(), (*snap).clone());
-        }
-    }
-    Ok(docs)
+    tool_name: &str,
+    tool_usage: ModelUsage,
+) -> Result<(), SessionError> {
+    let key = tool_name.to_owned();
+    mutate_doc_in_tx::<UsageState, _, _>(w, conversation_id, &usage_doc_spec(), move |usage| {
+        usage.record_tool(&key, tool_usage);
+        Ok(())
+    })
+}
+
+pub(crate) const BUILTIN_DOC_KINDS: [&str; 5] =
+    [DOC_AGENT, DOC_LIVE, DOC_INBOX, DOC_PROVIDER, DOC_USAGE];
+
+#[must_use]
+pub(crate) fn is_builtin_doc_kind(kind: &str) -> bool {
+    BUILTIN_DOC_KINDS.contains(&kind)
 }
 
 pub(crate) fn read_candidate_live_and_inbox(
@@ -392,4 +419,15 @@ pub(crate) fn read_candidate_live_and_inbox(
     let live: LiveState = read_candidate_doc_typed(w, conversation_id, DOC_LIVE)?;
     let inbox: InboxState = read_candidate_doc_typed(w, conversation_id, DOC_INBOX)?;
     Ok((live, inbox))
+}
+
+pub(crate) fn json_object_from_value(value: JsonValue) -> Option<JsonObject> {
+    match value {
+        JsonValue::Object(map) => Some(map),
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Number(_)
+        | JsonValue::String(_)
+        | JsonValue::Array(_) => None,
+    }
 }

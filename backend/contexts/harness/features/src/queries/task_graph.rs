@@ -14,6 +14,7 @@ const fn outcome_status_str(outcome: &TaskOutcome) -> &'static str {
         TaskOutcome::Aborted { .. } => "aborted",
         TaskOutcome::Orphaned { .. } => "orphaned",
         TaskOutcome::Faulted { .. } => "faulted",
+        _ => "unknown",
     }
 }
 

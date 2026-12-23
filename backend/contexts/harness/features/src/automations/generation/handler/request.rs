@@ -1,31 +1,40 @@
-use pcode_delta::JsonValue;
-use pcode_durable_engine::{
-    CommitOptions, ConversationId, EntryId, JoinPolicy, NextTaskState, Persistence, Session,
-    SessionError, TaskId, TaskOwnership, TaskRecord,
+use pcode_contracts_core::{
+    BoxFuture, ConversationId, DocumentAddress, EntryId, EntryPageQuery, EntryRecord, Page,
+    SignalSpec, SignalState, TaskId,
 };
-use pcode_extension::{HookContext, ToolDescriptor};
-use pcode_harness_domain::derive_context;
+use pcode_delta::{Change, JsonObject, JsonValue, Path, Segment};
+use pcode_durable_engine::{
+    CommitOptions, EntryQuery, JoinPolicy, NextTaskState, Persistence, Session, SessionError,
+    TaskEnvelopeData, TaskOwnership, TaskRecord, TaskRuntime, TaskStatus,
+};
+use pcode_extension::{AgentSnapshot, ExtensionError, HookContext};
 use pcode_harness_domain::{
-    AssistantStopReason, DOC_AGENT, DOC_PROVIDER, GenerationCheckpoint, LiveGenerationMessage,
-    LiveState, ModelMessage, PrepareTrigger, ProviderState, live_doc_spec,
+    AssistantStopReason, DOC_AGENT, DOC_LIVE, DOC_PROVIDER, GenerationCheckpoint,
+    LiveGenerationMessage, LiveState, ModelMessage, PrepareTrigger, ProviderState, derive_context,
+    live_doc_spec,
 };
 use pcode_harness_public::{AgentState, CompactionReason, RunFailureReason};
-
-use pcode_durable_engine::TaskRuntime;
-use std::sync::{Arc, Mutex};
+use pcode_model::{ModelRouter, ModelUsage};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::commands::spawn_compaction_in_tx;
-use crate::shared::doc_ops::{load_visible_entries, mutate_doc_in_tx, read_doc_typed};
-use crate::{
-    DeferredPollOutcome, ModelProviderError, ModelRequest, ModelResponse, ModelStreamSink,
-    ResolvedAgent, ToolContextOptions,
+use crate::shared::doc_ops::{
+    conv_doc_addr, load_visible_entries, mutate_doc_in_tx, read_doc_typed,
+};
+use crate::shared::model_types::{
+    DeferredPollOutcome, ModelCallOptions, ModelInfo, ModelProviderError, ModelRef, ModelRequest,
+    ModelResponse, ModelStreamEvent, ModelStreamSink, PayloadTransformFn, Reporter, ResolvedAgent,
+    ToolContextOptions,
 };
 
+use super::super::types::GenerationExtensionPort;
 use super::GenerationTaskHandler;
 
-fn context_has_pending_prompt(messages: &[JsonValue]) -> bool {
+pub(super) fn context_has_pending_prompt(messages: &[JsonValue]) -> bool {
     for raw in messages.iter().rev() {
-        let Some(msg) = ModelMessage::from_json(raw) else {
+        let Ok(msg) = ModelMessage::from_json(raw) else {
             continue;
         };
         if msg.is_system() {
@@ -36,25 +45,256 @@ fn context_has_pending_prompt(messages: &[JsonValue]) -> bool {
     false
 }
 
+struct OwnedGenerationHookContext {
+    session: Session,
+    extensions: Arc<dyn GenerationExtensionPort>,
+    conversation_id: ConversationId,
+    task_id: TaskId,
+    default_model: ModelRef,
+}
+
+impl HookContext for OwnedGenerationHookContext {
+    fn conversation_id(&self) -> ConversationId {
+        self.conversation_id
+    }
+
+    fn task_id(&self) -> TaskId {
+        self.task_id
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.session.clock().now_ms()
+    }
+
+    fn read_signal<'a>(
+        &'a self,
+        spec: &'a SignalSpec,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SignalState>, ExtensionError>> {
+        Box::pin(async move {
+            let Some(record) = self
+                .session
+                .get_task_published(self.task_id)
+                .await
+                .map_err(|err| ExtensionError::unavailable(err.to_string()))?
+            else {
+                return Ok(None);
+            };
+            let env = TaskEnvelopeData::from_record(&record)
+                .map_err(|err| ExtensionError::execution(err.to_string()))?;
+            match env
+                .get_signal_memo(spec.name(), key)
+                .map_err(|err| ExtensionError::execution(err.to_string()))?
+            {
+                None => Ok(None),
+                Some(pcode_durable_engine::SignalMemoEntry::Expired) => {
+                    Ok(Some(SignalState::Expired))
+                }
+                Some(pcode_durable_engine::SignalMemoEntry::Value { version, value, .. }) => {
+                    let migrated = spec
+                        .migrate_value(value, version)
+                        .map_err(|err| ExtensionError::execution(err.to_string()))?;
+                    Ok(Some(SignalState::Value { value: migrated }))
+                }
+            }
+        })
+    }
+
+    fn memo_put<'a>(
+        &'a self,
+        name: &'a str,
+        candidate: JsonValue,
+    ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>> {
+        let key = name.to_owned();
+        let tid = self.task_id;
+        Box::pin(async move {
+            self.session
+                .commit(CommitOptions::default(), async move |tx| {
+                    let Some(mut record) = tx.task(tid).await? else {
+                        return Err(SessionError::TaskNotFound { id: tid });
+                    };
+                    if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal)
+                        || record.abort_requested
+                    {
+                        return Err(SessionError::InvocationEnded);
+                    }
+                    let mut env = TaskEnvelopeData::from_record(&record)?;
+                    if let Some(existing) = env.memos.get(&key) {
+                        return Ok(tx.read_only(existing.clone()));
+                    }
+                    env.memos.insert(key, candidate.clone());
+                    tx.write(move |w| {
+                        env.write_into(&mut record)?;
+                        w.upsert_task(record)?;
+                        Ok(candidate)
+                    })
+                })
+                .await
+                .map_err(|err| ExtensionError::execution(err.to_string()))
+        })
+    }
+
+    fn snapshot_doc<'a>(
+        &'a self,
+        address: &'a DocumentAddress,
+    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, ExtensionError>> {
+        Box::pin(async move {
+            self.session
+                .snapshot_doc(address)
+                .await
+                .map_err(|err| ExtensionError::unavailable(err.to_string()))
+        })
+    }
+
+    fn get_entry(
+        &self,
+        entry_id: EntryId,
+    ) -> BoxFuture<'_, Result<Option<EntryRecord>, ExtensionError>> {
+        Box::pin(async move {
+            self.session
+                .get_entry(entry_id)
+                .await
+                .map_err(|err| ExtensionError::unavailable(err.to_string()))
+        })
+    }
+
+    fn list_entries<'a>(
+        &'a self,
+        query: &'a EntryPageQuery,
+    ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
+        Box::pin(async move {
+            let durable_query = EntryQuery {
+                conversation_id: self.conversation_id,
+                min_entry_id: query.min_entry_id,
+                max_entry_id: query.max_entry_id,
+                order: query.order,
+            };
+            self.session
+                .scan_entries(&durable_query, query.limit, query.cursor)
+                .await
+                .map_err(|err| ExtensionError::unavailable(err.to_string()))
+        })
+    }
+
+    fn agent_snapshot(&self) -> BoxFuture<'_, Result<AgentSnapshot, ExtensionError>> {
+        Box::pin(async move {
+            let agent: AgentState = read_doc_typed(&self.session, self.conversation_id, DOC_AGENT)
+                .await
+                .map_err(|err| ExtensionError::unavailable(err.to_string()))?;
+            let resolved = self.extensions.resolve_agent(&agent);
+            let effective_model = agent
+                .model
+                .clone()
+                .or_else(|| Some(self.default_model.clone()));
+            Ok(resolved.to_agent_snapshot(&agent, effective_model))
+        })
+    }
+
+    fn models(&self) -> Option<ModelRouter> {
+        self.extensions.models()
+    }
+}
+
+fn try_append_live_delta(
+    change: &mut Change<'_>,
+    block_type: &str,
+    field_key: &str,
+    delta: &str,
+) -> Result<bool, SessionError> {
+    let last_idx = change
+        .state()
+        .get("generationMessage")
+        .and_then(|gm| gm.get("blocks"))
+        .and_then(JsonValue::as_array)
+        .and_then(|blocks| {
+            let idx = blocks.len().checked_sub(1)?;
+            let last = blocks.get(idx)?;
+            let matches_type = last.get("type").and_then(JsonValue::as_str) == Some(block_type);
+            let has_str = last.get(field_key).and_then(JsonValue::as_str).is_some();
+            (matches_type && has_str).then_some(idx)
+        });
+    let Some(idx) = last_idx else {
+        return Ok(false);
+    };
+    let path = Path::from_segments(vec![
+        Segment::key("generationMessage")?,
+        Segment::key("blocks")?,
+        Segment::index(idx),
+        Segment::key(field_key)?,
+    ])
+    .into_non_empty()?;
+    change.append_text(path, delta)?;
+    Ok(true)
+}
+
+fn apply_stream_event_to_change(
+    change: &mut Change<'_>,
+    event: &ModelStreamEvent,
+    model: &ModelRef,
+    thinking_level: Option<&str>,
+) -> Result<(), SessionError> {
+    match event {
+        ModelStreamEvent::TextDelta { delta } => {
+            if delta.is_empty() {
+                return Ok(());
+            }
+            if try_append_live_delta(change, "text", "text", delta)? {
+                return Ok(());
+            }
+        }
+        ModelStreamEvent::ThinkingDelta { delta } => {
+            if delta.is_empty() {
+                return Ok(());
+            }
+            if try_append_live_delta(change, "thinking", "thinking", delta)? {
+                return Ok(());
+            }
+        }
+        ModelStreamEvent::ThinkingSignature { .. }
+        | ModelStreamEvent::ToolCallStart { .. }
+        | ModelStreamEvent::ToolCallDelta { .. }
+        | _ => {}
+    }
+
+    let mut msg = change
+        .state()
+        .get("generationMessage")
+        .and_then(|val| serde_json::from_value::<LiveGenerationMessage>(val.clone()).ok())
+        .unwrap_or_else(|| LiveGenerationMessage {
+            api: String::new(),
+            provider: model.provider.clone(),
+            model: model.model_id.clone(),
+            blocks: Vec::new(),
+            thinking_level: thinking_level.map(str::to_owned),
+            usage: ModelUsage::default(),
+            pending_tool_args: BTreeMap::default(),
+        });
+    msg.apply_stream_event(event);
+    let encoded = serde_json::to_value(&msg).map_err(|err| SessionError::InvalidTaskState {
+        detail: err.to_string(),
+    })?;
+    if let Some(root) = change.state_mut().as_object_mut() {
+        root.insert("generationMessage".to_owned(), encoded);
+    }
+    Ok(())
+}
+
 fn build_stream_sink(
     session: Session,
     cid: ConversationId,
-    model: String,
+    model: ModelRef,
+    thinking_level: Option<String>,
     within_ms: u64,
 ) -> ModelStreamSink {
-    let acc = Arc::new(Mutex::new(String::new()));
-    Arc::new(move |chunk: String| {
+    let live_addr = conv_doc_addr(cid, DOC_LIVE);
+    let spec = live_doc_spec();
+    Arc::new(move |event: ModelStreamEvent| {
         let session = session.clone();
-        let model_name = model.clone();
-        let acc_inner = Arc::clone(&acc);
+        let model = model.clone();
+        let thinking = thinking_level.clone();
+        let addr = live_addr.clone();
+        let spec = spec.clone();
         Box::pin(async move {
-            let snapshot = {
-                let Ok(mut guard) = acc_inner.lock() else {
-                    return;
-                };
-                guard.push_str(&chunk);
-                guard.clone()
-            };
             let _ignored = session
                 .commit(
                     CommitOptions {
@@ -62,12 +302,16 @@ fn build_stream_sink(
                     },
                     async move |tx| {
                         tx.write(move |w| {
-                            mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
-                                live.generation_message = Some(LiveGenerationMessage {
-                                    model: model_name,
-                                    content: snapshot,
-                                });
-                                Ok(())
+                            let Some(doc_id) = w.find_doc_id(&addr)? else {
+                                return Ok(());
+                            };
+                            w.change_doc(doc_id, &spec, move |change| {
+                                apply_stream_event_to_change(
+                                    change,
+                                    &event,
+                                    &model,
+                                    thinking.as_deref(),
+                                )
                             })
                         })
                     },
@@ -77,61 +321,65 @@ fn build_stream_sink(
     })
 }
 
-async fn build_hooked_request(
+fn build_on_payload_transform(
     resolved: &ResolvedAgent,
-    agent: &AgentState,
-    session_id: Option<String>,
-    model: String,
-    mut messages: Vec<JsonValue>,
-    hook_ctx: &dyn HookContext,
-) -> ModelRequest {
-    for hook in &resolved.hooks {
-        if let Ok(rewritten) = hook.before_request(messages.clone(), hook_ctx).await {
-            messages = rewritten;
-        }
+    ctx: Arc<OwnedGenerationHookContext>,
+    reporter: Reporter,
+) -> Option<PayloadTransformFn> {
+    if resolved.hooks.is_empty() {
+        return None;
     }
-    let tools: Vec<ToolDescriptor> = resolved.tools.values().map(|t| t.descriptor()).collect();
-    let mut payload_val = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "sessionId": session_id,
-        "thinkingLevel": agent.thinking_level,
-    });
-    for hook in &resolved.hooks {
-        if let Ok(rewritten) = hook
-            .before_provider_request(payload_val.clone(), hook_ctx)
-            .await
-        {
-            payload_val = rewritten;
-        }
-    }
-    let final_messages = payload_val
-        .get("messages")
-        .and_then(JsonValue::as_array)
-        .cloned()
-        .unwrap_or(messages);
-    let final_model = payload_val
-        .get("model")
-        .and_then(JsonValue::as_str)
-        .map_or(model, str::to_owned);
-    ModelRequest {
-        model: final_model,
-        messages: final_messages,
-        tools,
-        session_id,
-        thinking_level: agent.thinking_level.clone(),
-    }
+    let hooks = resolved.hooks.clone();
+    Some(Arc::new(move |info: &ModelInfo, mut payload: JsonValue| {
+        let info_owned = info.clone();
+        let hooks = hooks.clone();
+        let ctx = Arc::clone(&ctx);
+        let reporter = reporter.clone();
+        Box::pin(async move {
+            for hook in &hooks {
+                match hook
+                    .before_provider_request(&info_owned, payload.clone(), ctx.as_ref())
+                    .await
+                {
+                    Ok(next) => payload = next,
+                    Err(err) => reporter.emit_extension_error(
+                        Some(ctx.conversation_id()),
+                        Some(ctx.task_id()),
+                        None,
+                        format!("before_provider_request hook failed: {err}"),
+                    ),
+                }
+            }
+            Ok(payload)
+        })
+    }))
 }
 
-fn stop_reason_tag(stop: AssistantStopReason) -> &'static str {
-    match stop {
-        AssistantStopReason::Stop => "stop",
-        AssistantStopReason::ToolUse => "toolUse",
-        AssistantStopReason::Length => "length",
-        AssistantStopReason::Aborted => "aborted",
-        AssistantStopReason::Error => "error",
-        AssistantStopReason::Deferred => "deferred",
+async fn run_before_request_hooks(
+    resolved: &ResolvedAgent,
+    mut messages: Vec<ModelMessage>,
+    hook_ctx: &dyn HookContext,
+    reporter: &Reporter,
+) -> Vec<ModelMessage> {
+    for hook in &resolved.hooks {
+        match hook.before_request(messages.clone(), hook_ctx).await {
+            Ok(rewritten) => messages = rewritten,
+            Err(err) => reporter.emit_extension_error(
+                Some(hook_ctx.conversation_id()),
+                Some(hook_ctx.task_id()),
+                None,
+                format!("before_request hook failed: {err}"),
+            ),
+        }
     }
+    messages
+}
+
+fn decode_derived_messages(raw_messages: &[JsonValue]) -> Vec<ModelMessage> {
+    raw_messages
+        .iter()
+        .filter_map(|raw| ModelMessage::from_json(raw).ok())
+        .collect()
 }
 
 impl GenerationTaskHandler {
@@ -167,8 +415,17 @@ impl GenerationTaskHandler {
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
         let offered_tools: Vec<String> = resolved.tools.keys().cloned().collect();
+        let deferred_handle = self.parse_deferred_handle(&model, &handle);
+        let options = ModelCallOptions {
+            cancel: runtime.cancel_token(),
+            on_payload: None,
+        };
 
-        match self.provider.fetch_deferred(&handle).await {
+        match self
+            .provider
+            .fetch_deferred(&deferred_handle, &options)
+            .await
+        {
             Ok(DeferredPollOutcome::Pending { next_poll_ms }) => {
                 let until = runtime.now_ms().saturating_add(next_poll_ms.max(1));
                 let cp = GenerationCheckpoint::Poll {
@@ -190,8 +447,17 @@ impl GenerationTaskHandler {
                     .await
             }
             Ok(DeferredPollOutcome::Ready(response)) => {
-                self.dispatch_response(task, &resolved, &model, response, offered_tools, runtime)
+                self.dispatch_response(task, &resolved, &model, *response, offered_tools, runtime)
                     .await
+            }
+            Ok(_) => {
+                self.fail_run(
+                    task,
+                    runtime,
+                    RunFailureReason::ModelError,
+                    Some("unsupported deferred poll outcome".to_owned()),
+                )
+                .await
             }
             Err(err) => {
                 self.handle_request_error(task, attempt, compacted, err, runtime)
@@ -210,7 +476,24 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "non_exhaustive ModelProviderError variants fall back to ModelError"
+        )]
         match err {
+            ModelProviderError::Cancelled if runtime.is_cancelled() => {
+                Err(SessionError::InvocationEnded)
+            }
+            ModelProviderError::ProviderNotFound { .. }
+            | ModelProviderError::ModelNotFound { .. } => {
+                self.fail_run(
+                    task,
+                    runtime,
+                    RunFailureReason::NoModel,
+                    Some(err.to_string()),
+                )
+                .await
+            }
             ModelProviderError::ContextOverflow { detail } if compacted.is_none() => {
                 runtime
                     .commit(CommitOptions::default(), move |w, _cur| {
@@ -268,9 +551,7 @@ impl GenerationTaskHandler {
                     })
                     .await
             }
-            other @ (ModelProviderError::Retryable { .. }
-            | ModelProviderError::ContextOverflow { .. }
-            | ModelProviderError::Fatal { .. }) => {
+            other => {
                 self.fail_run(
                     task,
                     runtime,
@@ -291,33 +572,45 @@ impl GenerationTaskHandler {
         offered_tools: Vec<String>,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
+        let cid = task.conversation_id;
+        let tid = task.id;
         let hook_ctx = self
             .extensions
             .tool_context(runtime, ToolContextOptions::default());
-        let tag = stop_reason_tag(response.stop_reason);
         for hook in &resolved.hooks {
-            let _ignored = hook
-                .after_response(
-                    tag,
-                    &response.content,
-                    response.tool_calls.len(),
-                    &*hook_ctx,
-                )
-                .await;
+            if let Err(err) = hook.after_response(&response.message, &*hook_ctx).await {
+                self.reporter.emit_extension_error(
+                    Some(cid),
+                    Some(tid),
+                    None,
+                    format!("after_response hook failed: {err}"),
+                );
+            }
         }
 
-        match response.stop_reason {
-            AssistantStopReason::ToolUse if !response.tool_calls.is_empty() => {
-                self.start_tool_round(task, model, response, offered_tools, runtime)
+        match response.message.stop_reason {
+            AssistantStopReason::ToolUse if response.message.has_tool_calls() => {
+                self.start_tool_round(task, resolved, model, response, offered_tools, runtime)
                     .await
             }
             AssistantStopReason::Stop
             | AssistantStopReason::Length
-            | AssistantStopReason::ToolUse
-            | AssistantStopReason::Aborted
-            | AssistantStopReason::Error
-            | AssistantStopReason::Deferred => {
+            | AssistantStopReason::ToolUse => {
                 self.settle_text_answer(task, resolved, model, response, runtime)
+                    .await
+            }
+            AssistantStopReason::Error
+            | AssistantStopReason::Aborted
+            | AssistantStopReason::Deferred
+            | AssistantStopReason::Pending
+            | _ => {
+                let detail = response.message.error_message.clone().unwrap_or_else(|| {
+                    format!(
+                        "model response ended with stop reason {}",
+                        response.message.stop_reason.as_str()
+                    )
+                });
+                self.fail_run(task, runtime, RunFailureReason::ModelError, Some(detail))
                     .await
             }
         }
@@ -333,6 +626,7 @@ impl GenerationTaskHandler {
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
+        let tid = task.id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let provider_state: ProviderState =
             read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
@@ -346,28 +640,55 @@ impl GenerationTaskHandler {
                 .await;
         }
 
+        let model_ref =
+            ModelRef::parse(&model).unwrap_or_else(|| self.settings.default_model.clone());
         let hook_ctx = self
             .extensions
             .tool_context(runtime, ToolContextOptions::default());
         let offered_tools: Vec<String> = resolved.tools.keys().cloned().collect();
-        let request = build_hooked_request(
+        let messages = run_before_request_hooks(
             &resolved,
-            &agent,
-            provider_state.session_id,
-            model,
-            derived.messages,
+            decode_derived_messages(&derived.messages),
             &*hook_ctx,
+            &self.reporter,
         )
         .await;
-        let final_model = request.model.clone();
-        let on_chunk = build_stream_sink(
+
+        let mut request = ModelRequest::new(model_ref.clone(), messages);
+        request.tools = resolved
+            .tools
+            .values()
+            .map(|t| t.descriptor().to_model_declaration())
+            .collect();
+        request.session_id = provider_state.session_id;
+        request.thinking_level.clone_from(&agent.thinking_level);
+
+        let owned_ctx = Arc::new(OwnedGenerationHookContext {
+            session: self.session.clone(),
+            extensions: Arc::clone(&self.extensions),
+            conversation_id: cid,
+            task_id: tid,
+            default_model: self.settings.default_model.clone(),
+        });
+        let options = ModelCallOptions {
+            cancel: runtime.cancel_token(),
+            on_payload: build_on_payload_transform(&resolved, owned_ctx, self.reporter.clone()),
+        };
+
+        let final_model_name = request.model.qualified_name();
+        let on_event = build_stream_sink(
             self.session.clone(),
             cid,
-            final_model.clone(),
+            request.model.clone(),
+            agent.thinking_level.clone(),
             self.settings.stream_persist_within_ms,
         );
 
-        let response = match self.provider.complete_streaming(&request, on_chunk).await {
+        let response = match self
+            .provider
+            .complete_streaming(&request, &options, on_event)
+            .await
+        {
             Ok(resp) => resp,
             Err(err) => {
                 return self
@@ -376,39 +697,70 @@ impl GenerationTaskHandler {
             }
         };
 
-        if let Some(handle) = response.deferred_handle {
-            let until = runtime.now_ms().saturating_add(1_000);
-            let cp = GenerationCheckpoint::Poll {
+        if let Some(ref deferred) = response.message.deferred
+            && response.message.stop_reason == AssistantStopReason::Deferred
+        {
+            return park_deferred_poll(
+                runtime,
+                cid,
                 attempt,
                 compacted,
-                model: final_model,
-                handle,
-                until,
-            }
-            .to_json()?;
-            return runtime
-                .commit(CommitOptions::default(), move |w, _cur| {
-                    mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
-                        live.generation_message = None;
-                        Ok(())
-                    })?;
-                    Ok(Some(NextTaskState::Sleeping {
-                        checkpoint: cp,
-                        until: Some(until),
-                        signals: Vec::new(),
-                    }))
-                })
-                .await;
+                final_model_name,
+                deferred,
+            )
+            .await;
         }
 
         self.dispatch_response(
             task,
             &resolved,
-            &final_model,
+            &final_model_name,
             response,
             offered_tools,
             runtime,
         )
         .await
     }
+}
+
+async fn park_deferred_poll(
+    runtime: &TaskRuntime,
+    cid: ConversationId,
+    attempt: u32,
+    compacted: Option<TaskId>,
+    final_model_name: String,
+    deferred: &pcode_model::DeferredHandle,
+) -> Result<(), SessionError> {
+    let poll_after = deferred.poll_after_ms.unwrap_or(1_000).max(1);
+    let until = runtime.now_ms().saturating_add(poll_after);
+    let serialized = serde_json::to_string(deferred).unwrap_or_else(|_| {
+        json!({
+            "provider": deferred.provider,
+            "modelId": deferred.model_id,
+            "api": deferred.api,
+            "id": deferred.id,
+        })
+        .to_string()
+    });
+    let cp = GenerationCheckpoint::Poll {
+        attempt,
+        compacted,
+        model: final_model_name,
+        handle: serialized,
+        until,
+    }
+    .to_json()?;
+    runtime
+        .commit(CommitOptions::default(), move |w, _cur| {
+            mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
+                live.generation_message = None;
+                Ok(())
+            })?;
+            Ok(Some(NextTaskState::Sleeping {
+                checkpoint: cp,
+                until: Some(until),
+                signals: Vec::new(),
+            }))
+        })
+        .await
 }

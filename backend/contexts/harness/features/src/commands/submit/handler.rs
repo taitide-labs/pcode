@@ -1,33 +1,34 @@
+use pcode_contracts_core::{OnAbortPolicy, SubmissionNotify, WhenBusy, WhenIdle};
 use pcode_durable_engine::{
-    CommitOptions, ConversationId, EntryDraft, EntryId, Session, SessionError, SubmissionId,
-    SubmissionRecord, SubmissionStatus, WriteTx,
+    CommitOptions, ConversationId, ConversationRecord, EntryDraft, EntryId, EntryQuery, ReadTx,
+    ScanOrder, Session, SessionError, SubmissionId, SubmissionRecord, SubmissionStatus, WriteTx,
 };
 use pcode_harness_domain::{
     BoundaryKind, ConversationActivity, EntryKind, HarnessError, InboxQueueState, InboxState,
     InputAdmissionDecision, LiveState, QueuedInputMode, RequestId, RunState, SubmissionKind,
-    UnansweredReason, WriteAdmissionDecision, WriteHeadState, WriteKind, decide_input_admission,
-    decide_write_admission, encode_entry_draft, has_queued_reset, inbox_doc_spec,
-    is_stale_head_write, live_doc_spec,
+    UnansweredReason, UserContentBlock, WriteAdmissionDecision, WriteHeadState, WriteKind,
+    decide_input_admission, decide_write_admission, encode_entry_draft, has_queued_reset,
+    inbox_doc_spec, is_stale_head_write, live_doc_spec,
 };
-use pcode_harness_public::{
-    HarnessSettings, InboxItem, OnAbortPolicy, SubmissionNotify, SubmitDraft, SubmitOutcome,
-    WhenBusy, WhenIdle,
-};
+use pcode_harness_public::{HarnessSettings, InboxItem, SubmitDraft, SubmitOutcome};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 use crate::shared::doc_ops::{
-    active_range_start_from_visible, append_user_input_entry, extract_answer_entry_id,
-    load_candidate_submissions, load_visible_entries, read_candidate_live_and_inbox,
-    settle_submission, spawn_generation_task, write_doc_diff,
+    append_user_input_entry, extract_answer_entry_id, load_candidate_submissions,
+    read_candidate_live_and_inbox, settle_submission, spawn_generation_task, write_doc_diff,
 };
 
 use super::workflow::{BoundaryParams, apply_boundary_in_tx};
 
-const fn draft_kind(draft: &SubmitDraft) -> SubmissionKind {
+fn draft_kind(draft: &SubmitDraft) -> Result<SubmissionKind, HarnessError> {
     match draft {
-        SubmitDraft::Input { .. } => SubmissionKind::Input,
-        SubmitDraft::Write { .. } => SubmissionKind::Write,
-        SubmitDraft::Continue { .. } => SubmissionKind::Continue,
+        SubmitDraft::Input { .. } => Ok(SubmissionKind::Input),
+        SubmitDraft::Write { .. } => Ok(SubmissionKind::Write),
+        SubmitDraft::Continue { .. } => Ok(SubmissionKind::Continue),
+        _ => Err(HarnessError::InvalidEntryKind {
+            detail: "unsupported submit draft variant".to_owned(),
+        }),
     }
 }
 
@@ -36,6 +37,7 @@ fn draft_request_id(draft: &SubmitDraft) -> Option<&str> {
         SubmitDraft::Input { request_id, .. }
         | SubmitDraft::Write { request_id, .. }
         | SubmitDraft::Continue { request_id, .. } => request_id.as_deref(),
+        _ => None,
     }
 }
 
@@ -47,6 +49,7 @@ fn submission_data(notify: Option<&SubmissionNotify>) -> serde_json::Value {
 }
 
 fn validate_draft(draft: &SubmitDraft) -> Result<(), HarnessError> {
+    let _kind = draft_kind(draft)?;
     if let Some(req_id) = draft_request_id(draft) {
         let _validated_req = RequestId::try_new(req_id.to_owned())?;
     }
@@ -65,8 +68,192 @@ fn validate_draft(draft: &SubmitDraft) -> Result<(), HarnessError> {
         SubmitDraft::Input {
             entry_kind: None, ..
         }
-        | SubmitDraft::Continue { .. } => Ok(()),
+        | SubmitDraft::Continue { .. }
+        | _ => Ok(()),
     }
+}
+
+async fn latest_active_head_in_chain(
+    tx: &ReadTx<'_>,
+    start: &ConversationRecord,
+) -> Result<Option<EntryId>, SessionError> {
+    if let Some(head) = tx.latest_active_head(start.id).await? {
+        return Ok(Some(head));
+    }
+    let mut visited = BTreeSet::new();
+    visited.insert(start.id);
+    let mut current_parent = start.parent.clone();
+    let mut bound: Option<EntryId> = None;
+
+    while let Some(parent) = current_parent {
+        if !visited.insert(parent.conversation_id) {
+            break;
+        }
+        let effective_max = match bound {
+            Some(prev) => Some(prev.min(parent.at)),
+            None => Some(parent.at),
+        };
+        bound = effective_max;
+        let mut cursor = None;
+        loop {
+            let page = tx
+                .scan_entries(
+                    &EntryQuery {
+                        conversation_id: parent.conversation_id,
+                        min_entry_id: None,
+                        max_entry_id: effective_max,
+                        order: ScanOrder::Descending,
+                    },
+                    128,
+                    cursor,
+                )
+                .await?;
+            for entry in &page.items {
+                if let Some(head) = entry.head {
+                    return Ok(Some(head));
+                }
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        current_parent = tx
+            .conversation(parent.conversation_id)
+            .await?
+            .and_then(|c| c.parent);
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone)]
+enum PreparedAdmissionInner {
+    Deduplicated(SubmitOutcome),
+    Ready(Box<ReadyAdmission>),
+}
+
+#[derive(Debug, Clone)]
+struct ReadyAdmission {
+    conversation_id: ConversationId,
+    settings: HarnessSettings,
+    active_start: Option<EntryId>,
+    draft: SubmitDraft,
+    now_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedAdmission {
+    inner: PreparedAdmissionInner,
+}
+
+impl PreparedAdmission {
+    #[must_use]
+    pub const fn is_deduplicated(&self) -> bool {
+        matches!(self.inner, PreparedAdmissionInner::Deduplicated(_))
+    }
+
+    #[must_use]
+    pub fn with_now_ms(mut self, now_ms: u64) -> Self {
+        if let PreparedAdmissionInner::Ready(ref mut ready) = self.inner {
+            ready.now_ms = now_ms;
+        }
+        self
+    }
+
+    pub fn for_new_conversation(
+        conversation_id: ConversationId,
+        settings: &HarnessSettings,
+        draft: SubmitDraft,
+        now_ms: u64,
+    ) -> Result<Self, HarnessError> {
+        validate_draft(&draft)?;
+        Ok(Self {
+            inner: PreparedAdmissionInner::Ready(Box::new(ReadyAdmission {
+                conversation_id,
+                settings: settings.clone(),
+                active_start: None,
+                draft,
+                now_ms,
+            })),
+        })
+    }
+
+    fn into_deduplicated(self) -> Result<SubmitOutcome, Self> {
+        match self.inner {
+            PreparedAdmissionInner::Deduplicated(outcome) => Ok(outcome),
+            ready @ PreparedAdmissionInner::Ready(_) => Err(Self { inner: ready }),
+        }
+    }
+}
+
+pub async fn prepare_admit(
+    tx: &ReadTx<'_>,
+    settings: &HarnessSettings,
+    conversation_id: ConversationId,
+    draft: SubmitDraft,
+) -> Result<PreparedAdmission, HarnessError> {
+    validate_draft(&draft)?;
+    let expected_kind = draft_kind(&draft)?;
+    let Some(conv) = tx.conversation(conversation_id).await? else {
+        return Err(HarnessError::Session(SessionError::ConversationNotFound {
+            id: conversation_id,
+        }));
+    };
+    if let Some(req_id) = draft_request_id(&draft)
+        && let Some(existing) = tx.submission_by_request_id(conversation_id, req_id).await?
+    {
+        if SubmissionKind::parse(&existing.kind) != Some(expected_kind) {
+            return Err(HarnessError::RequestIdConflict {
+                request_id: req_id.to_owned(),
+            });
+        }
+        return Ok(PreparedAdmission {
+            inner: PreparedAdmissionInner::Deduplicated(SubmitOutcome {
+                submission_id: existing.id,
+                status: existing.status,
+                deduplicated: true,
+                entry_id: None,
+                run_task_id: None,
+            }),
+        });
+    }
+
+    let active_start = latest_active_head_in_chain(tx, &conv).await?;
+    Ok(PreparedAdmission {
+        inner: PreparedAdmissionInner::Ready(Box::new(ReadyAdmission {
+            conversation_id,
+            settings: settings.clone(),
+            active_start,
+            draft,
+            now_ms: 0,
+        })),
+    })
+}
+
+pub fn commit_admit(
+    w: &mut WriteTx<'_>,
+    prepared: PreparedAdmission,
+) -> Result<SubmitOutcome, HarnessError> {
+    let ready = match prepared.inner {
+        PreparedAdmissionInner::Deduplicated(outcome) => return Ok(outcome),
+        PreparedAdmissionInner::Ready(ready) => *ready,
+    };
+    let cid = ready.conversation_id;
+    let staged_head = w.latest_active_head(cid)?;
+    let mut active_start = match (ready.active_start, staged_head) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
+    let mut ctx = AdmitContext {
+        conversation_id: cid,
+        live: &mut live,
+        inbox: &mut inbox,
+        settings: &ready.settings,
+        active_start: &mut active_start,
+        now_ms: ready.now_ms,
+    };
+    admit_in_tx(w, &mut ctx, ready.draft)?
 }
 
 pub(crate) struct AdmitContext<'a> {
@@ -94,49 +281,24 @@ pub async fn submit(
     draft: SubmitDraft,
 ) -> Result<SubmitOutcome, HarnessError> {
     validate_draft(&draft)?;
-    let visible = load_visible_entries(session, conversation_id, None).await?;
-    let mut active_start = active_range_start_from_visible(&visible);
     let now_ms = session.clock().now_ms();
     let settings_owned = settings.clone();
-    let expected_kind = draft_kind(&draft);
-    let req_id_opt = draft_request_id(&draft).map(str::to_owned);
 
     session
         .commit(CommitOptions::default(), async move |tx| {
-            let Some(_conv) = tx.conversation(conversation_id).await? else {
-                return Err(SessionError::ConversationNotFound {
-                    id: conversation_id,
-                });
+            let prepared = match prepare_admit(&tx, &settings_owned, conversation_id, draft).await {
+                Ok(p) => p.with_now_ms(now_ms),
+                Err(HarnessError::Session(err)) => return Err(err),
+                Err(err) => return Ok(tx.read_only(Err(err))),
             };
-            if let Some(ref req_id) = req_id_opt
-                && let Some(existing) = tx.submission_by_request_id(conversation_id, req_id).await?
-            {
-                if SubmissionKind::parse(&existing.kind) != Some(expected_kind) {
-                    return Ok(tx.read_only(Err(HarnessError::RequestIdConflict {
-                        request_id: req_id.clone(),
-                    })));
-                }
-                return Ok(tx.read_only(Ok(SubmitOutcome {
-                    submission_id: existing.id,
-                    status: existing.status,
-                    deduplicated: true,
-                    entry_id: None,
-                    run_task_id: None,
-                })));
+            match prepared.into_deduplicated() {
+                Ok(outcome) => Ok(tx.read_only(Ok(outcome))),
+                Err(ready) => tx.write(move |w| match commit_admit(w, ready) {
+                    Ok(outcome) => Ok(Ok(outcome)),
+                    Err(HarnessError::Session(err)) => Err(err),
+                    Err(err) => Ok(Err(err)),
+                }),
             }
-
-            tx.write(move |w| {
-                let (mut live, mut inbox) = read_candidate_live_and_inbox(w, conversation_id)?;
-                let mut ctx = AdmitContext {
-                    conversation_id,
-                    live: &mut live,
-                    inbox: &mut inbox,
-                    settings: &settings_owned,
-                    active_start: &mut active_start,
-                    now_ms,
-                };
-                admit_in_tx(w, &mut ctx, draft)
-            })
         })
         .await?
 }
@@ -178,11 +340,14 @@ fn admit_in_tx(
         SubmitDraft::Continue { request_id, notify } => {
             admit_continue_in_tx(w, ctx, request_id, notify.as_ref())
         }
+        _ => Ok(Err(HarnessError::InvalidEntryKind {
+            detail: "unsupported submit draft variant".to_owned(),
+        })),
     }
 }
 
 struct InputDraftParams {
-    content: String,
+    content: Vec<UserContentBlock>,
     request_id: Option<String>,
     when_busy: WhenBusy,
     when_idle: WhenIdle,
@@ -330,7 +495,7 @@ fn admit_input_in_tx(
             let eid = append_user_input_entry(
                 w,
                 ctx.conversation_id,
-                &params.content,
+                params.content,
                 params.entry_kind,
                 params.entry_data,
                 None,

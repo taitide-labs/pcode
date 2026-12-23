@@ -1,33 +1,35 @@
 use pcode_durable_engine::{
     CommitOptions, ConversationId, EntryDraft, EntryId, JoinPolicy, NextTaskState, SessionError,
-    SubmissionId, SubmissionStatus, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, WriteTx,
+    SubmissionId, SubmissionStatus, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, TaskRuntime,
+    WriteTx,
 };
-use pcode_extension::{HookTaskRequest, RunEndKind, RunEndSummary, YieldHookDecision};
+use pcode_extension::{
+    HarnessReport, HookTaskRequest, ReportKind, RunAnswerReason, RunCut, RunEnd, RunEndContext,
+    RunSummary, YieldHookDecision,
+};
 use pcode_harness_domain::{
-    BoundaryKind, DOC_AGENT, ENTRY_ASSISTANT, GenerationCheckpoint, GenerationTaskResult,
-    InboxState, LiveState, ModelMessage, RunFailure, RunStage, RunState, inbox_doc_spec,
-    live_doc_spec,
+    AssistantMessage, AssistantStopReason, BoundaryKind, DOC_AGENT, DOC_LIVE, ENTRY_ASSISTANT,
+    GenerationCheckpoint, GenerationTaskResult, InboxState, LiveState, ModelMessage, RunFailure,
+    RunStage, RunState, UserContentBlock, has_queued_reset, inbox_doc_spec, live_doc_spec,
 };
 use pcode_harness_public::{
     AfterFailedRunPolicy, AgentState, HarnessSettings, InboxItem, RunFailureReason,
 };
 use serde_json::json;
 
-use pcode_durable_engine::TaskRuntime;
-
 use crate::commands::{BoundaryApplied, BoundaryParams, apply_boundary_in_tx};
 use crate::shared::doc_ops::{
     active_range_start_from_visible, append_user_input_entry, convert_partial_stream_in_tx,
-    load_candidate_submissions, load_visible_entries, read_candidate_live_and_inbox,
-    read_doc_typed, record_model_usage_in_tx, settle_submission, spawn_generation_task,
-    write_doc_diff,
+    encode_model_message, load_candidate_submissions, load_visible_entries,
+    read_candidate_live_and_inbox, read_doc_typed, record_model_usage_in_tx, settle_submission,
+    spawn_generation_task, write_doc_diff,
 };
-use crate::{ModelResponse, ResolvedAgent, ToolContextOptions};
+use crate::shared::model_types::{ModelResponse, ResolvedAgent, ToolContextOptions};
 
 use super::GenerationTaskHandler;
 use super::hooks::{collect_after_run_tasks, create_hook_child_tasks, find_yield_continuation};
 
-fn completed_answer(answer_eid: EntryId) -> NextTaskState {
+pub(super) fn completed_answer(answer_eid: EntryId) -> NextTaskState {
     let result = serde_json::to_value(GenerationTaskResult {
         entry_id: answer_eid,
     })
@@ -97,36 +99,39 @@ pub(super) fn apply_final_boundary(
     )
 }
 
+pub(super) fn inbox_allows_continuation(inbox: &InboxState) -> bool {
+    !has_queued_reset(inbox)
+        && !inbox
+            .items
+            .iter()
+            .any(|item| matches!(item, InboxItem::Steer { .. } | InboxItem::FollowUp { .. }))
+}
+
 fn append_answer_and_usage(
     w: &mut WriteTx<'_>,
     cid: ConversationId,
     tid: TaskId,
-    response: &ModelResponse,
-    model_key: &str,
+    message: &AssistantMessage,
+    fallback_model_key: &str,
 ) -> Result<EntryId, SessionError> {
-    let msg = ModelMessage::Assistant {
-        stop_reason: response.stop_reason,
-        content: response.content.clone(),
-        tool_calls: Vec::new(),
+    let model_key = if !message.provider.is_empty() && !message.model.is_empty() {
+        format!("{}/{}", message.provider, message.model)
+    } else {
+        fallback_model_key.to_owned()
     };
+    let encoded = encode_model_message(&ModelMessage::assistant(message.clone()))?;
     let answer_eid = w.append_entry(
         cid,
         EntryDraft {
             kind: ENTRY_ASSISTANT.to_owned(),
-            model: Some(vec![msg.to_json()]),
+            model: Some(vec![encoded]),
             data: None,
             head: None,
             edits: Vec::new(),
             by_task_id: Some(tid),
         },
     )?;
-    record_model_usage_in_tx(
-        w,
-        cid,
-        model_key,
-        response.usage.input_tokens,
-        response.usage.output_tokens,
-    )?;
+    record_model_usage_in_tx(w, cid, &model_key, message.usage)?;
     Ok(answer_eid)
 }
 
@@ -134,7 +139,7 @@ struct FinishTransition<'a> {
     cid: ConversationId,
     tid: TaskId,
     answer_eid: EntryId,
-    yield_continue: Option<&'a str>,
+    yield_continue: Option<Vec<UserContentBlock>>,
     settings: &'a HarnessSettings,
     active_start: &'a mut Option<EntryId>,
     now_ms: u64,
@@ -150,7 +155,8 @@ fn enter_finish_or_continue_in_tx(
         run.stage = RunStage::Active;
     }
 
-    if let Some(cont_text) = tr.yield_continue {
+    if let Some(cont_blocks) = tr.yield_continue.take() {
+        let can_continue = inbox_allows_continuation(&inbox);
         let applied = apply_final_boundary(
             w,
             tr.cid,
@@ -160,8 +166,8 @@ fn enter_finish_or_continue_in_tx(
             tr.active_start,
             tr.now_ms,
         )?;
-        if applied.placed_user_ids.is_empty() && !applied.placed_reset {
-            let _ceid = append_user_input_entry(w, tr.cid, cont_text, None, None, Some(tr.tid))?;
+        if can_continue && applied.placed_user_ids.is_empty() && !applied.placed_reset {
+            let _ceid = append_user_input_entry(w, tr.cid, cont_blocks, None, None, Some(tr.tid))?;
             let next_gen = spawn_generation_task(w, tr.cid)?;
             if let Some(ref mut run) = live.run {
                 run.task_id = next_gen;
@@ -217,6 +223,107 @@ fn enter_finish_or_continue_in_tx(
 }
 
 impl GenerationTaskHandler {
+    pub(super) async fn derive_run_summary(
+        &self,
+        cid: ConversationId,
+        answer_eid: EntryId,
+    ) -> Result<RunSummary, SessionError> {
+        let live: LiveState = read_doc_typed(&self.session, cid, DOC_LIVE).await?;
+        let first = live
+            .run
+            .as_ref()
+            .and_then(|r| r.first_entry)
+            .unwrap_or(answer_eid);
+        let visible = load_visible_entries(&self.session, cid, None).await?;
+        let last = visible
+            .last()
+            .map_or(answer_eid, |entry| entry.id.max(answer_eid));
+        let is_tool_terminate = self
+            .session
+            .get_entry(answer_eid)
+            .await?
+            .and_then(|e| e.model)
+            .is_some_and(|msgs| {
+                msgs.iter().any(|raw| {
+                    matches!(
+                        ModelMessage::from_json(raw),
+                        Ok(ModelMessage::Assistant(asst))
+                            if asst.stop_reason == AssistantStopReason::ToolUse
+                                && asst.has_tool_calls()
+                    )
+                })
+            });
+        let reason = if is_tool_terminate {
+            RunAnswerReason::Terminate
+        } else {
+            RunAnswerReason::Answer
+        };
+        Ok(RunSummary {
+            reason,
+            first,
+            answer: answer_eid,
+            last,
+        })
+    }
+
+    pub(super) async fn end_answered_cut_off(
+        &self,
+        task: &TaskRecord,
+        answer_eid: EntryId,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
+        let cid = task.conversation_id;
+        let tid = task.id;
+        let summary = self.derive_run_summary(cid, answer_eid).await?;
+        let now_ms = runtime.now_ms();
+
+        runtime
+            .commit(CommitOptions::default(), move |w, _cur| {
+                let (mut live, _inbox) = read_candidate_live_and_inbox(w, cid)?;
+                settle_run_inputs_in_tx(
+                    w,
+                    &mut live,
+                    SubmissionStatus::Done,
+                    Some(answer_eid),
+                    None,
+                    now_ms,
+                )?;
+                live.run = None;
+                live.generation_message = None;
+                live.tools.clear();
+                live.nested_tools.clear();
+                write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                Ok(Some(completed_answer(answer_eid)))
+            })
+            .await?;
+
+        self.reporter.emit(HarnessReport {
+            kind: ReportKind::TaskInterrupted,
+            message: format!(
+                "answered generation task {} reached restart limit ({} restarts); preserving answer",
+                tid.get(),
+                task.restarts
+            ),
+            conversation_id: Some(cid),
+            task_id: Some(tid),
+            extension: None,
+        });
+
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let resolved = self.extensions.resolve_agent(&agent);
+        let run_end_ctx = self.extensions.run_end_context(cid);
+        notify_run_end(
+            &resolved,
+            &RunEnd::Answered {
+                task_id: tid,
+                summary,
+                cut: Some(RunCut::RestartLimit),
+            },
+            &*run_end_ctx,
+        );
+        Ok(())
+    }
+
     async fn park_for_yield_tasks(
         &self,
         task: &TaskRecord,
@@ -233,11 +340,13 @@ impl GenerationTaskHandler {
         let model_key = model.to_owned();
         let now_ms = runtime.now_ms();
         let task_reg = self.extensions.task_registry();
+        let reporter = self.reporter.clone();
 
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
-                let answer_eid = append_answer_and_usage(w, cid, tid, &response, &model_key)?;
-                let spawned = create_hook_child_tasks(w, cid, tid, &tasks, &task_reg)?;
+                let answer_eid =
+                    append_answer_and_usage(w, cid, tid, &response.message, &model_key)?;
+                let spawned = create_hook_child_tasks(w, cid, tid, &tasks, &task_reg, &reporter)?;
                 if spawned.is_empty() {
                     return enter_finish_or_continue_in_tx(
                         w,
@@ -287,9 +396,18 @@ impl GenerationTaskHandler {
             .tool_context(runtime, ToolContextOptions::default());
         let mut yield_decision: Option<YieldHookDecision> = None;
         for hook in &resolved.hooks {
-            if let Ok(Some(dec)) = hook.on_yield(&response.content, &*hook_ctx).await {
-                yield_decision = Some(dec);
-                break;
+            match hook.on_yield(&response.message, &*hook_ctx).await {
+                Ok(Some(dec)) => {
+                    yield_decision = Some(dec);
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => self.reporter.emit_extension_error(
+                    Some(cid),
+                    Some(tid),
+                    None,
+                    format!("on_yield hook failed: {err}"),
+                ),
             }
         }
         if let Some(YieldHookDecision::Tasks { tasks }) = yield_decision {
@@ -300,7 +418,7 @@ impl GenerationTaskHandler {
 
         let yield_continue = match yield_decision {
             Some(YieldHookDecision::Continue { content }) => Some(content),
-            Some(YieldHookDecision::Tasks { .. }) | None => None,
+            Some(YieldHookDecision::Tasks { .. } | _) | None => None,
         };
         let visible = load_visible_entries(&self.session, cid, None).await?;
         let mut active_start = active_range_start_from_visible(&visible);
@@ -310,14 +428,15 @@ impl GenerationTaskHandler {
 
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
-                let answer_eid = append_answer_and_usage(w, cid, tid, &response, &model_key)?;
+                let answer_eid =
+                    append_answer_and_usage(w, cid, tid, &response.message, &model_key)?;
                 enter_finish_or_continue_in_tx(
                     w,
                     &mut FinishTransition {
                         cid,
                         tid,
                         answer_eid,
-                        yield_continue: yield_continue.as_deref(),
+                        yield_continue,
                         settings: &settings,
                         active_start: &mut active_start,
                         now_ms,
@@ -337,7 +456,25 @@ impl GenerationTaskHandler {
         let cid = task.conversation_id;
         let tid = task.id;
         let outcomes = runtime.outcomes(&task_ids).await?;
-        let cont_text = find_yield_continuation(&outcomes);
+        let cont_blocks = find_yield_continuation(&outcomes);
+        let live_now: LiveState = read_doc_typed(&self.session, cid, DOC_LIVE).await?;
+        let is_turn_limit_yield = matches!(
+            live_now.run.as_ref().map(|r| r.stage),
+            Some(RunStage::Active)
+        );
+        let turns = live_now.run.as_ref().map_or(0, |r| r.turns);
+
+        if is_turn_limit_yield && cont_blocks.is_none() {
+            return self
+                .fail_run(
+                    task,
+                    runtime,
+                    RunFailureReason::TurnLimit,
+                    Some(format!("{turns} turns")),
+                )
+                .await;
+        }
+
         let visible = load_visible_entries(&self.session, cid, None).await?;
         let mut active_start = active_range_start_from_visible(&visible);
         let settings = self.settings.clone();
@@ -345,13 +482,67 @@ impl GenerationTaskHandler {
 
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
+                if is_turn_limit_yield {
+                    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
+                    live.tools.clear();
+                    live.nested_tools.clear();
+                    if let Some(blocks) = cont_blocks
+                        && inbox_allows_continuation(&inbox)
+                    {
+                        let _ceid = append_user_input_entry(w, cid, blocks, None, None, Some(tid))?;
+                        let next_gen = spawn_generation_task(w, cid)?;
+                        if let Some(ref mut run) = live.run {
+                            run.task_id = next_gen;
+                            run.turns = 0;
+                        }
+                        write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                        return Ok(Some(completed_answer(answer_eid)));
+                    }
+                    let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
+                    let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
+                    settle_run_inputs_in_tx(
+                        w,
+                        &mut live,
+                        SubmissionStatus::Unanswered,
+                        None,
+                        Some(RunFailureReason::TurnLimit.as_str()),
+                        now_ms,
+                    )?;
+                    live.run_failure = Some(RunFailure {
+                        task_id: tid,
+                        inputs: failed_inputs,
+                        reason: RunFailureReason::TurnLimit,
+                        detail: Some(format!("{turns} turns")),
+                        first_entry,
+                    });
+                    apply_after_failed_run_policy(
+                        w,
+                        cid,
+                        &mut live,
+                        &mut inbox,
+                        &settings,
+                        &mut active_start,
+                        now_ms,
+                    )?;
+                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                    return Ok(Some(NextTaskState::Terminal {
+                        outcome: TaskOutcome::Failed {
+                            error: TaskOutcomeError {
+                                message: format!("{turns} turns"),
+                                detail: None,
+                            },
+                            result: None,
+                        },
+                    }));
+                }
+
                 enter_finish_or_continue_in_tx(
                     w,
                     &mut FinishTransition {
                         cid,
                         tid,
                         answer_eid,
-                        yield_continue: cont_text.as_deref(),
+                        yield_continue: cont_blocks,
                         settings: &settings,
                         active_start: &mut active_start,
                         now_ms,
@@ -371,69 +562,84 @@ impl GenerationTaskHandler {
         let tid = task.id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
+        let summary = self.derive_run_summary(cid, answer_eid).await?;
         let hook_ctx = self
             .extensions
             .tool_context(runtime, ToolContextOptions::default());
-        let after_run_reqs = collect_after_run_tasks(&resolved, answer_eid, &*hook_ctx).await;
+        let after_run_reqs =
+            collect_after_run_tasks(&resolved, &summary, &*hook_ctx, &self.reporter).await;
 
         let visible = load_visible_entries(&self.session, cid, None).await?;
         let mut active_start = active_range_start_from_visible(&visible);
         let settings = self.settings.clone();
         let now_ms = runtime.now_ms();
         let task_reg = self.extensions.task_registry();
+        let reporter = self.reporter.clone();
 
-        runtime
-            .commit(CommitOptions::default(), move |w, _cur| {
-                if !after_run_reqs.is_empty() {
-                    let spawned = create_hook_child_tasks(w, cid, tid, &after_run_reqs, &task_reg)?;
-                    if !spawned.is_empty() {
-                        let drain_cp = GenerationCheckpoint::Drain {
-                            answer: answer_eid,
-                            tasks: spawned.clone(),
+        let ended_now = runtime
+            .commit_with_read(
+                CommitOptions::default(),
+                async move |_tx, _cur| Ok(()),
+                move |w, _cur, ()| {
+                    if !after_run_reqs.is_empty() {
+                        let spawned = create_hook_child_tasks(
+                            w,
+                            cid,
+                            tid,
+                            &after_run_reqs,
+                            &task_reg,
+                            &reporter,
+                        )?;
+                        if !spawned.is_empty() {
+                            let drain_cp = GenerationCheckpoint::Drain {
+                                answer: answer_eid,
+                                tasks: spawned.clone(),
+                            }
+                            .to_json()?;
+                            return Ok((
+                                false,
+                                Some(NextTaskState::Waiting {
+                                    checkpoint: drain_cp,
+                                    on: spawned,
+                                    policy: JoinPolicy::AllSettled,
+                                }),
+                            ));
                         }
-                        .to_json()?;
-                        return Ok(Some(NextTaskState::Waiting {
-                            checkpoint: drain_cp,
-                            on: spawned,
-                            policy: JoinPolicy::AllSettled,
-                        }));
                     }
-                }
-                let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
-                live.run = None;
-                let applied = apply_final_boundary(
-                    w,
-                    cid,
-                    tid,
-                    &mut inbox,
-                    &settings,
-                    &mut active_start,
-                    now_ms,
-                )?;
-                start_successor_if_needed(
-                    w,
-                    cid,
-                    &mut live,
-                    applied.placed_user_ids,
-                    applied.first_entry_id,
-                )?;
-                write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                Ok(Some(completed_answer(answer_eid)))
-            })
+                    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
+                    live.run = None;
+                    let applied = apply_final_boundary(
+                        w,
+                        cid,
+                        tid,
+                        &mut inbox,
+                        &settings,
+                        &mut active_start,
+                        now_ms,
+                    )?;
+                    start_successor_if_needed(
+                        w,
+                        cid,
+                        &mut live,
+                        applied.placed_user_ids,
+                        applied.first_entry_id,
+                    )?;
+                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                    Ok((true, Some(completed_answer(answer_eid))))
+                },
+            )
             .await?;
 
-        if let Some(rec) = runtime.get_task(tid).await?
-            && rec.status == pcode_durable_engine::TaskStatus::Terminal
-        {
+        if ended_now {
+            let run_end_ctx = self.extensions.run_end_context(cid);
             notify_run_end(
                 &resolved,
-                &RunEndSummary {
-                    conversation_id: cid,
+                &RunEnd::Answered {
                     task_id: tid,
-                    end: RunEndKind::Answered {
-                        answer_entry_id: answer_eid,
-                    },
+                    summary,
+                    cut: None,
                 },
+                &*run_end_ctx,
             );
         }
         Ok(())
@@ -447,6 +653,7 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
+        let summary = self.derive_run_summary(cid, answer_eid).await?;
         let visible = load_visible_entries(&self.session, cid, None).await?;
         let mut active_start = active_range_start_from_visible(&visible);
         let settings = self.settings.clone();
@@ -479,15 +686,15 @@ impl GenerationTaskHandler {
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
+        let run_end_ctx = self.extensions.run_end_context(cid);
         notify_run_end(
             &resolved,
-            &RunEndSummary {
-                conversation_id: cid,
+            &RunEnd::Answered {
                 task_id: tid,
-                end: RunEndKind::Answered {
-                    answer_entry_id: answer_eid,
-                },
+                summary,
+                cut: None,
             },
+            &*run_end_ctx,
         );
         Ok(())
     }
@@ -502,73 +709,86 @@ impl GenerationTaskHandler {
         let cid = task.conversation_id;
         let tid = task.id;
         let visible = load_visible_entries(&self.session, cid, None).await?;
+        let last_before = visible.last().map(|e| e.id);
         let mut active_start = active_range_start_from_visible(&visible);
         let settings = self.settings.clone();
         let now_ms = runtime.now_ms();
+        let detail_for_end = detail.clone();
 
-        runtime
-            .commit(CommitOptions::default(), move |w, _cur| {
-                let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
-                let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
-                let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
-                settle_run_inputs_in_tx(
-                    w,
-                    &mut live,
-                    SubmissionStatus::Unanswered,
-                    None,
-                    Some(reason.as_str()),
-                    now_ms,
-                )?;
-                let _partial_eid = convert_partial_stream_in_tx(w, cid, tid, &mut live)?;
-                live.tools.clear();
-                live.run_failure = Some(RunFailure {
-                    task_id: tid,
-                    inputs: failed_inputs,
-                    reason,
-                    detail: detail.clone(),
-                    first_entry,
-                });
-                apply_after_failed_run_policy(
-                    w,
-                    cid,
-                    &mut live,
-                    &mut inbox,
-                    &settings,
-                    &mut active_start,
-                    now_ms,
-                )?;
-                write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                Ok(Some(NextTaskState::Terminal {
-                    outcome: TaskOutcome::Failed {
-                        error: TaskOutcomeError {
-                            message: detail.unwrap_or_else(|| reason.as_str().to_owned()),
-                            detail: None,
-                        },
-                        result: None,
-                    },
-                }))
-            })
+        let (first_entry, partial_eid) = runtime
+            .commit_with_read(
+                CommitOptions::default(),
+                async move |_tx, _cur| Ok(()),
+                move |w, _cur, ()| {
+                    let (mut live, mut inbox) = read_candidate_live_and_inbox(w, cid)?;
+                    let failed_inputs = live.run.as_ref().map_or_default(|r| r.inputs.clone());
+                    let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
+                    settle_run_inputs_in_tx(
+                        w,
+                        &mut live,
+                        SubmissionStatus::Unanswered,
+                        None,
+                        Some(reason.as_str()),
+                        now_ms,
+                    )?;
+                    let partial_eid =
+                        convert_partial_stream_in_tx(w, cid, tid, &mut live, detail.clone())?;
+                    live.tools.clear();
+                    live.nested_tools.clear();
+                    live.run_failure = Some(RunFailure {
+                        task_id: tid,
+                        inputs: failed_inputs,
+                        reason,
+                        detail: detail.clone(),
+                        first_entry,
+                    });
+                    apply_after_failed_run_policy(
+                        w,
+                        cid,
+                        &mut live,
+                        &mut inbox,
+                        &settings,
+                        &mut active_start,
+                        now_ms,
+                    )?;
+                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
+                    Ok((
+                        (first_entry, partial_eid),
+                        Some(NextTaskState::Terminal {
+                            outcome: TaskOutcome::Failed {
+                                error: TaskOutcomeError {
+                                    message: detail.unwrap_or_else(|| reason.as_str().to_owned()),
+                                    detail: None,
+                                },
+                                result: None,
+                            },
+                        }),
+                    ))
+                },
+            )
             .await?;
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
+        let run_end_ctx = self.extensions.run_end_context(cid);
         notify_run_end(
             &resolved,
-            &RunEndSummary {
-                conversation_id: cid,
+            &RunEnd::Unanswered {
                 task_id: tid,
-                end: RunEndKind::Unanswered {
-                    reason: reason.as_str().to_owned(),
-                },
+                reason: reason.as_str().to_owned(),
+                detail: detail_for_end,
+                first: first_entry,
+                last: partial_eid.or(last_before),
             },
+            &*run_end_ctx,
         );
         Ok(())
     }
 }
 
-fn notify_run_end(resolved: &ResolvedAgent, summary: &RunEndSummary) {
+pub(super) fn notify_run_end(resolved: &ResolvedAgent, end: &RunEnd, ctx: &dyn RunEndContext) {
     for hook in &resolved.hooks {
-        hook.on_run_end(summary);
+        hook.on_run_end(end, ctx);
     }
 }
 
@@ -588,10 +808,10 @@ pub(super) fn apply_after_failed_run_policy(
             let mut withdrawn_ids = Vec::new();
             for item in inbox.items.drain(..) {
                 match item {
-                    InboxItem::Write { .. } => retained.push(item),
                     InboxItem::Steer { id, .. } | InboxItem::FollowUp { id, .. } => {
                         withdrawn_ids.push(id);
                     }
+                    InboxItem::Write { .. } | _ => retained.push(item),
                 }
             }
             inbox.items = retained;
@@ -613,7 +833,7 @@ pub(super) fn apply_after_failed_run_policy(
             }
             Ok(())
         }
-        AfterFailedRunPolicy::Continue => {
+        AfterFailedRunPolicy::Continue | _ => {
             if inbox.items.is_empty() {
                 return Ok(());
             }

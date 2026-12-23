@@ -117,12 +117,12 @@ fn place_selected_users(
                 entry_data,
                 ..
             } => (id, content, entry_kind, entry_data),
-            InboxItem::Write { .. } => continue,
+            InboxItem::Write { .. } | _ => continue,
         };
         let eid = append_user_input_entry(
             w,
             params.conversation_id,
-            &content,
+            content,
             entry_kind,
             entry_data,
             params.by_task_id,

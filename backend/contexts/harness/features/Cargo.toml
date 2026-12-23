@@ -9,11 +9,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pcode-contracts-core.workspace = true
 pcode-delta.workspace = true
 pcode-durable-engine.workspace = true
 pcode-extension.workspace = true
 pcode-harness-domain.workspace = true
 pcode-harness-public.workspace = true
+pcode-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -21,4 +23,5 @@ thiserror.workspace = true
 [dev-dependencies]
 pcode-backend-core.workspace = true
 pcode-durable-sqlite.workspace = true
+proptest.workspace = true
 tokio.workspace = true

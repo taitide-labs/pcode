@@ -8,7 +8,9 @@ use pcode_harness_domain::{
 use pcode_harness_public::{CompactionReason, RunFailureReason};
 use std::collections::BTreeMap;
 
-use crate::shared::doc_ops::{read_candidate_doc_typed, settle_submission, write_doc_diff};
+use crate::shared::doc_ops::{
+    convert_partial_stream_in_tx, read_candidate_doc_typed, settle_submission, write_doc_diff,
+};
 
 fn classify_outcome(outcome: &TaskOutcome) -> Option<(RunFailureReason, Option<String>)> {
     match outcome {
@@ -31,7 +33,8 @@ fn classify_outcome(outcome: &TaskOutcome) -> Option<(RunFailureReason, Option<S
         }
         TaskOutcome::Completed { .. }
         | TaskOutcome::Failed { .. }
-        | TaskOutcome::Aborted { .. } => None,
+        | TaskOutcome::Aborted { .. }
+        | _ => None,
     }
 }
 
@@ -55,6 +58,8 @@ pub fn cleanup_scheduler_terminal(
             if live.run.as_ref().is_some_and(|r| r.task_id == task.id)
                 && let Some(run) = live.run.take()
             {
+                let _partial_eid =
+                    convert_partial_stream_in_tx(tx, cid, task.id, &mut live, detail.clone())?;
                 let inputs = run.inputs.clone();
                 match run.stage {
                     RunStage::Yielding { answer } => {
@@ -97,12 +102,13 @@ pub fn cleanup_scheduler_terminal(
                 }
                 live.generation_message = None;
                 live.tools.clear();
+                live.nested_tools.clear();
                 write_doc_diff(tx, cid, &live_doc_spec(), &live)?;
             }
         }
         BuiltinTaskKind::Tool => {
             let mut changed = false;
-            for slot in &mut live.tools {
+            for slot in live.tools.iter_mut().chain(live.nested_tools.iter_mut()) {
                 if slot.task_id == Some(task.id) {
                     slot.status = ToolSlotStatus::Done;
                     changed = true;
@@ -151,4 +157,9 @@ pub fn is_tool_abandon_exempt(rec: &TaskRecord, by_id: &BTreeMap<TaskId, TaskRec
         .checkpoint()
         .and_then(|cp| ToolCheckpoint::from_json(cp).ok())
         .is_some_and(|cp| cp.is_exempt_from_abandon())
+}
+
+#[must_use]
+pub fn scheduler_limits_restarts(kind: &str) -> bool {
+    BuiltinTaskKind::parse(kind).is_none()
 }
