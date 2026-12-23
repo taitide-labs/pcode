@@ -1,12 +1,12 @@
-use crate::support::{TestEnv, input_draft, text_response, tool_response};
+use crate::support::{TestEnv, input_draft, message_text, text_response, tool_response};
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::ConversationOwnership;
 use pcode_extension::{
     BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks,
-    ExtensionMetadata, HookContext, ReplayPolicy, SignalSpec, ToolControl, ToolDescriptor,
-    ToolExecutionContext, ToolExecutionOutput, ToolHandler,
+    ExtensionMetadata, HookContext, ReplayPolicy, SignalSpec, ToolDescriptor, ToolExecutionContext,
+    ToolExecutionOutput, ToolHandler, ToolHookCall,
 };
-use pcode_harness_domain::ModelToolCall;
+use pcode_harness_domain::ToolCallBlock;
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, ToolExecutionMode, WhenBusy};
 use serde_json::json;
 use std::sync::{
@@ -45,18 +45,13 @@ impl ToolHandler for RecordingTool {
         let chunk = self.stream_chunk.clone();
         Box::pin(async move {
             if let Some(c) = chunk {
-                let _ignored = ctx.report_output(c).await;
+                let _ignored = ctx.report_output(c, None).await;
                 tokio::task::yield_now().await;
             }
             if let Ok(mut g) = order.lock() {
                 g.push(label.clone());
             }
-            Ok(ToolExecutionOutput::Result {
-                content: format!("ran:{label}"),
-                details: None,
-                is_error: false,
-                control: ToolControl::default(),
-            })
+            Ok(ToolExecutionOutput::text(format!("ran:{label}")))
         })
     }
 }
@@ -76,8 +71,7 @@ struct RecordingHooks {
 impl ExtensionHooks for RecordingHooks {
     fn before_tool<'a>(
         &'a self,
-        _tool_name: &'a str,
-        _args: &'a JsonObject,
+        _call: &'a ToolHookCall,
         ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<BeforeToolDecision, ExtensionError>> {
         self.gate_calls.fetch_add(1, Ordering::SeqCst);
@@ -122,6 +116,10 @@ impl ExtensionBundle for RecordingExt {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end sequential tool execution and live progress watch test"
+)]
 async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
     TestEnv::run_scenario(
         HarnessSettings {
@@ -141,11 +139,14 @@ async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
                 }))
                 .expect("register recording extension");
 
-            let mk_call = |id: &str, name: &str, label: Option<&str>| ModelToolCall {
-                id: id.to_owned(),
-                name: name.to_owned(),
-                arguments: label
-                    .map_or_default(|l| JsonObject::from_iter([("label".to_owned(), json!(l))])),
+            let mk_call = |id: &str, name: &str, label: Option<&str>| {
+                ToolCallBlock::new(
+                    id,
+                    name,
+                    label.map_or_default(|l| {
+                        JsonObject::from_iter([("label".to_owned(), json!(l))])
+                    }),
+                )
             };
             env.provider.push_response(Ok(tool_response(vec![
                 mk_call("c1", "step", Some("first")),
@@ -187,37 +188,55 @@ async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
             env.harness.run_until_idle().await.expect("run until idle");
 
             let ran = order.lock().map_or_else(|_| Vec::new(), |g| g.clone());
-            assert_eq!(ran, vec!["first".to_owned(), "second".to_owned()]);
-            assert_eq!(gate_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                ran,
+                vec!["first".to_owned(), "second".to_owned()],
+                "sequential mode must execute tools in order"
+            );
+            assert_eq!(
+                gate_calls.load(Ordering::SeqCst),
+                2,
+                "unoffered tool must skip before_tool gate"
+            );
 
             let saw_tool_output = tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
                 .await
                 .expect("watcher completed before timeout")
                 .expect("watcher task joined");
-            assert!(saw_tool_output);
+            assert!(
+                saw_tool_output,
+                "live watch must receive streamed tool progress output"
+            );
 
             let ctx = env
                 .harness
                 .context(cid, None)
                 .await
                 .expect("derive context");
-            assert!(ctx.messages.iter().any(|m| {
-                m.get("toolCallId").and_then(JsonValue::as_str) == Some("c1")
-                    && m.get("content").and_then(JsonValue::as_str) == Some("ran:first")
-                    && m.get("isError").and_then(JsonValue::as_bool) == Some(false)
-            }));
-            assert!(ctx.messages.iter().any(|m| {
-                m.get("toolCallId").and_then(JsonValue::as_str) == Some("c_ghost")
-                    && m.get("content")
-                        .and_then(JsonValue::as_str)
-                        .is_some_and(|s| s.contains("tool_unavailable"))
-                    && m.get("isError").and_then(JsonValue::as_bool) == Some(true)
-            }));
-            assert!(ctx.messages.iter().any(|m| {
-                m.get("toolCallId").and_then(JsonValue::as_str) == Some("c2")
-                    && m.get("content").and_then(JsonValue::as_str) == Some("ran:second")
-                    && m.get("isError").and_then(JsonValue::as_bool) == Some(false)
-            }));
+            assert!(
+                ctx.messages.iter().any(|m| {
+                    m.get("toolCallId").and_then(JsonValue::as_str) == Some("c1")
+                        && message_text(m) == "ran:first"
+                        && m.get("isError").and_then(JsonValue::as_bool) == Some(false)
+                }),
+                "c1 tool result must match"
+            );
+            assert!(
+                ctx.messages.iter().any(|m| {
+                    m.get("toolCallId").and_then(JsonValue::as_str) == Some("c_ghost")
+                        && message_text(m).contains("tool_unavailable")
+                        && m.get("isError").and_then(JsonValue::as_bool) == Some(true)
+                }),
+                "unoffered c_ghost must record tool_unavailable error"
+            );
+            assert!(
+                ctx.messages.iter().any(|m| {
+                    m.get("toolCallId").and_then(JsonValue::as_str) == Some("c2")
+                        && message_text(m) == "ran:second"
+                        && m.get("isError").and_then(JsonValue::as_bool) == Some(false)
+                }),
+                "c2 tool result must match"
+            );
             (env, cid)
         },
     )
@@ -240,11 +259,11 @@ async fn reload_extension_wakes_gate_parked_tool_immediately() {
             .expect("register recording extension");
 
         env.provider
-            .push_response(Ok(tool_response(vec![ModelToolCall {
-                id: "c1".to_owned(),
-                name: "step".to_owned(),
-                arguments: JsonObject::new(),
-            }])));
+            .push_response(Ok(tool_response(vec![ToolCallBlock::new(
+                "c1",
+                "step",
+                JsonObject::new(),
+            )])));
         env.provider.push_response(Ok(text_response("finished")));
 
         let cid = env
@@ -261,7 +280,10 @@ async fn reload_extension_wakes_gate_parked_tool_immediately() {
             .await
             .expect("submit gated");
         env.harness.run_until_idle().await.expect("run to gate");
-        assert!(order.lock().is_ok_and(|g| g.is_empty()));
+        assert!(
+            order.lock().is_ok_and(|g| g.is_empty()),
+            "gated tool must not execute before approval"
+        );
 
         allow.store(true, Ordering::SeqCst);
         let woken = env
@@ -274,12 +296,16 @@ async fn reload_extension_wakes_gate_parked_tool_immediately() {
             }))
             .await
             .expect("reload extension");
-        assert_eq!(woken, 1);
+        assert_eq!(woken, 1, "reload_extension must wake 1 gate-parked tool");
         env.harness
             .run_until_idle()
             .await
             .expect("finish after reload");
-        assert_eq!(order.lock().map_or(0, |g| g.len()), 1);
+        assert_eq!(
+            order.lock().map_or(0, |g| g.len()),
+            1,
+            "woken tool must execute once"
+        );
         (env, cid)
     })
     .await;

@@ -1,6 +1,6 @@
 use crate::support::{
-    TestEnv, assert_harness_invariants, input_draft, read_live_state, read_provider_state,
-    single_tool_turn, text_response,
+    SqliteStorage, TestEnv, assert_harness_invariants, input_draft, read_live_state,
+    read_provider_state, single_tool_turn, text_response,
 };
 use crate::tool_contracts::{ConfigurableTool, SingleToolBundle, ToolMode, safe_echo_bundle};
 use pcode_backend_core::SimClock;
@@ -10,13 +10,17 @@ use pcode_durable_engine::{
     TaskOutcome, TaskStatus,
 };
 use pcode_extension::{
-    BoxFuture, ExtensionError, ExtensionHooks, HookContext, RunEndSummary, ToolDescriptor,
+    AssistantMessage, BoxFuture, ExtensionError, ExtensionHooks, HookContext, ModelInfo,
+    ModelMessage, RunEnd, RunEndContext, ToolDescriptor,
 };
-use pcode_harness_adapters::{FakeModelProvider, Harness, HarnessHostOptions, SqliteStorage};
+use pcode_harness_adapters::{FakeModelProvider, Harness, HarnessHostOptions};
+use pcode_harness_domain::{AssistantStopReason, DeferredHandle};
 use pcode_harness_features::{DeferredPollOutcome, ModelProviderError, ModelResponse, ModelUsage};
 use pcode_harness_public::{
-    AgentState, CompactionReason, CompactionSettings, HarnessSettings, OnAbortPolicy, WhenBusy,
+    AgentPatch, CompactionOverride, CompactionReason, FieldPatch, HarnessSettings, OnAbortPolicy,
+    WhenBusy,
 };
+use pcode_model::ModelRef;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,48 +33,63 @@ struct FullHooksRecorder {
 impl ExtensionHooks for FullHooksRecorder {
     fn before_request<'a>(
         &'a self,
-        mut messages: Vec<JsonValue>,
+        mut messages: Vec<ModelMessage>,
         _ctx: &'a dyn HookContext,
-    ) -> BoxFuture<'a, Result<Vec<JsonValue>, ExtensionError>> {
+    ) -> BoxFuture<'a, Result<Vec<ModelMessage>, ExtensionError>> {
         if let Ok(mut g) = self.events.lock() {
             g.push("before_request".to_owned());
         }
-        messages.push(json!({ "role": "user", "content": "[hook-injected]" }));
+        messages.push(ModelMessage::user_text("[hook-injected]"));
         Box::pin(async move { Ok(messages) })
     }
 
     fn before_provider_request<'a>(
         &'a self,
-        payload: JsonValue,
+        model: &'a ModelInfo,
+        mut payload: JsonValue,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>> {
         if let Ok(mut g) = self.events.lock() {
-            g.push("before_provider_request".to_owned());
+            g.push(format!("before_provider_request:{}", model.model_id));
+        }
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("hookTag".to_owned(), json!("mutated-wire-payload"));
         }
         Box::pin(async move { Ok(payload) })
     }
 
     fn after_response<'a>(
         &'a self,
-        stop_reason: &'a str,
-        _content: &'a str,
-        tool_call_count: usize,
+        message: &'a AssistantMessage,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         if let Ok(mut g) = self.events.lock() {
-            g.push(format!("after_response:{stop_reason}:{tool_call_count}"));
+            let tool_call_count = message.tool_calls().count();
+            g.push(format!(
+                "after_response:{}:{tool_call_count}",
+                message.stop_reason.as_str()
+            ));
         }
         Box::pin(async { Ok(()) })
     }
 
-    fn on_run_end(&self, summary: &RunEndSummary) {
+    fn on_run_end(&self, end: &RunEnd, _ctx: &dyn RunEndContext) {
         if let Ok(mut g) = self.events.lock() {
-            g.push(format!("on_run_end:{:?}", summary.end));
+            let tag = match end {
+                RunEnd::Answered { .. } => "Answered",
+                RunEnd::Unanswered { .. } => "Unanswered",
+                _ => "Other",
+            };
+            g.push(format!("on_run_end:{tag}"));
         }
     }
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end generation hooks and deferred poll contract test"
+)]
 async fn generation_hooks_provider_session_id_and_deferred_poll_work() {
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_ref = Arc::clone(&wake_count);
@@ -113,22 +132,43 @@ async fn generation_hooks_provider_session_id_and_deferred_poll_work() {
         .expect("register hooks extension");
 
     let root_id = harness.root().await.expect("create root");
-    assert_eq!(harness.root().await.expect("idempotent root"), root_id);
+    assert_eq!(
+        harness.root().await.expect("idempotent root"),
+        root_id,
+        "root() must be idempotent"
+    );
     let sid1 = read_provider_state(&harness, root_id)
         .await
         .session_id
         .expect("UUIDv7 sessionId seeded");
-    assert_eq!(sid1.len(), 36);
+    assert_eq!(sid1.len(), 36, "session_id must be UUID format");
 
     provider.push_response(Ok(ModelResponse {
-        content: String::new(),
-        stop_reason: pcode_harness_domain::AssistantStopReason::Stop,
-        tool_calls: Vec::new(),
-        usage: ModelUsage::default(),
-        deferred_handle: Some("batch-job-42".to_owned()),
+        message: AssistantMessage {
+            api: "fake-api".to_owned(),
+            provider: "default".to_owned(),
+            model: "model".to_owned(),
+            content: Vec::new(),
+            usage: ModelUsage::default(),
+            stop_reason: AssistantStopReason::Deferred,
+            thinking_level: None,
+            deferred: Some(DeferredHandle {
+                provider: "default".to_owned(),
+                model_id: "model".to_owned(),
+                api: "fake-api".to_owned(),
+                id: "batch-job-42".to_owned(),
+                expires_at: None,
+                poll_after_ms: Some(1_000),
+                data: None,
+            }),
+            error_message: None,
+            duration_ms: None,
+        },
     }));
     provider.push_deferred_poll(Ok(DeferredPollOutcome::Pending { next_poll_ms: 500 }));
-    provider.push_deferred_poll(Ok(DeferredPollOutcome::Ready(text_response("polled ok"))));
+    provider.push_deferred_poll(Ok(DeferredPollOutcome::Ready(Box::new(text_response(
+        "polled ok",
+    )))));
 
     let sub = harness
         .submit(
@@ -150,38 +190,85 @@ async fn generation_hooks_provider_session_id_and_deferred_poll_work() {
         .wait_submission(sub.submission_id)
         .await
         .expect("wait settled");
-    assert_eq!(settled.status, SubmissionStatus::Done);
-    assert!(wake_count.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        settled.status,
+        SubmissionStatus::Done,
+        "deferred submission must settle Done"
+    );
+    harness
+        .wait_for_idle(root_id)
+        .await
+        .expect("wait for drain and on_run_end");
+    assert!(
+        wake_count.load(Ordering::SeqCst) > 0,
+        "on_wake callback must be invoked"
+    );
 
     let reqs = provider.recorded_requests();
     let req0 = reqs.first().expect("recorded request");
-    assert_eq!(req0.session_id.as_deref(), Some(sid1.as_str()));
+    assert_eq!(
+        req0.session_id.as_deref(),
+        Some(sid1.as_str()),
+        "request must carry provider session_id"
+    );
     assert!(
-        req0.messages
-            .iter()
-            .any(|m| { m.get("content").and_then(JsonValue::as_str) == Some("[hook-injected]") })
+        req0.messages.iter().any(|m| match m {
+            ModelMessage::User(u) => u.text_content() == "[hook-injected]",
+            ModelMessage::System(_)
+            | ModelMessage::Assistant(_)
+            | ModelMessage::ToolResult(_)
+            | _ => false,
+        }),
+        "before_request injected message must reach provider"
+    );
+
+    let payloads = provider.recorded_payloads();
+    let payload0 = payloads.first().expect("recorded wire payload");
+    assert_eq!(
+        payload0.get("hookTag").and_then(JsonValue::as_str),
+        Some("mutated-wire-payload"),
+        "before_provider_request on_payload mutation must be observed on wire payload"
     );
 
     let evs = hook_events.lock().expect("lock").clone();
-    assert!(evs.iter().any(|e| e == "before_request"));
-    assert!(evs.iter().any(|e| e == "before_provider_request"));
-    assert!(evs.iter().any(|e| e.starts_with("after_response:stop:0")));
-    assert!(evs.iter().any(|e| e.starts_with("on_run_end:Answered")));
+    assert!(
+        evs.iter().any(|e| e == "before_request"),
+        "before_request must fire"
+    );
+    assert!(
+        evs.iter().any(|e| e == "before_provider_request:model"),
+        "before_provider_request must fire with ModelInfo"
+    );
+    assert!(
+        evs.iter().any(|e| e.starts_with("after_response:stop:0")),
+        "after_response must fire for settled answer"
+    );
+    assert!(
+        evs.iter().any(|e| e.starts_with("on_run_end:Answered")),
+        "on_run_end must fire with RunEnd::Answered"
+    );
     assert_harness_invariants(&harness, root_id).await;
+    harness.close().await.expect("close harness");
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end compaction retry and layered override test"
+)]
 async fn compaction_retry_phase_and_layered_policy_override_work() {
     let mut overrides = BTreeMap::new();
     overrides.insert(
-        "small-ctx".to_owned(),
-        CompactionSettings {
+        "default/small-ctx".to_owned(),
+        CompactionOverride {
+            enabled: Some(true),
             threshold_tokens: Some(1),
-            keep_recent_tokens: 1,
+            keep_recent_tokens: Some(1),
+            ..CompactionOverride::default()
         },
     );
     let settings = HarnessSettings {
-        default_model: "small-ctx".to_owned(),
+        default_model: ModelRef::new("default", "small-ctx"),
         model_compaction_overrides: overrides,
         ..HarnessSettings::default()
     };
@@ -190,9 +277,9 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
             .harness
             .create_conversation(
                 ConversationOwnership::Ownerless,
-                Some(AgentState {
-                    model: Some("small-ctx".to_owned()),
-                    ..AgentState::default()
+                Some(AgentPatch {
+                    model: FieldPatch::Set(ModelRef::new("default", "small-ctx")),
+                    ..AgentPatch::default()
                 }),
             )
             .await
@@ -237,7 +324,11 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
             .await
             .expect("get comp")
             .expect("exists");
-        assert_eq!(rec.status, TaskStatus::Sleeping);
+        assert_eq!(
+            rec.status,
+            TaskStatus::Sleeping,
+            "retryable compaction error must sleep"
+        );
         let sleep_env = TaskEnvelopeData::from_record(&rec).expect("decode sleep env");
         assert_eq!(
             sleep_env
@@ -245,7 +336,8 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
                 .checkpoint()
                 .and_then(|c| c.get("phase"))
                 .and_then(JsonValue::as_str),
-            Some("retry")
+            Some("retry"),
+            "sleeping compaction must be at retry checkpoint"
         );
 
         env.clock.advance_ms(2_000);
@@ -260,14 +352,21 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
             .await
             .expect("get comp done")
             .expect("exists");
-        assert_eq!(done.status, TaskStatus::Terminal);
+        assert_eq!(
+            done.status,
+            TaskStatus::Terminal,
+            "retried compaction must settle Terminal"
+        );
         let done_env = TaskEnvelopeData::from_record(&done).expect("decode done env");
-        assert!(matches!(
-            done_env.state,
-            TaskEnvelopeState::Terminal {
-                outcome: TaskOutcome::Completed { .. }
-            }
-        ));
+        assert!(
+            matches!(
+                done_env.state,
+                TaskEnvelopeState::Terminal {
+                    outcome: TaskOutcome::Completed { .. }
+                }
+            ),
+            "retried compaction outcome must be Completed"
+        );
         (env, cid)
     })
     .await;
@@ -327,10 +426,15 @@ async fn generation_reaches_max_turns_records_turn_limit_and_withdraws_queued_in
                 .await
                 .expect("get first")
                 .expect("first exists");
-            assert_eq!(first_rec.status, SubmissionStatus::Unanswered);
+            assert_eq!(
+                first_rec.status,
+                SubmissionStatus::Unanswered,
+                "turn-limited run must settle Unanswered"
+            );
             assert_eq!(
                 first_rec.data.get("reason").and_then(JsonValue::as_str),
-                Some("turn_limit")
+                Some("turn_limit"),
+                "submission reason must be turn_limit"
             );
 
             let queued_rec = env
@@ -340,16 +444,22 @@ async fn generation_reaches_max_turns_records_turn_limit_and_withdraws_queued_in
                 .await
                 .expect("get queued")
                 .expect("queued exists");
-            assert_eq!(queued_rec.status, SubmissionStatus::Unanswered);
+            assert_eq!(
+                queued_rec.status,
+                SubmissionStatus::Unanswered,
+                "queued input must be withdrawn after failed run"
+            );
             assert_eq!(
                 queued_rec.data.get("reason").and_then(JsonValue::as_str),
-                Some("run_failed")
+                Some("run_failed"),
+                "withdrawn queued input reason must be run_failed"
             );
 
             let live = read_live_state(&env.harness, cid).await;
             assert_eq!(
                 live.run_failure.as_ref().map(|f| f.reason),
-                Some(pcode_harness_public::RunFailureReason::TurnLimit)
+                Some(pcode_harness_public::RunFailureReason::TurnLimit),
+                "live.run_failure must record TurnLimit"
             );
             (env, cid)
         },
@@ -390,9 +500,16 @@ async fn generation_final_text_answer_on_max_turns_boundary_settles_done() {
                 .await
                 .expect("get sub")
                 .expect("sub exists");
-            assert_eq!(rec.status, SubmissionStatus::Done);
+            assert_eq!(
+                rec.status,
+                SubmissionStatus::Done,
+                "final text answer on max_turns boundary must settle Done"
+            );
             let live = read_live_state(&env.harness, cid).await;
-            assert_eq!(live.run_failure, None);
+            assert_eq!(
+                live.run_failure, None,
+                "direct answer on boundary must not record failure"
+            );
             (env, cid)
         },
     )

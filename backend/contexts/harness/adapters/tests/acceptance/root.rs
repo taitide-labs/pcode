@@ -1,5 +1,6 @@
 mod compaction;
 mod crash_recovery;
+mod freeze_contracts;
 mod generation;
 mod generation_contracts;
 mod lifecycle_contracts;

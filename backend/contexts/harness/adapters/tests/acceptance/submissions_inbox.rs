@@ -1,4 +1,5 @@
 use crate::support::{TestEnv, input_draft, text_response};
+use pcode_contracts_core::AbortScope;
 use pcode_durable_engine::{
     CommitOptions, ConversationOwner, ConversationOwnership, EntryDraft, SessionError,
     SubmissionStatus, TaskId,
@@ -6,12 +7,17 @@ use pcode_durable_engine::{
 use pcode_harness_domain::HarnessError;
 use pcode_harness_features::ModelProviderError;
 use pcode_harness_public::{
-    AfterFailedRunPolicy, AgentState, ConversationWindow, HarnessSettings, OnAbortPolicy,
-    SubmitDraft, WhenBusy,
+    AfterFailedRunPolicy, AgentPatch, ConversationWindow, FieldPatch, HarnessSettings,
+    OnAbortPolicy, SubmitDraft, WhenBusy,
 };
+use pcode_model::ModelRef;
 use serde_json::json;
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end idempotent submit, fast-path write, and usage aggregation test"
+)]
 async fn idempotent_request_id_and_display_only_write_fast_path() {
     TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
         env.provider.push_response(Ok(text_response("hello back")));
@@ -20,10 +26,10 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             .harness
             .create_conversation(
                 ConversationOwnership::Ownerless,
-                Some(AgentState {
-                    model: Some("fake/v1".to_owned()),
-                    instructions: Some("be concise".to_owned()),
-                    ..AgentState::default()
+                Some(AgentPatch {
+                    model: FieldPatch::Set(ModelRef::new("default", "v1")),
+                    instructions: FieldPatch::Set("be concise".to_owned()),
+                    ..AgentPatch::default()
                 }),
             )
             .await
@@ -42,8 +48,12 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             )
             .await
             .expect("submit first");
-        assert!(!first.deduplicated);
-        assert_eq!(first.status, SubmissionStatus::Placed);
+        assert!(!first.deduplicated, "first submit must not be deduplicated");
+        assert_eq!(
+            first.status,
+            SubmissionStatus::Placed,
+            "idle submit must be placed"
+        );
 
         let dup = env
             .harness
@@ -58,8 +68,11 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             )
             .await
             .expect("submit duplicate");
-        assert!(dup.deduplicated);
-        assert_eq!(dup.submission_id, first.submission_id);
+        assert!(dup.deduplicated, "duplicate request_id must deduplicate");
+        assert_eq!(
+            dup.submission_id, first.submission_id,
+            "deduplicated submission must return original id"
+        );
 
         let conflict = env
             .harness
@@ -71,10 +84,10 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
                 },
             )
             .await;
-        assert!(matches!(
-            conflict,
-            Err(HarnessError::RequestIdConflict { .. })
-        ));
+        assert!(
+            matches!(conflict, Err(HarnessError::RequestIdConflict { .. })),
+            "reusing request_id with different kind must conflict"
+        );
 
         let note = env
             .harness
@@ -95,13 +108,41 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             )
             .await
             .expect("submit display-only write");
-        assert_eq!(note.status, SubmissionStatus::Done);
-        assert!(note.entry_id.is_some());
+        assert_eq!(
+            note.status,
+            SubmissionStatus::Done,
+            "display-only write must settle immediately"
+        );
+        assert!(
+            note.entry_id.is_some(),
+            "display-only write must return entry_id"
+        );
 
         env.harness.run_until_idle().await.expect("run until idle");
-        assert_eq!(env.provider.recorded_requests().len(), 1);
+        assert_eq!(
+            env.provider.recorded_requests().len(),
+            1,
+            "provider must receive exactly one request"
+        );
         let usage = env.harness.usage(cid).await.expect("read usage");
-        assert_eq!(usage.models.get("fake/v1").map(|u| u.calls), Some(1));
+        assert_eq!(
+            usage.models.get("default/v1").map(|u| u.input_tokens),
+            Some(12),
+            "usage must accumulate input tokens under provider/model key"
+        );
+        let session_usage = env
+            .harness
+            .session_usage()
+            .await
+            .expect("read session usage");
+        assert_eq!(
+            session_usage
+                .models
+                .get("default/v1")
+                .map(|u| u.output_tokens),
+            Some(6),
+            "session_usage must aggregate across conversations"
+        );
         (env, cid)
     })
     .await;
@@ -143,32 +184,43 @@ async fn abort_withdraws_regular_inputs_but_preserves_keep_and_dead_owner_is_rej
 
         let abort_res = env
             .harness
-            .abort_conversation(cid, false)
+            .abort_conversation(cid, AbortScope::ForegroundOnly)
             .await
             .expect("abort conversation");
-        assert_eq!(abort_res.withdrawn.len(), 1);
+        assert_eq!(
+            abort_res.withdrawn.len(),
+            1,
+            "only Withdraw-policy queued item must be withdrawn"
+        );
         assert_eq!(
             abort_res.withdrawn.first().map(|w| w.item.submission_id()),
-            Some(drop_sub.submission_id)
+            Some(drop_sub.submission_id),
+            "withdrawn item must match drop_sub"
         );
 
         env.harness.run_until_idle().await.expect("run until idle");
-        assert!(matches!(
-            env.harness
-                .session()
-                .get_submission(drop_sub.submission_id)
-                .await
-                .expect("get drop_sub"),
-            Some(ref r) if r.status == SubmissionStatus::Unanswered
-        ));
-        assert!(matches!(
-            env.harness
-                .session()
-                .get_submission(keep_sub.submission_id)
-                .await
-                .expect("get keep_sub"),
-            Some(ref r) if r.status == SubmissionStatus::Queued
-        ));
+        assert!(
+            matches!(
+                env.harness
+                    .session()
+                    .get_submission(drop_sub.submission_id)
+                    .await
+                    .expect("get drop_sub"),
+                Some(ref r) if r.status == SubmissionStatus::Unanswered
+            ),
+            "withdrawn submission must be Unanswered"
+        );
+        assert!(
+            matches!(
+                env.harness
+                    .session()
+                    .get_submission(keep_sub.submission_id)
+                    .await
+                    .expect("get keep_sub"),
+                Some(ref r) if r.status == SubmissionStatus::Queued
+            ),
+            "Keep submission must stay Queued after abort"
+        );
 
         let ghost_tid = TaskId::new(9999).expect("valid task id");
         let bad_owner = env
@@ -183,7 +235,10 @@ async fn abort_withdraws_regular_inputs_but_preserves_keep_and_dead_owner_is_rej
                 })
             })
             .await;
-        assert!(matches!(bad_owner, Err(SessionError::InvalidOwner { .. })));
+        assert!(
+            matches!(bad_owner, Err(SessionError::InvalidOwner { .. })),
+            "nonexistent owner task must be rejected"
+        );
         (env, cid)
     })
     .await;
@@ -224,22 +279,28 @@ async fn after_failed_run_withdraw_settles_queued_inputs_unanswered() {
                 .expect("submit s2");
 
             env.harness.run_until_idle().await.expect("run until idle");
-            assert!(matches!(
-                env.harness
-                    .session()
-                    .get_submission(s1.submission_id)
-                    .await
-                    .expect("get s1"),
-                Some(ref r) if r.status == SubmissionStatus::Unanswered
-            ));
-            assert!(matches!(
-                env.harness
-                    .session()
-                    .get_submission(s2.submission_id)
-                    .await
-                    .expect("get s2"),
-                Some(ref r) if r.status == SubmissionStatus::Unanswered
-            ));
+            assert!(
+                matches!(
+                    env.harness
+                        .session()
+                        .get_submission(s1.submission_id)
+                        .await
+                        .expect("get s1"),
+                    Some(ref r) if r.status == SubmissionStatus::Unanswered
+                ),
+                "s1 must settle Unanswered"
+            );
+            assert!(
+                matches!(
+                    env.harness
+                        .session()
+                        .get_submission(s2.submission_id)
+                        .await
+                        .expect("get s2"),
+                    Some(ref r) if r.status == SubmissionStatus::Unanswered
+                ),
+                "s2 must be withdrawn on failed run"
+            );
             (env, cid)
         },
     )
@@ -289,24 +350,30 @@ async fn after_failed_run_continue_starts_next_queued_input() {
                 .run_until_idle()
                 .await
                 .expect("run cid2 until idle");
-            assert!(matches!(
-                cont_env
-                    .harness
-                    .session()
-                    .get_submission(c1.submission_id)
-                    .await
-                    .expect("get c1"),
-                Some(ref r) if r.status == SubmissionStatus::Unanswered
-            ));
-            assert!(matches!(
-                cont_env
-                    .harness
-                    .session()
-                    .get_submission(c2.submission_id)
-                    .await
-                    .expect("get c2"),
-                Some(ref r) if r.status == SubmissionStatus::Done
-            ));
+            assert!(
+                matches!(
+                    cont_env
+                        .harness
+                        .session()
+                        .get_submission(c1.submission_id)
+                        .await
+                        .expect("get c1"),
+                    Some(ref r) if r.status == SubmissionStatus::Unanswered
+                ),
+                "c1 must settle Unanswered"
+            );
+            assert!(
+                matches!(
+                    cont_env
+                        .harness
+                        .session()
+                        .get_submission(c2.submission_id)
+                        .await
+                        .expect("get c2"),
+                    Some(ref r) if r.status == SubmissionStatus::Done
+                ),
+                "c2 must be promoted and settle Done"
+            );
             (cont_env, cid2)
         },
     )
@@ -324,9 +391,9 @@ async fn fork_inherits_prefix_and_as_of_agent_without_mutating_parent() {
             .harness
             .create_conversation(
                 ConversationOwnership::Ownerless,
-                Some(AgentState {
-                    model: Some("m/parent".to_owned()),
-                    ..AgentState::default()
+                Some(AgentPatch {
+                    model: FieldPatch::Set(ModelRef::new("default", "parent")),
+                    ..AgentPatch::default()
                 }),
             )
             .await
@@ -377,7 +444,10 @@ async fn fork_inherits_prefix_and_as_of_agent_without_mutating_parent() {
             .context(child, None)
             .await
             .expect("child context");
-        assert!(child_ctx.messages.len() > parent_ctx.messages.len());
+        assert!(
+            child_ctx.messages.len() > parent_ctx.messages.len(),
+            "forked child must inherit parent prefix and append new turn"
+        );
         (env, vec![parent, child])
     })
     .await;

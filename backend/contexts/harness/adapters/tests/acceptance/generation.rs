@@ -1,12 +1,10 @@
 use crate::support::{TestEnv, input_draft, text_response};
 use pcode_delta::JsonValue;
-use pcode_durable_engine::{
-    ConversationOwnership, EntryId, SubmissionStatus, TaskOutcome, WakeReason,
-};
+use pcode_durable_engine::{ConversationOwnership, SubmissionStatus, TaskOutcome, WakeReason};
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionMetadata,
-    ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep, HookContext, HookTaskRequest,
-    YieldHookDecision,
+    AssistantMessage, BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks,
+    ExtensionMetadata, ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep, HookContext,
+    HookTaskRequest, RunSummary, YieldHookDecision,
 };
 use pcode_harness_features::ModelProviderError;
 use pcode_harness_public::{
@@ -103,10 +101,10 @@ struct ReviewAndAuditHooks;
 impl ExtensionHooks for ReviewAndAuditHooks {
     fn on_yield<'a>(
         &'a self,
-        answer_text: &'a str,
+        answer: &'a AssistantMessage,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<Option<YieldHookDecision>, ExtensionError>> {
-        let text = answer_text.to_owned();
+        let text = answer.text_content();
         Box::pin(async move {
             Ok(Some(YieldHookDecision::Tasks {
                 tasks: vec![HookTaskRequest {
@@ -119,9 +117,10 @@ impl ExtensionHooks for ReviewAndAuditHooks {
 
     fn after_run<'a>(
         &'a self,
-        answer_entry: EntryId,
+        summary: &'a RunSummary,
         _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Result<Vec<HookTaskRequest>, ExtensionError>> {
+        let answer_entry = summary.answer;
         Box::pin(async move {
             Ok(vec![HookTaskRequest {
                 kind: "ext.audit-after-run".to_owned(),
@@ -166,14 +165,18 @@ async fn streaming_generation_publishes_deferred_deltas_on_sys_live() {
             .create_conversation(ConversationOwnership::Ownerless, None)
             .await
             .expect("create conversation");
-        let mut watch = env.harness.watch_live(cid).await.expect("watch pcode.live");
+        let mut watch = env.harness.watch_live(cid).await.expect("watch sys.live");
 
         let watcher = tokio::spawn(async move {
             let mut saw_partial = false;
             while let Ok(frame) = watch.next_frame().await {
                 if let Some(gm) = frame.value.get("generationMessage")
-                    && let Some(text) = gm.get("content").and_then(JsonValue::as_str)
-                    && !text.is_empty()
+                    && let Some(blocks) = gm.get("blocks").and_then(JsonValue::as_array)
+                    && blocks.iter().any(|b| {
+                        b.get("text")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|t| !t.is_empty())
+                    })
                 {
                     saw_partial = true;
                     break;
@@ -196,7 +199,10 @@ async fn streaming_generation_publishes_deferred_deltas_on_sys_live() {
             .await
             .expect("watcher completed before timeout")
             .expect("watcher task joined");
-        assert!(saw_partial);
+        assert!(
+            saw_partial,
+            "streaming watcher must observe incremental generationMessage text blocks"
+        );
         (env, cid)
     })
     .await;
@@ -239,23 +245,34 @@ async fn retryable_model_error_sleeps_with_backoff_and_succeeds_after_clock_adva
                 .await
                 .expect("run first attempt");
             let wake = env.harness.wake().await.expect("query wake");
-            assert!(!wake.active);
-            assert_eq!(wake.at, Some(11_000));
+            assert!(!wake.active, "retry sleep must report inactive until timer");
+            assert_eq!(
+                wake.at,
+                Some(11_000),
+                "retry timer must schedule 1_000ms backoff"
+            );
 
             env.clock.advance_ms(1_000);
             env.harness
                 .run_until_idle()
                 .await
                 .expect("run retry attempt");
-            assert_eq!(env.provider.recorded_requests().len(), 2);
-            assert!(matches!(
+            assert_eq!(
+                env.provider.recorded_requests().len(),
+                2,
+                "provider must receive initial and retry requests"
+            );
+            assert!(
+                matches!(
                     env.harness
-            .session()
-            .get_submission(sub.submission_id)
-            .await
-            .expect("get submission"),
+                        .session()
+                        .get_submission(sub.submission_id)
+                        .await
+                        .expect("get submission"),
                     Some(ref r) if r.status == SubmissionStatus::Done
-                ));
+                ),
+                "submission must settle Done after retry"
+            );
             (env, cid)
         },
     )
@@ -269,6 +286,7 @@ async fn context_overflow_spawns_blocking_compaction_and_retries_request() {
             compaction: CompactionSettings {
                 keep_recent_tokens: 20,
                 threshold_tokens: None,
+                ..CompactionSettings::default()
             },
             ..HarnessSettings::default()
         },
@@ -318,16 +336,22 @@ async fn context_overflow_spawns_blocking_compaction_and_retries_request() {
                 .await
                 .expect("submit turn 2");
             env.harness.run_until_idle().await.expect("run turn 2");
-            assert!(matches!(
+            assert!(
+                matches!(
                     env.harness
-            .session()
-            .get_submission(sub2.submission_id)
-            .await
-            .expect("get sub2"),
+                        .session()
+                        .get_submission(sub2.submission_id)
+                        .await
+                        .expect("get sub2"),
                     Some(ref r) if r.status == SubmissionStatus::Done
-                ));
+                ),
+                "submission must settle Done after overflow compaction"
+            );
             let ctx = env.harness.context(cid, None).await.expect("get context");
-            assert!(ctx.head.is_some());
+            assert!(
+                ctx.head.is_some(),
+                "overflow compaction must advance context head"
+            );
             (env, cid)
         },
     )
@@ -368,15 +392,19 @@ async fn on_yield_continues_run_and_two_phase_after_run_receives_real_answer_ent
             .await
             .expect("get submission")
             .expect("submission record present");
-        assert_eq!(rec.status, SubmissionStatus::Done);
+        assert_eq!(rec.status, SubmissionStatus::Done, "submission must settle");
         let real_answer_id = rec
             .data
             .get("answerEntryId")
             .and_then(JsonValue::as_u64)
             .expect("answerEntryId on done submission");
-        assert!(real_answer_id > 1);
+        assert!(real_answer_id > 1, "real answer entry id must be > 1");
         let seen = audited.lock().map_or_else(|_| Vec::new(), |g| g.clone());
-        assert_eq!(seen, vec![real_answer_id]);
+        assert_eq!(
+            seen,
+            vec![real_answer_id],
+            "after_run audit task must receive the real answer entry id"
+        );
         (env, cid)
     })
     .await;

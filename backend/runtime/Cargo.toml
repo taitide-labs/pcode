@@ -17,3 +17,8 @@ pcode-extension.workspace = true
 pcode-harness-adapters.workspace = true
 pcode-harness-domain.workspace = true
 pcode-harness-public.workspace = true
+pcode-model.workspace = true
+
+[dev-dependencies]
+pcode-durable-engine.workspace = true
+tokio.workspace = true
