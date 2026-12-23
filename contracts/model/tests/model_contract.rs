@@ -229,6 +229,10 @@ fn model_ref_parse_and_usage_accumulation_work() {
             total_from_provider: true,
         },
     };
+    assert!(
+        total.cost.total_from_provider,
+        "default zero accumulator must inherit total_from_provider from first provider cost"
+    );
     total += ModelUsage {
         input_tokens: 5,
         output_tokens: 6,
@@ -239,12 +243,69 @@ fn model_ref_parse_and_usage_accumulation_work() {
         total_tokens: 14,
         cost: ModelCost::default(),
     };
-    assert_eq!(total.input_tokens, 15);
-    assert_eq!(total.output_tokens, 26);
-    assert_eq!(total.cache_write_1h_tokens, Some(2));
-    assert_eq!(total.reasoning_tokens, Some(10));
-    assert_eq!(total.total_tokens, 51);
-    assert!(!total.cost.total_from_provider);
+    assert_eq!(total.input_tokens, 15, "input_tokens sum");
+    assert_eq!(total.output_tokens, 26, "output_tokens sum");
+    assert_eq!(total.cache_write_1h_tokens, Some(2), "1h cache sum");
+    assert_eq!(total.reasoning_tokens, Some(10), "reasoning sum");
+    assert_eq!(total.total_tokens, 51, "total_tokens sum");
+    assert!(
+        total.cost.total_from_provider,
+        "adding default zero cost must preserve total_from_provider"
+    );
+
+    total += ModelUsage {
+        cost: ModelCost {
+            input: 0.2,
+            output: 0.3,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            total: 0.5,
+            total_from_provider: true,
+        },
+        ..ModelUsage::default()
+    };
+    assert!(
+        total.cost.total_from_provider,
+        "summing two provider costs must keep total_from_provider true"
+    );
+
+    total += ModelUsage {
+        cost: ModelCost {
+            input: 0.1,
+            output: 0.1,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            total: 0.2,
+            total_from_provider: false,
+        },
+        ..ModelUsage::default()
+    };
+    assert!(
+        !total.cost.total_from_provider,
+        "mixing non-zero computed cost must clear total_from_provider"
+    );
+
+    let mut zero_plus_zero = ModelCost::default();
+    zero_plus_zero += ModelCost::default();
+    assert!(
+        !zero_plus_zero.total_from_provider,
+        "zero plus zero remains false"
+    );
+
+    let mut computed = ModelCost {
+        total: 1.0,
+        total_from_provider: false,
+        ..ModelCost::default()
+    };
+    computed += ModelCost {
+        total: 2.0,
+        total_from_provider: true,
+        ..ModelCost::default()
+    };
+    assert!(
+        !computed.total_from_provider,
+        "computed cost plus provider cost remains false"
+    );
 }
 
 fn stub_model_info() -> ModelInfo {

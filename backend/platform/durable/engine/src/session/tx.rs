@@ -7,9 +7,9 @@ use crate::{
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,
     DocumentCreate, DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey,
     DocumentScopeKind, DocumentSpec, EntryDraft, EntryHead, EntryId, EntryQuery, EntryRecord,
-    LatestForkPolicy, Page, RewindableForkPolicy, ScanOrder, SessionError, StorageCounters,
-    StorageRefusal, StorageWrite, StoredDocument, SubmissionId, SubmissionRecord, TaskId,
-    TaskRecord, TouchKey, WatchFrame, visible_entries,
+    LatestForkPolicy, Page, ROOT_CONVERSATION_ID, RewindableForkPolicy, ScanOrder, SessionError,
+    StorageCounters, StorageRefusal, StorageWrite, StoredDocument, SubmissionId, SubmissionRecord,
+    TaskId, TaskRecord, TouchKey, WatchFrame, visible_entries,
 };
 
 use super::state::{CachedDoc, DocWatchUpdate, SessionInner, StagedAction, StagedDocChange};
@@ -319,7 +319,8 @@ impl WriteTx<'_> {
             .max(self.counters.last_entry_id)
             .max(self.counters.last_task_id)
             .max(self.counters.last_submission_id)
-            .max(self.counters.last_document_id);
+            .max(self.counters.last_document_id)
+            .max(ROOT_CONVERSATION_ID.get());
         let next = max_existing.checked_add(1)?;
         self.counters.last_conversation_id = next;
         self.counters.last_entry_id = next;
@@ -502,6 +503,33 @@ impl WriteTx<'_> {
             });
         }
         Ok(())
+    }
+
+    pub fn create_root_conversation(&mut self) -> Result<ConversationRecord, SessionError> {
+        let id = ROOT_CONVERSATION_ID;
+        if self.conversation_exists(id)? {
+            return Err(SessionError::Refused(
+                StorageRefusal::DuplicateConversationId { id },
+            ));
+        }
+        if id.get() > self.counters.last_conversation_id {
+            self.counters.last_conversation_id = id.get();
+        }
+        let record = ConversationRecord {
+            id,
+            parent: None,
+            owner: None,
+        };
+        self.staged_convs.insert(id, record.clone());
+        self.touched_keys.insert(TouchKey::Conversation(id));
+        self.actions.push(StagedAction::Direct {
+            write: Box::new(StorageWrite::Conversation {
+                value: record.clone(),
+            }),
+            cache_insert: None,
+            watch_update: None,
+        });
+        Ok(record)
     }
 
     pub fn create_conversation(

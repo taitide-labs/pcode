@@ -349,6 +349,17 @@ fn drain_commits_into_mirror(inner: &SchedulerInner, commits: &mut CommitObserva
     }
 }
 
+struct InFlightGuard {
+    inner: Arc<SchedulerInner>,
+    task_id: TaskId,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.inner.remove_in_flight(self.task_id);
+    }
+}
+
 fn spawn_reserved_batch(
     inner: &Arc<SchedulerInner>,
     reserved_batch: Vec<ReservedInvocation>,
@@ -363,7 +374,12 @@ fn spawn_reserved_batch(
             continue;
         }
         let task_inner = Arc::clone(inner);
+        let guard = InFlightGuard {
+            inner: Arc::clone(inner),
+            task_id,
+        };
         join_set.spawn(async move {
+            let _guard = guard;
             let _res = match reserved {
                 ReservedInvocation::Abort(abort) => {
                     execute_reserved_abort(&task_inner, abort, cancel_handle).await

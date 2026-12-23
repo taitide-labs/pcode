@@ -18,14 +18,33 @@ pub struct ModelCost {
     pub total_from_provider: bool,
 }
 
+impl ModelCost {
+    fn is_default_zero(&self) -> bool {
+        self.input == 0.0
+            && self.output == 0.0
+            && self.cache_read == 0.0
+            && self.cache_write == 0.0
+            && self.total == 0.0
+            && !self.total_from_provider
+    }
+}
+
 impl AddAssign for ModelCost {
     fn add_assign(&mut self, other: Self) {
+        let self_zero = self.is_default_zero();
+        let other_zero = other.is_default_zero();
         self.input += other.input;
         self.output += other.output;
         self.cache_read += other.cache_read;
         self.cache_write += other.cache_write;
         self.total += other.total;
-        self.total_from_provider = self.total_from_provider && other.total_from_provider;
+        self.total_from_provider = if self_zero {
+            other.total_from_provider
+        } else if other_zero {
+            self.total_from_provider
+        } else {
+            self.total_from_provider && other.total_from_provider
+        };
     }
 }
 

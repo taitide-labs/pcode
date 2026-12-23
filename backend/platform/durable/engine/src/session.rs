@@ -8,7 +8,7 @@ use crate::{
 };
 use pcode_backend_core::Clock;
 use pcode_delta::{JsonObject, PendingOps, PendingTake};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -317,7 +317,6 @@ fn touched_deferred_ids(
 
 struct PreparedDeferredFlush {
     id: crate::DocumentId,
-    address: DocumentAddress,
     content: DocumentContent,
     next_deltas: usize,
 }
@@ -329,13 +328,57 @@ struct PreparedImmediateBatch {
     watch_updates: Vec<DocWatchUpdate>,
 }
 
+struct FlushRollback<'a> {
+    inner: &'a SessionInner,
+    batch_id: u64,
+    deferred: BTreeMap<crate::DocumentId, DeferredDoc>,
+    armed: bool,
+}
+
+impl<'a> FlushRollback<'a> {
+    const fn new(
+        inner: &'a SessionInner,
+        batch_id: u64,
+        deferred: BTreeMap<crate::DocumentId, DeferredDoc>,
+    ) -> Self {
+        Self {
+            inner,
+            batch_id,
+            deferred,
+            armed: true,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FlushRollback<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.state.lock() {
+            let _removed = guard.in_flight_keys.remove(&self.batch_id);
+            if guard.is_open() {
+                for (id, doc) in std::mem::take(&mut self.deferred) {
+                    guard.deferred_by_addr.insert(doc.address.clone(), id);
+                    guard.deferred_docs.insert(id, doc);
+                }
+            }
+            guard.gate_notify.notify_waiters();
+        }
+    }
+}
+
 fn take_deferred_for_immediate(
     state: &mut EngineState,
     actions: &[StagedAction],
     touched_keys: &BTreeSet<TouchKey>,
 ) -> (
-    Vec<DeferredDoc>,
-    std::collections::BTreeMap<crate::DocumentId, DeferredDoc>,
+    Vec<crate::DocumentId>,
+    BTreeMap<crate::DocumentId, DeferredDoc>,
 ) {
     let directly_mutated: BTreeSet<crate::DocumentId> = actions
         .iter()
@@ -354,24 +397,25 @@ fn take_deferred_for_immediate(
         })
         .collect();
 
-    let mut side_deferred = Vec::new();
+    let mut side_ids = Vec::new();
+    let mut taken_deferred = BTreeMap::new();
     for doc_id in touched_deferred_ids(state, touched_keys) {
         if directly_mutated.contains(&doc_id) {
             continue;
         }
         if let Some(deferred) = state.deferred_docs.remove(&doc_id) {
             let _removed = state.deferred_by_addr.remove(&deferred.address);
-            side_deferred.push(deferred);
+            side_ids.push(doc_id);
+            taken_deferred.insert(doc_id, deferred);
         }
     }
 
-    let mut direct_deferred = std::collections::BTreeMap::new();
     for action in actions {
         match action {
             StagedAction::DocChange(change) => {
                 if let Some(deferred) = state.deferred_docs.remove(&change.id) {
                     let _removed = state.deferred_by_addr.remove(&deferred.address);
-                    direct_deferred.insert(change.id, deferred);
+                    taken_deferred.insert(change.id, deferred);
                 }
             }
             StagedAction::Direct { write, .. } => {
@@ -379,37 +423,79 @@ fn take_deferred_for_immediate(
                     && let Some(deferred) = state.deferred_docs.remove(id)
                 {
                     let _removed = state.deferred_by_addr.remove(&deferred.address);
+                    taken_deferred.insert(*id, deferred);
                 }
             }
         }
     }
-    (side_deferred, direct_deferred)
+    (side_ids, taken_deferred)
+}
+
+fn doc_change_content(
+    change: &StagedDocChange,
+    deferred: Option<&DeferredDoc>,
+) -> (DocumentContent, usize) {
+    if let Some(deferred) = deferred {
+        let mut pending = deferred.pending_ops.clone();
+        pending.push(&change.ops);
+        return content_from_pending(
+            change.version,
+            &change.next_value,
+            &mut pending,
+            deferred.disk_deltas_since_base,
+            &change.checkpoint_when,
+        );
+    }
+    let info = CheckpointInfo {
+        deltas_since_base: change.deltas_since_base,
+    };
+    if (change.checkpoint_when)(&change.next_value, &change.ops, info) {
+        (
+            DocumentContent::Base {
+                version: change.version,
+                value: (*change.next_value).clone(),
+            },
+            0,
+        )
+    } else {
+        (
+            DocumentContent::Delta {
+                version: change.version,
+                ops: change.ops.clone(),
+            },
+            change.deltas_since_base.saturating_add(1),
+        )
+    }
 }
 
 fn prepare_immediate_actions_unlocked(
-    side_deferred: Vec<DeferredDoc>,
-    mut direct_deferred: std::collections::BTreeMap<crate::DocumentId, DeferredDoc>,
+    side_ids: &[crate::DocumentId],
+    deferred_map: &BTreeMap<crate::DocumentId, DeferredDoc>,
     actions: Vec<StagedAction>,
     now_ms: u64,
 ) -> PreparedImmediateBatch {
-    let mut deferred_updates = Vec::with_capacity(side_deferred.len());
+    let mut deferred_updates = Vec::with_capacity(side_ids.len());
     let mut cache_inserts = Vec::with_capacity(actions.len());
-    let mut writes = Vec::with_capacity(side_deferred.len().saturating_add(actions.len()));
+    let mut writes = Vec::with_capacity(side_ids.len().saturating_add(actions.len()));
     let mut watch_updates = Vec::new();
+    let mut consumed_direct = BTreeSet::new();
 
-    for mut deferred in side_deferred {
-        let (content, next_deltas) = content_from_pending(
-            deferred.version,
-            &deferred.current_value,
-            &mut deferred.pending_ops,
-            deferred.disk_deltas_since_base,
-            &deferred.checkpoint_when,
-        );
-        deferred_updates.push((deferred.id, next_deltas));
-        writes.push(StorageWrite::DocumentChange {
-            id: deferred.id,
-            content,
-        });
+    for doc_id in side_ids {
+        if let Some(deferred) = deferred_map.get(doc_id) {
+            let mut pending = deferred.pending_ops.clone();
+            let (content, next_deltas) = content_from_pending(
+                deferred.version,
+                &deferred.current_value,
+                &mut pending,
+                deferred.disk_deltas_since_base,
+                &deferred.checkpoint_when,
+            );
+            deferred_updates.push((deferred.id, next_deltas));
+            writes.push(StorageWrite::DocumentChange {
+                id: deferred.id,
+                content,
+            });
+        }
     }
 
     for action in actions {
@@ -428,38 +514,11 @@ fn prepare_immediate_actions_unlocked(
                 writes.push(*write);
             }
             StagedAction::DocChange(change) => {
-                let (content, next_deltas) =
-                    if let Some(mut deferred) = direct_deferred.remove(&change.id) {
-                        deferred.pending_ops.push(&change.ops);
-                        content_from_pending(
-                            change.version,
-                            &change.next_value,
-                            &mut deferred.pending_ops,
-                            deferred.disk_deltas_since_base,
-                            &change.checkpoint_when,
-                        )
-                    } else {
-                        let info = CheckpointInfo {
-                            deltas_since_base: change.deltas_since_base,
-                        };
-                        if (change.checkpoint_when)(&change.next_value, &change.ops, info) {
-                            (
-                                DocumentContent::Base {
-                                    version: change.version,
-                                    value: (*change.next_value).clone(),
-                                },
-                                0,
-                            )
-                        } else {
-                            (
-                                DocumentContent::Delta {
-                                    version: change.version,
-                                    ops: change.ops.clone(),
-                                },
-                                change.deltas_since_base.saturating_add(1),
-                            )
-                        }
-                    };
+                let deferred = consumed_direct
+                    .insert(change.id)
+                    .then(|| deferred_map.get(&change.id))
+                    .flatten();
+                let (content, next_deltas) = doc_change_content(&change, deferred);
 
                 cache_inserts.push((
                     change.id,
@@ -497,20 +556,22 @@ fn prepare_immediate_actions_unlocked(
     }
 }
 
-fn prepare_deferred_flush_unlocked(deferred_list: Vec<DeferredDoc>) -> Vec<PreparedDeferredFlush> {
-    deferred_list
-        .into_iter()
-        .map(|mut item| {
+fn prepare_deferred_flush_unlocked(
+    deferred_map: &BTreeMap<crate::DocumentId, DeferredDoc>,
+) -> Vec<PreparedDeferredFlush> {
+    deferred_map
+        .values()
+        .map(|item| {
+            let mut pending = item.pending_ops.clone();
             let (content, next_deltas) = content_from_pending(
                 item.version,
                 &item.current_value,
-                &mut item.pending_ops,
+                &mut pending,
                 item.disk_deltas_since_base,
                 &item.checkpoint_when,
             );
             PreparedDeferredFlush {
                 id: item.id,
-                address: item.address,
                 content,
                 next_deltas,
             }
@@ -518,11 +579,21 @@ fn prepare_deferred_flush_unlocked(deferred_list: Vec<DeferredDoc>) -> Vec<Prepa
         .collect()
 }
 
+fn insert_deferred_touch_keys(
+    keys: &mut BTreeSet<TouchKey>,
+    deferred_map: &BTreeMap<crate::DocumentId, DeferredDoc>,
+) {
+    for (id, doc) in deferred_map {
+        keys.insert(TouchKey::DocumentId(*id));
+        keys.insert(TouchKey::DocumentAddress(doc.address.clone()));
+    }
+}
+
 fn stage_deferred_flush_locked(
     inner: &SessionInner,
     due_at_ms: Option<u64>,
 ) -> Result<Option<oneshot::Receiver<Result<(), SessionError>>>, SessionError> {
-    let deferred_list: Vec<DeferredDoc> = {
+    let (batch_id, deferred_map): (u64, BTreeMap<crate::DocumentId, DeferredDoc>) = {
         let mut guard = inner.lock_state()?;
         guard.check_open()?;
         if inner.options.read_only {
@@ -531,13 +602,12 @@ fn stage_deferred_flush_locked(
         if guard.deferred_docs.is_empty() {
             return Ok(None);
         }
-        match due_at_ms {
+        let taken = match due_at_ms {
             None => {
-                let list = std::mem::take(&mut guard.deferred_docs)
-                    .into_values()
-                    .collect();
+                let batch_id = guard.alloc_batch_id()?;
+                let map = std::mem::take(&mut guard.deferred_docs);
                 guard.deferred_by_addr.clear();
-                list
+                (batch_id, map)
             }
             Some(now_ms) => {
                 let due_ids: Vec<crate::DocumentId> = guard
@@ -548,30 +618,33 @@ fn stage_deferred_flush_locked(
                 if due_ids.is_empty() {
                     return Ok(None);
                 }
-                let mut list = Vec::with_capacity(due_ids.len());
+                let batch_id = guard.alloc_batch_id()?;
+                let mut map = BTreeMap::new();
                 for id in due_ids {
                     if let Some(doc) = guard.deferred_docs.remove(&id) {
                         let _removed = guard.deferred_by_addr.remove(&doc.address);
-                        list.push(doc);
+                        map.insert(id, doc);
                     }
                 }
-                list
+                (batch_id, map)
             }
-        }
+        };
+        let mut touched = BTreeSet::new();
+        insert_deferred_touch_keys(&mut touched, &taken.1);
+        guard.in_flight_keys.insert(taken.0, touched);
+        taken
     };
 
-    let prepared = prepare_deferred_flush_unlocked(deferred_list);
+    let mut rollback = FlushRollback::new(inner, batch_id, deferred_map);
+    let prepared = prepare_deferred_flush_unlocked(&rollback.deferred);
 
     let mut guard = inner.lock_state()?;
     guard.check_open()?;
     let mut writes = Vec::with_capacity(prepared.len());
-    let mut touched = BTreeSet::new();
     for item in prepared {
         if let Some(cached) = guard.doc_cache.get_mut(&item.id) {
             cached.deltas_since_base = item.next_deltas;
         }
-        touched.insert(TouchKey::DocumentId(item.id));
-        touched.insert(TouchKey::DocumentAddress(item.address));
         writes.push(StorageWrite::DocumentChange {
             id: item.id,
             content: item.content,
@@ -579,14 +652,13 @@ fn stage_deferred_flush_locked(
     }
 
     let (done_tx, done_rx) = oneshot::channel();
-    let batch_id = guard.alloc_batch_id()?;
-    guard.in_flight_keys.insert(batch_id, touched);
     guard.pending_batches.push_back(QueuedCommit {
         batch_id,
         writes,
         watch_updates: Vec::new(),
         done_tx,
     });
+    rollback.disarm();
     Ok(Some(done_rx))
 }
 
@@ -655,14 +727,21 @@ impl Session {
         }
 
         self.inner.wait_for_capacity().await?;
-        let (side_deferred, direct_deferred) = {
+        let (batch_id, side_ids, taken_deferred) = {
             let mut guard = self.inner.lock_state()?;
             guard.check_open()?;
-            take_deferred_for_immediate(&mut guard, &decision.actions, &decision.touched_keys)
+            let batch_id = guard.alloc_batch_id()?;
+            let (side_ids, taken_deferred) =
+                take_deferred_for_immediate(&mut guard, &decision.actions, &decision.touched_keys);
+            let mut in_flight = decision.touched_keys.clone();
+            insert_deferred_touch_keys(&mut in_flight, &taken_deferred);
+            guard.in_flight_keys.insert(batch_id, in_flight);
+            (batch_id, side_ids, taken_deferred)
         };
+        let mut rollback = FlushRollback::new(&self.inner, batch_id, taken_deferred);
         let prepared = prepare_immediate_actions_unlocked(
-            side_deferred,
-            direct_deferred,
+            &side_ids,
+            &rollback.deferred,
             decision.actions,
             now_ms,
         );
@@ -680,16 +759,13 @@ impl Session {
             }
             guard.counters = decision.next_counters;
             let _ = guard.evict_idle_docs(now_ms, self.inner.options.document_retention_ms);
-            let batch_id = guard.alloc_batch_id()?;
-            guard
-                .in_flight_keys
-                .insert(batch_id, decision.touched_keys.clone());
             guard.pending_batches.push_back(QueuedCommit {
                 batch_id,
                 writes: prepared.writes,
                 watch_updates: prepared.watch_updates,
                 done_tx,
             });
+            rollback.disarm();
         }
 
         flusher::ensure_flusher(&self.inner)?;
@@ -706,19 +782,29 @@ impl Session {
         &self,
         address: &DocumentAddress,
     ) -> Result<Option<Arc<JsonObject>>, SessionError> {
-        self.inner.check_open()?;
-        self.inner
-            .wait_for_key(&TouchKey::DocumentAddress(address.clone()))
-            .await?;
-
-        {
+        let key = TouchKey::DocumentAddress(address.clone());
+        let notify = {
             let guard = self.inner.lock_state()?;
             guard.check_open()?;
-            if let Some(doc_id) = guard.deferred_by_addr.get(address)
-                && let Some(deferred) = guard.deferred_docs.get(doc_id)
+            Arc::clone(&guard.gate_notify)
+        };
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
-                return Ok(Some(Arc::clone(&deferred.current_value)));
+                let guard = self.inner.lock_state()?;
+                guard.check_open()?;
+                if !guard.key_is_unpublished(&key) {
+                    if let Some(doc_id) = guard.deferred_by_addr.get(address)
+                        && let Some(deferred) = guard.deferred_docs.get(doc_id)
+                    {
+                        return Ok(Some(Arc::clone(&deferred.current_value)));
+                    }
+                    break;
+                }
             }
+            notified.await;
         }
 
         let addr_owned = address.clone();
@@ -818,6 +904,41 @@ impl Session {
         let (tx, rx) = mpsc::unbounded_channel();
         guard.commit_observers.push(tx);
         Ok(CommitObservation::new(rx))
+    }
+
+    pub async fn read_and_observe_commits<R, F>(
+        &self,
+        callback: F,
+    ) -> Result<(R, CommitObservation), SessionError>
+    where
+        F: AsyncFnOnce(&ReadTx<'_>) -> Result<R, SessionError>,
+    {
+        let line_guard = self.inner.line_lock.lock().await;
+        self.inner.check_open()?;
+
+        if !self.inner.options.read_only
+            && let Some(done_rx) = stage_deferred_flush_locked(&self.inner, None)?
+        {
+            flusher::ensure_flusher(&self.inner)?;
+            match done_rx.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    drop(line_guard);
+                    return Err(err);
+                }
+                Err(_) => {
+                    drop(line_guard);
+                    return Err(SessionError::SessionFailed);
+                }
+            }
+        }
+
+        self.inner.wait_for_all_published().await?;
+        let read_tx = ReadTx::new(&self.inner);
+        let baseline = callback(&read_tx).await?;
+        let obs = self.observe_commits()?;
+        drop(line_guard);
+        Ok((baseline, obs))
     }
 
     pub(crate) async fn snapshot_tasks_and_observe(

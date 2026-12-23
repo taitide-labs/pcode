@@ -112,9 +112,7 @@ pub(super) async fn reconcile_on_open(
                     }
                     if let TaskEnvelopeState::Running { checkpoint, wake } = env.state {
                         env.state = TaskEnvelopeState::Pending { checkpoint, wake };
-                        if !env.abandon_on_restart {
-                            rec.restarts = rec.restarts.saturating_add(1);
-                        }
+                        rec.restarts = rec.restarts.saturating_add(1);
                         env.write_into(&mut rec)?;
                         w.upsert_task(rec)?;
                     }

@@ -1117,3 +1117,287 @@ async fn limits_restarts_delegates_selected_task_kinds_to_handler() {
         "final wake must be inactive"
     );
 }
+
+struct PanicRunAbortCleanHandler {
+    started: Arc<Notify>,
+    abort_runs: Arc<AtomicUsize>,
+}
+
+impl TaskHandler for PanicRunAbortCleanHandler {
+    fn kind(&self) -> &'static str {
+        "app.panic_run"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, SessionError> {
+        Ok(json!({"phase": "start"}))
+    }
+
+    fn run_phase<'a>(
+        &'a self,
+        _task: &'a TaskRecord,
+        _checkpoint: &'a JsonValue,
+        _wake: Option<&'a WakeReason>,
+        _runtime: &'a TaskRuntime,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        let started = Arc::clone(&self.started);
+        Box::pin(async move {
+            started.notify_waiters();
+            #[expect(
+                clippy::panic,
+                reason = "intentional handler panic to verify InFlightGuard"
+            )]
+            {
+                panic!("simulated handler panic");
+            }
+        })
+    }
+
+    fn run_abort<'a>(
+        &'a self,
+        _task: &'a TaskRecord,
+        _checkpoint: &'a JsonValue,
+        runtime: &'a TaskRuntime,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        let abort_runs = Arc::clone(&self.abort_runs);
+        Box::pin(async move {
+            abort_runs.fetch_add(1, Ordering::SeqCst);
+            runtime
+                .commit(CommitOptions::default(), |_tx, _cur| {
+                    Ok(Some(NextTaskState::Terminal {
+                        outcome: TaskOutcome::Aborted {
+                            reason: Some("cleaned_after_panic".to_owned()),
+                            result: None,
+                        },
+                    }))
+                })
+                .await
+        })
+    }
+}
+
+#[tokio::test]
+async fn panicking_handler_clears_in_flight_so_abort_and_wake_recover() {
+    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let clock = Arc::new(SimClock::new(7_000));
+    let session = Session::open(storage, session_opts(clock, false)).expect("open session");
+
+    let started = Arc::new(Notify::new());
+    let abort_runs = Arc::new(AtomicUsize::new(0));
+    let registry = TaskRegistry::new();
+    let _gen = registry
+        .register(Arc::new(PanicRunAbortCleanHandler {
+            started: Arc::clone(&started),
+            abort_runs: Arc::clone(&abort_runs),
+        }))
+        .expect("register panic handler");
+
+    let scheduler = TaskScheduler::new(session.clone(), registry, SchedulerOptions::default());
+
+    let tid = session
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(|w| {
+                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let opts = TaskCreateOptions {
+                    ownership: TaskOwnership::Conversation,
+                    conversation_id: cid,
+                    background: false,
+                    abandon_on_restart: false,
+                };
+                w.create_task(
+                    "app.panic_run",
+                    1,
+                    json!({}),
+                    json!({"phase": "start"}),
+                    &opts,
+                )
+            })
+        })
+        .await
+        .expect("create panicking task");
+
+    let notified = started.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    scheduler.resume().expect("resume scheduler");
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .expect("panicking handler starts");
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let abort_res = scheduler
+        .abort_task(tid)
+        .await
+        .expect("abort panicked task");
+    assert_eq!(
+        abort_res,
+        pcode_durable_engine::AbortTaskResult::Marked,
+        "panicked task can be marked aborted"
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), scheduler.wait_for_task(tid))
+        .await
+        .expect("abort handler must not hang due to leaked in_flight entry")
+        .expect("wait_for_task succeeds");
+    assert_eq!(
+        outcome,
+        TaskOutcome::Aborted {
+            reason: Some("cleaned_after_panic".to_owned()),
+            result: None,
+        },
+        "abort handler settles panicked task cleanly"
+    );
+    assert_eq!(
+        abort_runs.load(Ordering::SeqCst),
+        1,
+        "abort handler ran once"
+    );
+
+    scheduler.close().await.expect("close scheduler");
+}
+
+async fn seed_interrupted_abandon_tasks(
+    storage: &Arc<SqliteStorage>,
+    clock: &Arc<SimClock>,
+) -> Result<(TaskId, TaskId), SessionError> {
+    let s1 = Session::open(
+        Arc::<SqliteStorage>::clone(storage),
+        session_opts(Arc::clone(clock), false),
+    )?;
+
+    let pair = s1
+        .commit(CommitOptions::default(), async move |tx| {
+            tx.write(|w| {
+                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let opts = TaskCreateOptions {
+                    ownership: TaskOwnership::Conversation,
+                    conversation_id: cid,
+                    background: false,
+                    abandon_on_restart: true,
+                };
+                let t_exempt =
+                    w.create_task("app.exempt", 1, json!({}), json!({"phase": "run"}), &opts)?;
+                let t_abandoned = w.create_task(
+                    "app.abandoned",
+                    1,
+                    json!({}),
+                    json!({"phase": "run"}),
+                    &opts,
+                )?;
+                for tid in [t_exempt, t_abandoned] {
+                    if let Some(mut rec) = w.candidate_task(tid)? {
+                        let mut env = TaskEnvelopeData::from_record(&rec)?;
+                        env.state = pcode_durable_engine::TaskEnvelopeState::Running {
+                            checkpoint: json!({"phase": "run"}),
+                            wake: None,
+                        };
+                        rec.restarts = 1;
+                        env.write_into(&mut rec)?;
+                        w.upsert_task(rec)?;
+                    }
+                }
+                Ok((t_exempt, t_abandoned))
+            })
+        })
+        .await?;
+    s1.close().await?;
+    Ok(pair)
+}
+
+#[tokio::test]
+async fn abandon_on_restart_counts_restarts_for_exempt_tasks_and_resets_when_abandoned() {
+    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let clock = Arc::new(SimClock::new(8_000));
+    let (t_exempt, t_abandoned) = seed_interrupted_abandon_tasks(&storage, &clock)
+        .await
+        .expect("seed interrupted abandon_on_restart tasks");
+
+    let s2 = Session::open(storage, session_opts(clock, false)).expect("open s2");
+    let exempt_runs = Arc::new(AtomicUsize::new(0));
+    let registry = TaskRegistry::new();
+    let _g1 = registry
+        .register(Arc::new(SimpleCompleteHandler {
+            kind: "app.exempt",
+            runs: Arc::clone(&exempt_runs),
+        }))
+        .expect("register exempt handler");
+    let _g2 = registry
+        .register(Arc::new(SimpleCompleteHandler {
+            kind: "app.abandoned",
+            runs: Arc::new(AtomicUsize::new(0)),
+        }))
+        .expect("register abandoned handler");
+
+    let scheduler = TaskScheduler::new(
+        s2.clone(),
+        registry,
+        SchedulerOptions {
+            restart_limit: Some(2),
+            is_abandon_exempt: Some(Arc::new(move |rec, _| rec.id == t_exempt)),
+            ..SchedulerOptions::default()
+        },
+    );
+
+    scheduler
+        .reconcile_on_open()
+        .await
+        .expect("reconcile_on_open increments restarts for all interrupted running tasks");
+
+    let exempt_after_open = s2
+        .get_task_published(t_exempt)
+        .await
+        .expect("get exempt task")
+        .expect("exempt exists");
+    assert_eq!(
+        exempt_after_open.restarts, 2,
+        "interrupted abandon_on_restart task must increment restarts on open"
+    );
+
+    scheduler
+        .run_until_idle()
+        .await
+        .expect("run_until_idle resolves both tasks");
+
+    let exempt_final = s2
+        .get_task_published(t_exempt)
+        .await
+        .expect("get final exempt")
+        .expect("exempt exists");
+    let exempt_env = TaskEnvelopeData::from_record(&exempt_final).expect("decode exempt env");
+    assert!(
+        matches!(
+            exempt_env.state,
+            pcode_durable_engine::TaskEnvelopeState::Terminal {
+                outcome: TaskOutcome::Faulted { ref error }
+            } if error.detail == Some(json!({"reason": "restart_limit"}))
+        ),
+        "exempt abandon_on_restart task must hit restart_limit instead of crash-looping"
+    );
+    assert_eq!(
+        exempt_runs.load(Ordering::SeqCst),
+        0,
+        "exempt task at restart_limit must not run again"
+    );
+
+    let abandoned_final = s2
+        .get_task_published(t_abandoned)
+        .await
+        .expect("get final abandoned")
+        .expect("abandoned exists");
+    let abandoned_env =
+        TaskEnvelopeData::from_record(&abandoned_final).expect("decode abandoned env");
+    assert!(
+        matches!(
+            abandoned_env.state,
+            pcode_durable_engine::TaskEnvelopeState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "non-exempt abandon_on_restart task must reset restarts to 0 and run its abort handler"
+    );
+
+    scheduler.close().await.expect("close s2");
+}
