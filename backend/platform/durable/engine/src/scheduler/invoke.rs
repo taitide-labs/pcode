@@ -257,19 +257,20 @@ pub(super) async fn execute_reserved_normal(
 pub(super) async fn run_abort_invocation(
     inner: &SchedulerInner,
     task: &TaskRecord,
-) -> Result<(), SessionError> {
+) -> Result<bool, SessionError> {
     if inner
         .options
         .restart_limit
         .is_some_and(|limit| task.restarts >= limit)
     {
-        return commit_scheduler_outcome(
+        commit_scheduler_outcome(
             &inner.session,
             task.id,
             restart_limit_outcome(),
             inner.options.on_terminal_cleanup.clone(),
         )
-        .await;
+        .await?;
+        return Ok(true);
     }
 
     let (handler, migrated) = match resolve_handler_for_task(&inner.registry, task) {
@@ -279,9 +280,9 @@ pub(super) async fn run_abort_invocation(
         ResolvedHandler::Blocked(reason) => {
             let env = TaskEnvelopeData::from_record(task)?;
             if env.abort_reason.is_some() {
-                return Ok(());
+                return Ok(false);
             }
-            return commit_scheduler_outcome(
+            commit_scheduler_outcome(
                 &inner.session,
                 task.id,
                 TaskOutcome::Orphaned {
@@ -289,7 +290,8 @@ pub(super) async fn run_abort_invocation(
                 },
                 inner.options.on_terminal_cleanup.clone(),
             )
-            .await;
+            .await?;
+            return Ok(true);
         }
     };
 
@@ -331,12 +333,12 @@ pub(super) async fn run_abort_invocation(
         .await?;
 
     let Some((running_rec, checkpoint)) = reserved else {
-        return Ok(());
+        return Ok(false);
     };
 
     let (cancel_handle, _) = WatchCancelHandle::pair();
     if !inner.register_in_flight(running_rec.id, cancel_handle.clone(), true) {
-        return Ok(());
+        return Ok(true);
     }
     let _in_flight_guard = InFlightGuard {
         inner,
@@ -351,7 +353,8 @@ pub(super) async fn run_abort_invocation(
         },
         cancel_handle,
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 async fn reserve_normal_task(

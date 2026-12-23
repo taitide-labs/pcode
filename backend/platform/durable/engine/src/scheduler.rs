@@ -521,10 +521,12 @@ impl TaskScheduler {
             {
                 continue;
             }
-            invoke::run_abort_invocation(&self.inner, task).await?;
-            let _reconciled = self.run_reconcile_and_cancel().await?;
-            let _wake = self.inner.emit_wake_update().await?;
-            return Ok(true);
+            let progressed = invoke::run_abort_invocation(&self.inner, task).await?;
+            if progressed {
+                let _reconciled = self.run_reconcile_and_cancel().await?;
+                let _wake = self.inner.emit_wake_update().await?;
+                return Ok(true);
+            }
         }
         Ok(false)
     }
