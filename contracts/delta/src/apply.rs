@@ -70,9 +70,12 @@ fn require_root_mut(root: &mut Option<JsonValue>) -> Result<&mut JsonValue, Delt
     })
 }
 
-fn resolve_mut<'a>(root: &'a mut JsonValue, path: &Path) -> Result<&'a mut JsonValue, DeltaError> {
+fn resolve_segments_mut<'a, 'p>(
+    root: &'a mut JsonValue,
+    segments: impl IntoIterator<Item = &'p Segment>,
+) -> Result<&'a mut JsonValue, DeltaError> {
     let mut current = root;
-    for segment in path.as_slice() {
+    for segment in segments {
         current = match (current, segment) {
             (JsonValue::Object(map), Segment::Key(key)) => {
                 map.get_mut(key.as_str())
@@ -101,13 +104,37 @@ fn resolve_mut<'a>(root: &'a mut JsonValue, path: &Path) -> Result<&'a mut JsonV
     Ok(current)
 }
 
+fn resolve_non_empty_mut<'a>(
+    root: &'a mut JsonValue,
+    path: &NonEmptyPath,
+) -> Result<&'a mut JsonValue, DeltaError> {
+    resolve_segments_mut(root, std::iter::once(path.head()).chain(path.tail().iter()))
+}
+
+fn resolve_parent_and_last<'a, 'p>(
+    root: &'a mut JsonValue,
+    path: &'p NonEmptyPath,
+) -> Result<(&'a mut JsonValue, &'p Segment), DeltaError> {
+    match path.tail().split_last() {
+        Some((last, prefix)) => {
+            let parent =
+                resolve_segments_mut(root, std::iter::once(path.head()).chain(prefix.iter()))?;
+            Ok((parent, last))
+        }
+        None => Ok((root, path.head())),
+    }
+}
+
+fn resolve_mut<'a>(root: &'a mut JsonValue, path: &Path) -> Result<&'a mut JsonValue, DeltaError> {
+    resolve_segments_mut(root, path.as_slice())
+}
+
 fn apply_set(
     root: &mut JsonValue,
     path: &NonEmptyPath,
     value: JsonValue,
 ) -> Result<(), DeltaError> {
-    let (parent_path, last) = path.split_last();
-    let parent = resolve_mut(root, &parent_path)?;
+    let (parent, last) = resolve_parent_and_last(root, path)?;
     match (parent, last) {
         (JsonValue::Object(map), Segment::Key(key)) => {
             map.insert(key.as_str().to_owned(), value);
@@ -138,8 +165,7 @@ fn apply_set(
 }
 
 fn apply_delete(root: &mut JsonValue, path: &NonEmptyPath) -> Result<(), DeltaError> {
-    let (parent_path, last) = path.split_last();
-    let parent = resolve_mut(root, &parent_path)?;
+    let (parent, last) = resolve_parent_and_last(root, path)?;
     match (parent, last) {
         (JsonValue::Object(map), Segment::Key(key)) => {
             map.remove(key.as_str());
@@ -165,8 +191,12 @@ fn apply_delete(root: &mut JsonValue, path: &NonEmptyPath) -> Result<(), DeltaEr
     }
 }
 
-fn apply_append(root: &mut JsonValue, path: &NonEmptyPath, text: &str) -> Result<(), DeltaError> {
-    let JsonValue::String(existing) = resolve_mut(root, &path.to_path())? else {
+pub(crate) fn apply_append(
+    root: &mut JsonValue,
+    path: &NonEmptyPath,
+    text: &str,
+) -> Result<(), DeltaError> {
+    let JsonValue::String(existing) = resolve_non_empty_mut(root, path)? else {
         return Err(DeltaError::TypeMismatch { expected: "string" });
     };
     existing.push_str(text);
@@ -178,7 +208,7 @@ fn apply_truncate(
     path: &NonEmptyPath,
     count: usize,
 ) -> Result<(), DeltaError> {
-    let JsonValue::String(existing) = resolve_mut(root, &path.to_path())? else {
+    let JsonValue::String(existing) = resolve_non_empty_mut(root, path)? else {
         return Err(DeltaError::TypeMismatch { expected: "string" });
     };
     if count == 0 {

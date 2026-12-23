@@ -14,6 +14,9 @@ use pcode_harness_domain::{
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[global_allocator]
+static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
+
 fn main() {
     divan::main();
 }

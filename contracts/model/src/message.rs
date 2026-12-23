@@ -486,7 +486,7 @@ impl ModelMessage {
     }
 
     pub fn from_json(value: &JsonValue) -> Result<Self, serde_json::Error> {
-        serde_json::from_value(value.clone())
+        Self::deserialize(value)
     }
 
     #[must_use]
@@ -562,10 +562,18 @@ impl ParsedMessage {
     }
 
     #[must_use]
-    pub fn parse(value: &JsonValue) -> Self {
-        if let Ok(typed) = ModelMessage::from_json(value) {
-            return Self::from_message(&typed);
+    pub fn parse_role(value: &JsonValue) -> MessageRole {
+        match value.get("role").and_then(JsonValue::as_str) {
+            Some("system") => MessageRole::System,
+            Some("user") => MessageRole::User,
+            Some("assistant") => MessageRole::Assistant,
+            Some("toolResult") => MessageRole::ToolResult,
+            Some(_) | None => MessageRole::Other,
         }
+    }
+
+    #[must_use]
+    pub fn parse(value: &JsonValue) -> Self {
         match value.get("role").and_then(JsonValue::as_str) {
             Some("system") => Self::System,
             Some("user") => Self::User,
@@ -574,10 +582,10 @@ impl ParsedMessage {
                     .get("model")
                     .and_then(JsonValue::as_str)
                     .is_some_and(|model| !model.trim().is_empty());
-                let stop_reason = value
-                    .get("stopReason")
-                    .and_then(JsonValue::as_str)
-                    .and_then(AssistantStopReason::parse);
+                let stop_reason = match value.get("stopReason") {
+                    None => Some(AssistantStopReason::Stop),
+                    Some(raw) => raw.as_str().and_then(AssistantStopReason::parse),
+                };
                 let tool_calls = value
                     .get("content")
                     .and_then(JsonValue::as_array)

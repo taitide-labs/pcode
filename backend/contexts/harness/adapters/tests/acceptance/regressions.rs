@@ -270,7 +270,7 @@ async fn append_live_text_delta(
                         Segment::key("text")?,
                     ])
                     .into_non_empty()?;
-                    change.append_text(path, delta)?;
+                    change.append_text(&path, delta)?;
                     Ok(())
                 })
             })

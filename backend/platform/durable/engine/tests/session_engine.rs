@@ -320,7 +320,7 @@ async fn deferred_commit_is_visible_in_watch_before_storage_and_flushes_atomical
                         async move |tx| {
                             tx.write(|w| {
                                 w.change_doc(did, &spec_edit, |c| {
-                                    c.append_text(tp, "chunk1")?;
+                                    c.append_text(&tp, "chunk1")?;
                                     Ok(())
                                 })
                             })
@@ -733,7 +733,7 @@ impl OracleState {
                     async move |tx| {
                         tx.write(|w| {
                             w.change_doc(did, &s, |c| {
-                                c.append_text(path, &c_text)?;
+                                c.append_text(&path, &c_text)?;
                                 Ok(())
                             })
                         })
@@ -870,7 +870,7 @@ async fn regular_commit_read_touching_deferred_doc_flushes_before_regular_writes
             async move |tx| {
                 tx.write(|w| {
                     w.change_doc(did, &spec, |c| {
-                        c.append_text(path, "streamed")?;
+                        c.append_text(&path, "streamed")?;
                         Ok(())
                     })
                 })
@@ -1018,7 +1018,7 @@ async fn retire_and_recreate_same_address_in_one_tx_reads_new_live_document() {
                 )?;
                 w.change_doc(new_id, &spec2, |draft| {
                     let path = NonEmptyPath::single(Segment::key("text")?);
-                    draft.append_text(path, "fresh")?;
+                    draft.append_text(&path, "fresh")?;
                     Ok(())
                 })?;
                 let addr = DocumentAddress {
@@ -1097,7 +1097,7 @@ async fn checkpoint_when_callback_can_reenter_session_without_deadlocking() {
             tx.write(move |w| {
                 w.change_doc(doc_id, &spec_change, |draft| {
                     let path = NonEmptyPath::single(Segment::key("text")?);
-                    draft.append_text(path, "hello")?;
+                    draft.append_text(&path, "hello")?;
                     Ok(())
                 })
             })
@@ -1214,7 +1214,7 @@ async fn append_doc_text(
             tx.write(move |w| {
                 w.change_doc(did, &spec_owned, |draft| {
                     let path = NonEmptyPath::single(Segment::key("text")?);
-                    draft.append_text(path, &suffix_owned)?;
+                    draft.append_text(&path, &suffix_owned)?;
                     Ok(())
                 })
             })

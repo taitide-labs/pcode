@@ -217,7 +217,7 @@ fn try_append_live_delta(
         Segment::key(field_key)?,
     ])
     .into_non_empty()?;
-    change.append_text(path, delta)?;
+    change.append_text(&path, delta)?;
     Ok(true)
 }
 

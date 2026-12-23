@@ -6,6 +6,9 @@
 use pcode_delta::{NonEmptyPath, Segment, Tracker, apply, diff_revisions};
 use serde_json::json;
 
+#[global_allocator]
+static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
+
 fn main() {
     divan::main();
 }
@@ -24,9 +27,7 @@ fn tracker_streaming_append_text(bencher: divan::Bencher<'_, '_>, chunks: usize)
         .bench_values(|mut tracker| {
             let mut change = tracker.begin_change();
             for _ in 0..chunks {
-                change
-                    .append_text(path.clone(), "token ")
-                    .expect("append chunk");
+                change.append_text(&path, "token ").expect("append chunk");
             }
             let prepared = change.prepare();
             tracker.adopt(prepared).expect("adopt");

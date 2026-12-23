@@ -750,7 +750,7 @@ async fn deferred_doc_deadline_flushes_deterministically_on_sim_clock_advance() 
             async move |tx| {
                 tx.write(move |w| {
                     w.change_doc(doc_id, &spec, |c| {
-                        c.append_text(text_path, "streamed")?;
+                        c.append_text(&text_path, "streamed")?;
                         Ok(())
                     })
                 })

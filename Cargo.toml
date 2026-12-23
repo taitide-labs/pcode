@@ -59,7 +59,7 @@ pcode-harness-public = { path = "backend/contexts/harness/public", default-featu
 pcode-durable-core = { path = "backend/platform/durable/core", default-features = false }
 pcode-durable-engine = { path = "backend/platform/durable/engine", default-features = false }
 pcode-durable-sqlite = { path = "backend/platform/durable/sqlite", default-features = false }
-rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 stateright = { version = "0.31.0", default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "time", "macros"] }

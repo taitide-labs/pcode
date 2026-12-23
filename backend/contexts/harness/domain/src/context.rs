@@ -66,62 +66,90 @@ fn collect_edits<'a>(range: &[&'a EntryRecord]) -> BTreeMap<EntryId, &'a Context
     map
 }
 
-fn entry_effective_messages(
+fn push_entry_effective_messages(
     entry: &EntryRecord,
     edits: &BTreeMap<EntryId, &ContextEdit>,
-) -> Vec<TaggedMessage> {
+    out: &mut Vec<TaggedMessage>,
+) {
     let raw = match edits.get(&entry.id) {
-        Some(ContextEdit::Omit { .. }) => return Vec::new(),
+        Some(ContextEdit::Omit { .. }) => return,
         Some(ContextEdit::Replace { messages, .. }) => messages.as_slice(),
         Some(_) | None => match entry.model {
             Some(ref messages) => messages.as_slice(),
-            None => return Vec::new(),
+            None => return,
         },
     };
-    raw.iter()
-        .map(|msg| TaggedMessage::from_raw(entry.id, msg.clone()))
-        .filter(|tagged| !tagged.parsed.is_excluded_assistant())
-        .collect()
+    for msg in raw {
+        let parsed = ParsedMessage::parse(msg);
+        if !parsed.is_excluded_assistant() {
+            out.push(TaggedMessage {
+                entry_id: entry.id,
+                parsed,
+                raw: msg.clone(),
+            });
+        }
+    }
 }
 
-fn reorder_tool_results(raw: &[TaggedMessage]) -> Vec<TaggedMessage> {
+fn reorder_tool_results(raw: Vec<TaggedMessage>) -> Vec<TaggedMessage> {
     let mut out = Vec::with_capacity(raw.len());
-    let mut idx = 0usize;
-    while let Some(item) = raw.get(idx) {
-        match &item.parsed {
-            ParsedMessage::ToolResult { .. } => {
-                idx = idx.saturating_add(1);
-            }
+    let mut iter = raw.into_iter().peekable();
+    while let Some(item) = iter.next() {
+        match item.parsed {
+            ParsedMessage::ToolResult { .. } => {}
             ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {
-                out.push(item.clone());
-                idx = idx.saturating_add(1);
+                out.push(item);
             }
-            ParsedMessage::Assistant { tool_calls, .. } => {
+            ParsedMessage::Assistant {
+                stop_reason,
+                has_model,
+                tool_calls,
+            } => {
                 let assistant_entry_id = item.entry_id;
-                out.push(item.clone());
-                idx = idx.saturating_add(1);
-
                 if tool_calls.is_empty() {
+                    out.push(TaggedMessage {
+                        entry_id: assistant_entry_id,
+                        parsed: ParsedMessage::Assistant {
+                            stop_reason,
+                            has_model,
+                            tool_calls,
+                        },
+                        raw: item.raw,
+                    });
                     continue;
                 }
+                out.push(TaggedMessage {
+                    entry_id: assistant_entry_id,
+                    parsed: ParsedMessage::Assistant {
+                        stop_reason,
+                        has_model,
+                        tool_calls: Vec::new(),
+                    },
+                    raw: item.raw,
+                });
 
                 let mut results_by_call: BTreeMap<String, TaggedMessage> = BTreeMap::new();
                 let mut intervening: Vec<TaggedMessage> = Vec::new();
-                while let Some(next_item) = raw.get(idx) {
+                while let Some(next_item) = iter.peek() {
+                    if matches!(next_item.parsed, ParsedMessage::Assistant { .. }) {
+                        break;
+                    }
+                    let Some(next_item) = iter.next() else {
+                        break;
+                    };
                     match &next_item.parsed {
-                        ParsedMessage::Assistant { .. } => break,
                         ParsedMessage::ToolResult { call_id } => {
                             if let Some(cid) = call_id {
-                                results_by_call
-                                    .entry(cid.clone())
-                                    .or_insert_with(|| next_item.clone());
+                                results_by_call.entry(cid.clone()).or_insert(next_item);
                             }
                         }
-                        ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {
-                            intervening.push(next_item.clone());
+                        ParsedMessage::System
+                        | ParsedMessage::User
+                        | ParsedMessage::Other
+                        | ParsedMessage::Assistant { .. } => {
+                            intervening.push(next_item);
                         }
                     }
-                    idx = idx.saturating_add(1);
                 }
 
                 for call in tool_calls {
@@ -148,7 +176,7 @@ fn collect_system_replacement_targets(all_range: &[&EntryRecord]) -> BTreeSet<En
             if let ContextEdit::Replace { target, messages } = edit
                 && messages
                     .iter()
-                    .any(|m| ParsedMessage::parse(m).role() == MessageRole::System)
+                    .any(|m| ParsedMessage::parse_role(m) == MessageRole::System)
             {
                 targets.insert(*target);
             }
@@ -164,7 +192,7 @@ fn entry_ever_carried_system(
     system_replacement_targets.contains(&entry.id)
         || entry.model.as_ref().is_some_and(|msgs| {
             msgs.iter()
-                .any(|m| ParsedMessage::parse(m).role() == MessageRole::System)
+                .any(|m| ParsedMessage::parse_role(m) == MessageRole::System)
         })
 }
 
@@ -291,12 +319,12 @@ pub fn derive_context(visible_asc: &[EntryRecord]) -> DerivedContext {
 
     let baseline_entry = find_baseline_system_entry(&selected, &range, head_entry, &edits);
 
-    let mut raw_messages = Vec::new();
+    let mut raw_messages = Vec::with_capacity(selected.len());
     for entry in &selected {
-        raw_messages.extend(entry_effective_messages(entry, &edits));
+        push_entry_effective_messages(entry, &edits, &mut raw_messages);
     }
 
-    let mut ordered = reorder_tool_results(&raw_messages);
+    let mut ordered = reorder_tool_results(raw_messages);
     hoist_baseline_system(&mut ordered, baseline_entry);
 
     let contributions = build_contributions(&ordered);
