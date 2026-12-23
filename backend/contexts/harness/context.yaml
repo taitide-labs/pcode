@@ -1,37 +1,46 @@
 kind: BoundedContext
 context: Harness
 alias: 持久代理编排
-responsibility: 构建于 backend/platform/durable 平台引擎之上，编排代理收件箱落位、LLM 上下文派生、扩展流水线、三内置自动化工作流与增量只读视图。
+responsibility: 构建于 backend/platform/durable 平台引擎之上，编排代理收件箱两阶段事务准入、多模态上下文派生、正交模型路由、扩展流水线、三内置自动化工作流与增量只读视图。
 
 glossary:
   Harness: "代理编排上下文; 承载收件箱准入、上下文投影、扩展流水线、三内置自动化与增量只读视图的业务边界。"
-  Agent: "代理配置; 持久化于 sys.agent 文档的会话配置（模型、思考等级、扩展选集、工具可见性与压缩策略）。"
-  Inbox: "会话收件箱; 持久化于 sys.inbox 文档的有序排队项（Steer、FollowUp、Write）。"
+  Agent: "代理配置; 持久化于 sys.agent 文档的会话配置（模型、思考等级、SelectionFilter 选集、工具可见性与压缩策略），支持子会话经 AgentPatch 字段级合并继承。"
+  SelectionFilter: "集合选集过滤器; 表达 Exact 显式列表或 Patch { add, remove } 增量规则。"
+  ModelRouter: "动态模型路由器; 位于 contracts/model 的线程安全共享句柄，支持按 provider 热注册与路由分发。"
+  ModelToolDeclaration: "模型可见工具声明; 仅含 name、description 与 parameters_schema，从类型层面隔离应用元数据以保护前缀缓存。"
+  Inbox: "会话收件箱; 持久化于 sys.inbox 文档的有序排队项（多模态 Steer、FollowUp 与 Write）。"
   Boundary: "落位边界; 空闲准入、工具回合间或运行结束时决定排队项落位转录的原子规则。"
+  Admission: "两阶段事务准入; 经 ReadTx 阶段 prepare_admit 与 WriteTx 阶段 commit_admit 原子校验、去重并落位提交。"
   Run: "代理运行; 从准入输入到最终答复及 after_run 收尾排空的繁忙执行周期。"
   Turn: "推理回合; 单次模型响应及其关联的一轮工具调用。"
-  SystemPrompt: "段落差量系统提示; 以 sys.system 条目记录具名段落与模型工具声明补丁。"
-  Generation: "内置推理自动化（sys.generation）; 派生上下文、请求或轮询模型、分类响应并驱动工具回合。"
-  ToolCall: "内置工具自动化（sys.tool）; 经 Call、Execute、Parked 三阶段执行参数校验、门禁、意图落盘、工具调用与结果写回。"
+  SystemPrompt: "段落差量系统提示; 以 sys.system 条目记录有序具名段落与 ModelToolDeclaration 补丁。"
+  Generation: "内置推理自动化（sys.generation）; 派生上下文、按块流式接收模型事件、分类响应并驱动工具回合。"
+  ToolCall: "内置工具自动化（sys.tool）; 经 Call、Execute、Parked 三阶段执行参数预处理与校验、门禁、意图落盘、工具调用与三通道结果写回。"
   ReplayPolicy: "工具重放策略; 声明工具崩溃恢复语义为 Safe 或 Unsafe（默认）。"
-  ToolGate: "工具审批门禁; 由 before_tool 钩子构成的拦截链，每次唤醒或注册表重载后必重跑。"
+  ToolGate: "工具审批门禁; 由 before_tool 钩子构成的拦截链，涵盖模型直调与嵌套工具调用，每次唤醒或注册表重载后必重跑。"
   Compaction: "内置压缩自动化（sys.compaction）; 选取安全切点生成旧前缀摘要，以带 head 的 sys.compaction 条目逻辑截断上下文。"
-  Extension: "扩展包; 按 (name, version) 注册的工具、系统提示段、装饰器、钩子与自定义任务集合。"
+  Extension: "扩展包; 按 (name, version) 注册的工具、系统提示段、装饰器、强类型钩子与自定义任务集合。"
   ExtensionRegistry: "扩展注册表; 按名称原子校验并原地热重载扩展的宿主适配器目录。"
-  ConversationView: "会话滑动窗口视图; 零重放只读投影，返回可见条目窗口、历史前导计数与内置会话文档。"
+  ConversationView: "会话滑动窗口视图; 基于 SQL 游标下推初始化的只读投影，返回可见条目窗口、历史前导计数与内置会话文档。"
+  ConversationViewWatch: "会话视图增量观察器; 通过 observe_commits() 增量维护滑动窗口与文档快照的 reactive mount。"
   TaskGraph: "任务图视图; 投影全部活任务、受控子会话、阻塞原因与宿主 Wake 的只读视图。"
 
 invariants:
   - "同一会话内重复 RequestId 返回既有 Submission 而不二次入队；跨提交类型复用同一 RequestId 必须拒绝。"
+  - "事务内准入必须先在 ReadTx 调用 prepare_admit、再在 WriteTx 调用 commit_admit，消除 active_start 预读 TOCTOU。"
   - "纯展示写在前序无未落位 reset 时即时落盘结案；队列前方存在未落位 reset 时排在 reset 之后。"
   - "缺省 ReplayPolicy 为 Unsafe；进入 Execute 意图后崩溃仅当意图记录与当前定义双 Safe 才重跑，否则写 interrupted 并以 Failed 级联中止子工作。"
-  - "挂起在 before_tool 门禁的调用在每次休眠唤醒或注册表重载后必须从头重跑全链。"
+  - "挂起在 before_tool 门禁的调用在每次休眠唤醒或注册表重载后必须从头重跑全链，且嵌套工具调用不得绕过门禁与 Schema 校验。"
   - "重置与压缩只能通过追加带 head 的条目逻辑截断，且压缩切点绝不切开 assistant 与其相邻 tool_result。"
   - "压缩摘要与写提交若携带早于当前活跃起点的 head，必须在单次事务内安全拒绝为 stale，且仅在摘要真实落位时清除 compaction_failure。"
-  - "系统提示段落与剥离应用元数据后的模型工具声明无实质变化时不得追加 sys.system 条目。"
+  - "SystemMessage.sections 按扩展注册序渲染且 instructions 恒在末尾；段落文本与 ModelToolDeclaration 无实质变化时不得追加 sys.system 条目。"
+  - "内置工作流 sys.generation、sys.tool 与 sys.compaction 通过 scheduler_limits_restarts 委托自行处理 restart_limit，其余扩展任务由调度器兜底。"
+  - "read_only 模式下跳过启动恢复、拒绝所有写与推进入口并返回 ReadOnlySession，wake() 恒不活跃。"
   - "具体编码工具、审批策略、子代理、MCP 聚合、Code Mode 与延迟工具检索必须仅通过 contracts/extension 零侵入实现。"
 
 non_goals:
   - "不重复实现单写提交线、存储引擎或通用任务调度器，统一复用 backend/platform/durable。"
-  - "不在内核内置具体编码工具、沙箱、权限策略、媒体解码或模型 HTTP 客户端。"
+  - "不在 harness/adapters 常规依赖中绑定 pcode-durable-sqlite，SQLite 后端仅在 backend/runtime 装配。"
+  - "不在内核内置具体编码工具、沙箱、权限策略、媒体解码或厂商 HTTP 客户端。"
   - "不绑定特定传输协议，通过协议无关入口解耦 In-Proc、IPC、RPC 与 HTTP 传输。"
