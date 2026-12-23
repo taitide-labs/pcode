@@ -220,6 +220,38 @@ fn sqlite_stores_unquoted_lowercase_status_and_hits_partial_indexes() {
         "entries active head query must not full-scan entries, got: {head_plan_joined}"
     );
 
+    let ordered_task_plan = explain_plan_details(
+        &conn,
+        "EXPLAIN QUERY PLAN SELECT id, conversation_id, kind, version, input_json, status, state_data_json, owner_task_id, background, abort_requested, restarts, started_at, ended_at FROM tasks WHERE status != 'terminal' ORDER BY id ASC LIMIT 256",
+    );
+    let ordered_task_joined = ordered_task_plan.join(" | ");
+    assert!(
+        ordered_task_joined.contains("idx_tasks_non_terminal"),
+        "ordered non-terminal task scan must use idx_tasks_non_terminal without ANALYZE, got: {ordered_task_joined}"
+    );
+    assert!(
+        !ordered_task_joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "ordered non-terminal task scan must not require temp B-tree sort, got: {ordered_task_joined}"
+    );
+
+    let scope_docs_plan = explain_plan_details(
+        &conn,
+        "EXPLAIN QUERY PLAN SELECT id, kind, doc_key, scope_json, created_at, retired_at FROM documents WHERE scope_key_json = '\"session\"' ORDER BY id ASC",
+    );
+    let scope_docs_joined = scope_docs_plan.join(" | ");
+    assert!(
+        scope_docs_joined.contains("idx_documents_scope"),
+        "scope-only document query must use idx_documents_scope without ANALYZE, got: {scope_docs_joined}"
+    );
+    assert!(
+        !scope_docs_joined.contains("SCAN documents"),
+        "scope-only document query must not full-scan documents, got: {scope_docs_joined}"
+    );
+    assert!(
+        !scope_docs_joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "scope-only document query must not require temp B-tree sort, got: {scope_docs_joined}"
+    );
+
     drop(conn);
     cleanup_db(&db_path);
 }

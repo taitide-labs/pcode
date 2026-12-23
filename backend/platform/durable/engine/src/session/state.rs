@@ -40,25 +40,13 @@ pub(super) struct HotDoc {
     pub(super) retired: bool,
     pub(super) last_accessed_ms: u64,
     pub(super) rewind_history: Vec<(Seq, u32, Arc<JsonObject>)>,
+    pub(super) rewind_history_complete: bool,
 }
 
 impl HotDoc {
     pub(super) fn from_stored(stored: StoredDocument, now_ms: u64) -> Self {
         let value_arc = Arc::new(stored.value);
         let address = stored.record.address();
-        let is_rewindable = matches!(
-            stored.record.scope,
-            DocumentScope::Conversation { policy, .. } if policy.is_rewindable()
-        );
-        let rewind_history = if is_rewindable {
-            vec![(
-                stored.record.created_at,
-                stored.version,
-                Arc::clone(&value_arc),
-            )]
-        } else {
-            Vec::new()
-        };
         Self {
             id: stored.record.id,
             address,
@@ -71,7 +59,8 @@ impl HotDoc {
             retired_at: stored.record.retired_at,
             retired: stored.record.retired_at.is_some(),
             last_accessed_ms: now_ms,
-            rewind_history,
+            rewind_history: Vec::new(),
+            rewind_history_complete: false,
         }
     }
 
@@ -102,6 +91,9 @@ impl HotDoc {
                     return None;
                 }
                 if self.retired_at.is_some_and(|r| seq >= r) {
+                    return None;
+                }
+                if !self.rewind_history_complete {
                     return None;
                 }
                 self.rewind_history
@@ -679,6 +671,7 @@ pub(super) struct SessionShared {
     pub(super) deferred_earliest_ms: AtomicU64,
     pub(super) deferred_timer_running: AtomicBool,
     pub(super) deferred_timer_notify: Arc<Notify>,
+    pub(super) runtime_handle: std::sync::OnceLock<tokio::runtime::Handle>,
     pub(super) close_registry: Mutex<CloseRegistry>,
     pub(super) watch_registry: Mutex<WatchRegistry>,
     pub(super) observer_registry: Mutex<ObserverRegistry>,
@@ -700,6 +693,7 @@ impl SessionShared {
             deferred_earliest_ms: AtomicU64::new(u64::MAX),
             deferred_timer_running: AtomicBool::new(false),
             deferred_timer_notify: Arc::new(Notify::new()),
+            runtime_handle: std::sync::OnceLock::new(),
             close_registry: Mutex::new(CloseRegistry::new()),
             watch_registry: Mutex::new(WatchRegistry::new()),
             observer_registry: Mutex::new(ObserverRegistry::new()),

@@ -250,3 +250,196 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn apply_delete_array_bounds_and_path_helpers_work() {
+    let base = json!({ "arr": [10, 20, 30] });
+    let idx_ok = NonEmptyPath::try_from_segments(vec![
+        Segment::key("arr").expect("safe key"),
+        Segment::Index(1),
+    ])
+    .expect("non-empty path");
+    let deleted =
+        apply_immutable(Some(&base), &[Op::Delete { path: idx_ok }]).expect("delete index 1");
+    assert_eq!(deleted, json!({ "arr": [10, 30] }));
+
+    let idx_oob = NonEmptyPath::try_from_segments(vec![
+        Segment::key("arr").expect("safe key"),
+        Segment::Index(3),
+    ])
+    .expect("non-empty path");
+    let err = apply_immutable(Some(&base), &[Op::Delete { path: idx_oob }])
+        .expect_err("index == len must fail");
+    assert!(matches!(
+        err,
+        DeltaError::IndexOutOfBounds { index: 3, len: 3 }
+    ));
+
+    let pk = PathKey::try_new("alpha").expect("safe key");
+    assert_eq!(pk.as_ref(), "alpha");
+    let empty_path = Path::root();
+    assert!(empty_path.is_empty());
+    assert_eq!(empty_path.len(), 0);
+    let one_path = Path::from_segments(vec![Segment::Key(pk)]);
+    assert!(!one_path.is_empty());
+    assert_eq!(one_path.len(), 1);
+
+    let empty_perm = pcode_delta::Permutation::try_new(vec![]).expect("empty perm");
+    assert!(empty_perm.is_empty());
+    let non_empty_perm = pcode_delta::Permutation::try_new(vec![1, 0]).expect("valid perm");
+    assert!(!non_empty_perm.is_empty());
+
+    let tracker = pcode_delta::Tracker::new(json!({ "a": 1 }));
+    let mut change = tracker.begin_change();
+    if let Some(obj) = change.state_mut().as_object_mut() {
+        obj.insert("b".to_owned(), json!(2));
+    }
+    let (val, ops) = change.prepare().into_value_and_ops();
+    assert_eq!(val, json!({ "a": 1, "b": 2 }));
+    assert_ne!(ops, []);
+}
+
+#[test]
+fn pending_ops_append_text_folding_and_primitive_set_coalescing_hold() {
+    let p_a = key_path(&["a"]);
+    let p_b = key_path(&["b"]);
+
+    let mut pending = pcode_delta::PendingOps::new();
+    pending.push_append_text(&p_a, "he");
+    pending.push_append_text(&p_a, "llo");
+    assert_eq!(
+        pending.take(),
+        pcode_delta::PendingTake::Ops(vec![Op::AppendString {
+            path: p_a.clone(),
+            text: "hello".to_owned(),
+        }])
+    );
+
+    let mut pending = pcode_delta::PendingOps::new();
+    pending.push_append_text(&p_a, "x");
+    pending.push_append_text(&p_b, "y");
+    pending.push_append_text(&p_b, "z");
+    assert_eq!(
+        pending.take(),
+        pcode_delta::PendingTake::Ops(vec![
+            Op::AppendString {
+                path: p_a.clone(),
+                text: "x".to_owned(),
+            },
+            Op::AppendString {
+                path: p_b.clone(),
+                text: "yz".to_owned(),
+            },
+        ])
+    );
+
+    let mut pending = pcode_delta::PendingOps::new();
+    pending.push(&[Op::Set {
+        path: p_a.clone(),
+        value: json!("s"),
+    }]);
+    pending.push_append_text(&p_a, "1");
+    pending.push_append_text(&p_a, "2");
+    assert_eq!(
+        pending.take(),
+        pcode_delta::PendingTake::Ops(vec![Op::Set {
+            path: p_a.clone(),
+            value: json!("s12"),
+        }])
+    );
+
+    let mut pending = pcode_delta::PendingOps::new();
+    pending.push(&[Op::Set {
+        path: p_a.clone(),
+        value: json!({ "k": 1 }),
+    }]);
+    pending.push(&[Op::Set {
+        path: p_a.clone(),
+        value: json!({ "k": 2 }),
+    }]);
+    let taken = pending.take();
+    assert!(matches!(taken, pcode_delta::PendingTake::Ops(ref ops) if ops.len() == 2));
+
+    let mut pending = pcode_delta::PendingOps::new();
+    pending.push(&[Op::Set {
+        path: p_a.clone(),
+        value: json!(1),
+    }]);
+    for i in 0..=pcode_delta::MAX_PENDING_OPS {
+        let key = format!("k{i}");
+        let p = key_path(&[&key]);
+        pending.push_append_text(&p, "v");
+    }
+    assert_eq!(pending.take(), pcode_delta::PendingTake::Replace);
+}
+
+#[test]
+fn wire_op_parses_all_arities_and_op_rejects_trailing_elements() {
+    let cases = vec![
+        (
+            json!(["set", 42]),
+            WireOp::Set {
+                path: None,
+                value: json!(42),
+            },
+        ),
+        (json!(["delete"]), WireOp::Delete { path: None }),
+        (
+            json!(["append", ["a"], "hi"]),
+            WireOp::AppendString {
+                path: Some(pcode_delta::PathRef::Inline(Path::from_segments(vec![
+                    Segment::key("a").expect("safe key"),
+                ]))),
+                text: "hi".to_owned(),
+            },
+        ),
+        (
+            json!(["truncate", 2]),
+            WireOp::TruncateString {
+                path: None,
+                count: 2,
+            },
+        ),
+        (
+            json!(["truncate", ["a"], 3]),
+            WireOp::TruncateString {
+                path: Some(pcode_delta::PathRef::Inline(Path::from_segments(vec![
+                    Segment::key("a").expect("safe key"),
+                ]))),
+                count: 3,
+            },
+        ),
+        (
+            json!(["splice", 0, 1, [9]]),
+            WireOp::SpliceArray {
+                path: None,
+                index: 0,
+                remove: 1,
+                items: vec![json!(9)],
+            },
+        ),
+        (
+            json!(["permute", [1, 0]]),
+            WireOp::PermuteArray {
+                path: None,
+                permutation: pcode_delta::Permutation::try_new(vec![1, 0]).expect("perm"),
+            },
+        ),
+        (
+            json!(["permute", ["a"], [0, 1]]),
+            WireOp::PermuteArray {
+                path: Some(pcode_delta::PathRef::Inline(Path::from_segments(vec![
+                    Segment::key("a").expect("safe key"),
+                ]))),
+                permutation: pcode_delta::Permutation::try_new(vec![0, 1]).expect("perm"),
+            },
+        ),
+    ];
+    for (raw, expected) in cases {
+        let parsed: WireOp = serde_json::from_value(raw).expect("parse wire op");
+        assert_eq!(parsed, expected);
+    }
+
+    let trailing_op = json!(["set", ["a"], 1, "extra"]);
+    assert!(serde_json::from_value::<Op>(trailing_op).is_err());
+}

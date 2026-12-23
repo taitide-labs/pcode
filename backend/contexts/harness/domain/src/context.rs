@@ -227,8 +227,7 @@ fn contribution_bounds(
     entry_id: EntryId,
 ) -> (usize, usize) {
     let mut start = idx;
-    while start > 0 {
-        let prev_idx = start.saturating_sub(1);
+    while let Some(prev_idx) = start.checked_sub(1) {
         if messages
             .get(prev_idx)
             .is_some_and(|m| m.entry_id == entry_id)

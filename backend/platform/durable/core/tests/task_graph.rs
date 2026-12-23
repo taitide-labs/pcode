@@ -397,3 +397,456 @@ fn detect_wait_cycle_handles_20000_deep_ownership_chain_without_stack_overflow()
         None
     );
 }
+
+fn build_fail_fast_fixture() -> (
+    pcode_durable_core::ActiveTaskGraph,
+    ConversationRecord,
+    TaskRecord,
+) {
+    use pcode_durable_core::{ActiveTaskGraph, EntryId};
+
+    let conv1 = ConversationRecord {
+        id: cid(1),
+        parent: None,
+        owner: None,
+    };
+    let conv2 = ConversationRecord {
+        id: cid(2),
+        parent: Some(pcode_durable_core::ConversationParent {
+            conversation_id: cid(1),
+            at: EntryId::from(std::num::NonZeroU64::MIN),
+        }),
+        owner: Some(ConversationOwner {
+            conversation_id: cid(1),
+            task_id: tid(10),
+        }),
+    };
+    let failed_term = mk_task(
+        11,
+        1,
+        Some(10),
+        ORDINARY,
+        &terminal_env(TaskOutcome::Failed {
+            error: TaskOutcomeError {
+                message: "boom".to_owned(),
+                detail: None,
+            },
+            result: None,
+        }),
+    );
+    let sibling_live = mk_task(12, 1, Some(10), ORDINARY, &pending_env());
+    let waiter_env = TaskEnvelopeData {
+        state: TaskEnvelopeState::Waiting {
+            checkpoint: json!({}),
+            on: vec![tid(11), tid(12)],
+            policy: JoinPolicy::FailFast,
+        },
+        memos: BTreeMap::new(),
+        abort_reason: None,
+        abandon_on_restart: false,
+    };
+    let waiter = mk_task(10, 1, None, ORDINARY, &waiter_env);
+    let bg_child = mk_task(13, 1, Some(10), BACKGROUND, &pending_env());
+    let conv2_child = mk_task(14, 2, None, ORDINARY, &pending_env());
+    let graph = ActiveTaskGraph::from_records(
+        vec![
+            failed_term,
+            sibling_live,
+            waiter.clone(),
+            bg_child,
+            conv2_child,
+        ],
+        vec![conv1, conv2.clone()],
+    );
+    (graph, conv2, waiter)
+}
+
+#[test]
+fn active_task_graph_fail_fast_drain_and_invariants_hold() {
+    let (mut graph, conv2, mut waiter_completing) = build_fail_fast_fixture();
+    assert!(!graph.is_empty());
+    assert_eq!(graph.active_len(), 4);
+    assert!(graph.get_task(tid(10)).is_some());
+    assert!(graph.get_task(tid(11)).is_none());
+    assert_eq!(graph.get_conversation(cid(2)), Some(&conv2));
+    assert_eq!(graph.active_tasks().len(), 4);
+    assert_eq!(graph.conversations().len(), 2);
+    assert_eq!(graph.live_owned_count(tid(10)), 2);
+    assert!(graph.check_invariants());
+    graph.debug_assert_invariants();
+
+    assert_eq!(graph.derive_fail_fast_marks(), vec![tid(12)]);
+    assert!(graph.needs_reconcile());
+    assert_eq!(
+        graph.evaluate_wait_wakeup(&[tid(11), tid(12)], JoinPolicy::AllSettled),
+        None
+    );
+    assert_eq!(
+        graph.evaluate_wait_wakeup(&[tid(11), tid(12)], JoinPolicy::Any),
+        Some(WakeReason::Tasks {
+            ended: vec![tid(11)],
+        })
+    );
+    assert_eq!(
+        graph.evaluate_wait_wakeup(&[], JoinPolicy::Any),
+        Some(WakeReason::Tasks { ended: Vec::new() })
+    );
+
+    let done_12 = mk_task(
+        12,
+        1,
+        Some(10),
+        ORDINARY,
+        &terminal_env(TaskOutcome::Completed { result: json!(1) }),
+    );
+    graph.upsert_task(done_12);
+    assert_eq!(graph.live_owned_count(tid(10)), 1);
+    assert_eq!(
+        graph.evaluate_wait_wakeup(&[tid(11), tid(12)], JoinPolicy::FailFast),
+        Some(WakeReason::Tasks {
+            ended: vec![tid(11), tid(12)],
+        })
+    );
+
+    TaskEnvelopeData {
+        state: TaskEnvelopeState::Completing {
+            outcome: TaskOutcome::Completed { result: json!(0) },
+        },
+        memos: BTreeMap::new(),
+        abort_reason: None,
+        abandon_on_restart: false,
+    }
+    .write_into(&mut waiter_completing)
+    .expect("write completing");
+    graph.upsert_task(waiter_completing);
+    assert_eq!(graph.drainable_completing_tasks(), []);
+
+    let done_14 = mk_task(
+        14,
+        2,
+        None,
+        ORDINARY,
+        &terminal_env(TaskOutcome::Completed { result: json!(2) }),
+    );
+    graph.upsert_task(done_14);
+    assert_eq!(graph.live_owned_count(tid(10)), 0);
+    assert_eq!(graph.drainable_completing_tasks(), vec![tid(10)]);
+    assert!(graph.needs_reconcile());
+    assert!(graph.compute_wake(&BTreeSet::new(), 1_000, false).active);
+}
+
+#[test]
+fn active_task_graph_wake_and_prefix_durability_cover_boundaries() {
+    use pcode_durable_core::{ActiveTaskGraph, PrefixCommitOutcome, PrefixDurabilityState};
+
+    let conv1 = ConversationRecord {
+        id: cid(1),
+        parent: None,
+        owner: None,
+    };
+    let mut clean_graph = ActiveTaskGraph::default();
+    clean_graph.upsert_conversation(conv1.clone());
+    assert!(clean_graph.is_empty());
+    assert!(!clean_graph.needs_reconcile());
+    let mut aborted_rec = mk_task(20, 1, None, ORDINARY, &pending_env());
+    aborted_rec.abort_requested = true;
+    clean_graph.upsert_task(aborted_rec);
+    assert!(
+        clean_graph
+            .compute_wake(&BTreeSet::new(), 1_000, false)
+            .active
+    );
+    let mut blocked = BTreeSet::new();
+    blocked.insert(tid(20));
+    assert!(!clean_graph.compute_wake(&blocked, 1_000, false).active);
+
+    let mut waiting_graph = ActiveTaskGraph::default();
+    waiting_graph.upsert_conversation(conv1);
+    let w_done_env = TaskEnvelopeData {
+        state: TaskEnvelopeState::Waiting {
+            checkpoint: json!({}),
+            on: vec![tid(99)],
+            policy: JoinPolicy::AllSettled,
+        },
+        memos: BTreeMap::new(),
+        abort_reason: None,
+        abandon_on_restart: false,
+    };
+    waiting_graph.upsert_task(mk_task(21, 1, None, ORDINARY, &w_done_env));
+    assert!(
+        waiting_graph
+            .compute_wake(&BTreeSet::new(), 1_000, false)
+            .active
+    );
+
+    let mut prefix = PrefixDurabilityState::default();
+    assert_eq!(
+        prefix.apply_group(&[true, true]),
+        PrefixCommitOutcome::AllStored { stored: 2 }
+    );
+    assert_eq!(
+        prefix.apply_group(&[true, false, true]),
+        PrefixCommitOutcome::PrefixStoredAndPoisoned {
+            stored: 1,
+            refused_at: 1,
+        }
+    );
+    assert_eq!(
+        prefix.apply_group(&[true]),
+        PrefixCommitOutcome::PrefixStoredAndPoisoned {
+            stored: 0,
+            refused_at: 0,
+        }
+    );
+}
+
+#[test]
+fn durable_core_doc_policies_entries_and_envelope_states_hold() {
+    use pcode_durable_core::{
+        ConversationDocPolicy, DocumentContent, DocumentScope, EntryId, EntryRecord,
+        LatestForkPolicy, RewindableForkPolicy, visible_entries,
+    };
+
+    assert!(
+        ConversationDocPolicy::Latest {
+            fork: LatestForkPolicy::Initial,
+        }
+        .allows_deferred()
+    );
+    assert!(
+        !ConversationDocPolicy::Latest {
+            fork: LatestForkPolicy::Current,
+        }
+        .allows_deferred()
+    );
+    assert!(
+        !ConversationDocPolicy::Rewindable {
+            fork: RewindableForkPolicy::AsOf,
+        }
+        .allows_deferred()
+    );
+    assert!(
+        ConversationDocPolicy::Rewindable {
+            fork: RewindableForkPolicy::AsOf,
+        }
+        .is_rewindable()
+    );
+    assert!(
+        !ConversationDocPolicy::Latest {
+            fork: LatestForkPolicy::Initial,
+        }
+        .is_rewindable()
+    );
+    assert!(!DocumentScope::Session.allows_deferred());
+    assert!(!DocumentScope::Task { task_id: tid(1) }.allows_deferred());
+    assert!(
+        DocumentScope::Conversation {
+            conversation_id: cid(1),
+            policy: ConversationDocPolicy::Latest {
+                fork: LatestForkPolicy::Initial,
+            },
+        }
+        .allows_deferred()
+    );
+    assert_eq!(
+        DocumentContent::Base {
+            version: 7,
+            value: pcode_delta::JsonObject::new(),
+        }
+        .version(),
+        7
+    );
+    assert_eq!(
+        DocumentContent::Delta {
+            version: 9,
+            ops: Vec::new(),
+        }
+        .version(),
+        9
+    );
+
+    let conv1 = ConversationRecord {
+        id: cid(1),
+        parent: None,
+        owner: None,
+    };
+    let conv2 = ConversationRecord {
+        id: cid(2),
+        parent: Some(pcode_durable_core::ConversationParent {
+            conversation_id: cid(1),
+            at: EntryId::new(2).expect("eid"),
+        }),
+        owner: None,
+    };
+    let mk_entry = |id: u64, c: u64| EntryRecord {
+        id: EntryId::new(id).expect("eid"),
+        conversation_id: cid(c),
+        kind: "k".to_owned(),
+        model: None,
+        data: None,
+        head: None,
+        edits: Vec::new(),
+        by_task_id: None,
+    };
+    let entries = vec![
+        mk_entry(1, 1),
+        mk_entry(2, 1),
+        mk_entry(3, 1),
+        mk_entry(4, 2),
+    ];
+    let vis = visible_entries(cid(2), &[conv1, conv2], &entries);
+    let vis_ids: Vec<u64> = vis.iter().map(|e| e.id.get()).collect();
+    assert_eq!(vis_ids, vec![1, 2, 4]);
+}
+
+#[test]
+fn task_envelope_state_accessors_and_eq_ignoring_wake_hold() {
+    let s_pending = TaskEnvelopeState::Pending {
+        checkpoint: json!({"k": 1}),
+        wake: Some(WakeReason::Time),
+    };
+    let s_pending_other_wake = TaskEnvelopeState::Pending {
+        checkpoint: json!({"k": 1}),
+        wake: None,
+    };
+    let s_running = TaskEnvelopeState::Running {
+        checkpoint: json!({"k": 1}),
+        wake: Some(WakeReason::Expired),
+    };
+    let s_waiting_a = TaskEnvelopeState::Waiting {
+        checkpoint: json!({"k": 1}),
+        on: vec![tid(1)],
+        policy: JoinPolicy::Any,
+    };
+    let s_waiting_b = TaskEnvelopeState::Waiting {
+        checkpoint: json!({"k": 1}),
+        on: vec![tid(2)],
+        policy: JoinPolicy::Any,
+    };
+    let s_sleep_a = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"k": 1}),
+        until: Some(10),
+        signals: Vec::new(),
+    };
+    let s_sleep_b = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"k": 1}),
+        until: Some(20),
+        signals: Vec::new(),
+    };
+    let s_comp_a = TaskEnvelopeState::Completing {
+        outcome: TaskOutcome::Completed { result: json!(1) },
+    };
+    let s_comp_b = TaskEnvelopeState::Completing {
+        outcome: TaskOutcome::Completed { result: json!(2) },
+    };
+    assert_eq!(s_pending.checkpoint(), Some(&json!({"k": 1})));
+    assert_eq!(s_pending.wake(), Some(&WakeReason::Time));
+    assert_eq!(s_running.wake(), Some(&WakeReason::Expired));
+    assert!(s_pending.eq_ignoring_wake(&s_pending_other_wake));
+    assert!(!s_pending.eq_ignoring_wake(&s_running));
+    assert!(s_waiting_a.eq_ignoring_wake(&s_waiting_a));
+    assert!(!s_waiting_a.eq_ignoring_wake(&s_waiting_b));
+    assert!(s_sleep_a.eq_ignoring_wake(&s_sleep_a));
+    assert!(!s_sleep_a.eq_ignoring_wake(&s_sleep_b));
+    assert!(s_comp_a.eq_ignoring_wake(&s_comp_a));
+    assert!(!s_comp_a.eq_ignoring_wake(&s_comp_b));
+}
+
+#[test]
+fn legacy_compute_wake_and_transitive_owned_work_hold() {
+    let conv1 = ConversationRecord {
+        id: cid(1),
+        parent: None,
+        owner: None,
+    };
+    assert!(
+        compute_wake(
+            &[mk_task(30, 1, None, ORDINARY, &pending_env())],
+            std::slice::from_ref(&conv1),
+            &BTreeSet::new(),
+            1_000,
+            false,
+        )
+        .active
+    );
+
+    let t_done = mk_task(
+        31,
+        1,
+        None,
+        ORDINARY,
+        &terminal_env(TaskOutcome::Completed { result: json!(1) }),
+    );
+    let t_live = mk_task(32, 1, None, ORDINARY, &pending_env());
+    let wait_any_env = TaskEnvelopeData {
+        state: TaskEnvelopeState::Waiting {
+            checkpoint: json!({}),
+            on: vec![tid(31), tid(32)],
+            policy: JoinPolicy::Any,
+        },
+        memos: BTreeMap::new(),
+        abort_reason: None,
+        abandon_on_restart: false,
+    };
+    let wait_all_env = TaskEnvelopeData {
+        state: TaskEnvelopeState::Waiting {
+            checkpoint: json!({}),
+            on: vec![tid(31), tid(32)],
+            policy: JoinPolicy::AllSettled,
+        },
+        memos: BTreeMap::new(),
+        abort_reason: None,
+        abandon_on_restart: false,
+    };
+    let mut blk = BTreeSet::new();
+    blk.insert(tid(32));
+    assert!(
+        compute_wake(
+            &[
+                t_done.clone(),
+                t_live.clone(),
+                mk_task(33, 1, None, ORDINARY, &wait_any_env),
+            ],
+            std::slice::from_ref(&conv1),
+            &blk,
+            1_000,
+            false,
+        )
+        .active
+    );
+    assert!(
+        !compute_wake(
+            &[
+                t_done,
+                t_live,
+                mk_task(34, 1, None, ORDINARY, &wait_all_env)
+            ],
+            std::slice::from_ref(&conv1),
+            &blk,
+            1_000,
+            false,
+        )
+        .active
+    );
+
+    let parent_term = mk_task(
+        40,
+        1,
+        None,
+        ORDINARY,
+        &terminal_env(TaskOutcome::Completed { result: json!(0) }),
+    );
+    let mid_term = mk_task(
+        41,
+        1,
+        Some(40),
+        ORDINARY,
+        &terminal_env(TaskOutcome::Completed { result: json!(0) }),
+    );
+    let leaf_live = mk_task(42, 1, Some(41), ORDINARY, &pending_env());
+    assert!(has_live_ordinary_owned_work(
+        tid(40),
+        &[parent_term, mid_term, leaf_live],
+        &[conv1],
+    ));
+}

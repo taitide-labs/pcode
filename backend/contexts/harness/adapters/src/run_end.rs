@@ -139,34 +139,27 @@ impl RunEndDispatcher {
         let reporter = self.inner.reporter.clone();
         let inner_ref = Arc::clone(&self.inner);
 
-        let (dispatch_id, handle_opt) = {
-            let Ok(mut state) = self.inner.state.lock() else {
-                return;
-            };
-            let id = state.next_id;
-            state.next_id = state.next_id.saturating_add(1);
-            let rt = state
-                .runtime_handle
-                .clone()
-                .or_else(|| tokio::runtime::Handle::try_current().ok());
-            (id, rt)
-        };
-
-        let Some(rt) = handle_opt else {
+        let Ok(mut state) = self.inner.state.lock() else {
             return;
         };
+        let Some(rt) = state
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        let dispatch_id = state.next_id;
+        state.next_id = state.next_id.saturating_add(1);
 
         let inner_for_task = Arc::clone(&inner_ref);
         let join = rt.spawn(async move {
             run_on_run_end_hooks(&hooks, &end, &*ctx, &reporter).await;
-            if let Ok(mut state) = inner_for_task.state.lock() {
-                let _removed = state.in_flight.remove(&dispatch_id);
+            if let Ok(mut guard) = inner_for_task.state.lock() {
+                let _removed = guard.in_flight.remove(&dispatch_id);
             }
         });
-
-        if let Ok(mut state) = self.inner.state.lock() {
-            state.in_flight.insert(dispatch_id, (conversation_id, join));
-        }
+        state.in_flight.insert(dispatch_id, (conversation_id, join));
     }
 
     pub(crate) fn stage_for_publish(

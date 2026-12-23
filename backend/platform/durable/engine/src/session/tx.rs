@@ -689,42 +689,48 @@ impl WriteTx<'_> {
     }
 
     fn collect_parent_docs_current(&self, parent_id: ConversationId) -> Vec<StoredDocument> {
-        if let Some(prefetched) = self.prefetched.fork_current_docs.get(&parent_id) {
-            return prefetched.clone();
-        }
         let target_scope = DocumentScopeKey::Conversation(parent_id);
-        let mut by_id: BTreeMap<DocumentId, HotDoc> = BTreeMap::new();
+        let mut by_id: BTreeMap<DocumentId, StoredDocument> = BTreeMap::new();
+        if let Some(prefetched) = self.prefetched.fork_current_docs.get(&parent_id) {
+            for doc in prefetched {
+                by_id.insert(doc.record.id, doc.clone());
+            }
+        }
         for (id, hot) in &self.ws.hot_docs {
             if hot.address.scope == target_scope {
-                let mut cloned = hot.clone();
-                if let Some(def) = self.ws.deferred.get(id) {
-                    cloned.version = def.version;
-                    cloned.value = Arc::clone(&def.current_value);
+                if hot.retired {
+                    let _removed = by_id.remove(id);
+                } else {
+                    let mut stored = hot.to_stored();
+                    if let Some(def) = self.ws.deferred.get(id) {
+                        stored.version = def.version;
+                        stored.value.clone_from(&def.current_value);
+                    }
+                    by_id.insert(*id, stored);
                 }
-                by_id.insert(*id, cloned);
             }
         }
         for (id, staged) in &self.staged_docs {
             if staged.address.scope == target_scope {
-                by_id.insert(*id, staged.clone());
+                if staged.retired {
+                    let _removed = by_id.remove(id);
+                } else {
+                    by_id.insert(*id, staged.to_stored());
+                }
             }
         }
-        by_id
-            .into_values()
-            .filter(|hot| !hot.retired)
-            .map(|hot| hot.to_stored())
-            .collect()
+        by_id.into_values().collect()
     }
 
     fn collect_parent_docs_as_of(
         &self,
         parent_id: ConversationId,
         as_of_point: DocumentPoint,
-    ) -> Vec<StoredDocument> {
+    ) -> Vec<(StoredDocument, bool)> {
         if let DocumentPoint::At(seq) = as_of_point
             && let Some(prefetched) = self.prefetched.fork_as_of_docs.get(&(parent_id, seq))
         {
-            return prefetched.clone();
+            return prefetched.iter().cloned().map(|doc| (doc, true)).collect();
         }
         let target_scope = DocumentScopeKey::Conversation(parent_id);
         let mut by_id: BTreeMap<DocumentId, HotDoc> = BTreeMap::new();
@@ -745,7 +751,13 @@ impl WriteTx<'_> {
                 stored.version = ver;
                 stored.value.clone_from(&val);
                 stored.deltas_since_base = 0;
-                out.push(stored);
+                out.push((stored, true));
+            } else if let DocumentPoint::At(seq) = as_of_point
+                && !hot.rewind_history_complete
+                && hot.created_at.is_none_or(|c| c <= seq)
+                && hot.retired_at.is_none_or(|r| seq < r)
+            {
+                out.push((hot.to_stored(), false));
             }
         }
         out
@@ -760,14 +772,14 @@ impl WriteTx<'_> {
         let current_docs = self.collect_parent_docs_current(parent_id);
         for doc in current_docs {
             if doc_should_copy_on_fork(&doc.record.scope) == Some(false) {
-                self.stage_doc_copy(&doc, child_id, DocumentPoint::Current)?;
+                self.stage_doc_copy(&doc, child_id, DocumentPoint::Current, true)?;
             }
         }
 
         let as_of_docs = self.collect_parent_docs_as_of(parent_id, as_of_point);
-        for doc in as_of_docs {
+        for (doc, cache_value_known) in as_of_docs {
             if doc_should_copy_on_fork(&doc.record.scope) == Some(true) {
-                self.stage_doc_copy(&doc, child_id, as_of_point)?;
+                self.stage_doc_copy(&doc, child_id, as_of_point, cache_value_known)?;
             }
         }
         Ok(())
@@ -778,6 +790,7 @@ impl WriteTx<'_> {
         source: &StoredDocument,
         child_id: ConversationId,
         at: DocumentPoint,
+        cache_value_known: bool,
     ) -> Result<(), SessionError> {
         let DocumentScope::Conversation { policy, .. } = source.record.scope else {
             return Ok(());
@@ -805,22 +818,30 @@ impl WriteTx<'_> {
             }));
         }
         self.copied_sources.insert(source.record.id);
-        let value_arc = Arc::new(source.value.clone());
-        let cached = HotDoc {
-            id: new_id,
-            address: addr,
-            scope: new_scope,
-            version: source.version,
-            value: value_arc,
-            deltas_since_base: 0,
-            next_rev_idx: Some(1),
-            created_at: None,
-            retired_at: None,
-            retired: false,
-            last_accessed_ms: self.now_ms,
-            rewind_history: Vec::new(),
+        self.touched_deferred_ids.insert(source.record.id);
+        self.touched_deferred_addrs.insert(source.record.address());
+        let cache_insert = if cache_value_known {
+            let value_arc = Arc::new(source.value.clone());
+            let cached = HotDoc {
+                id: new_id,
+                address: addr,
+                scope: new_scope,
+                version: source.version,
+                value: value_arc,
+                deltas_since_base: 0,
+                next_rev_idx: Some(1),
+                created_at: None,
+                retired_at: None,
+                retired: false,
+                last_accessed_ms: self.now_ms,
+                rewind_history: Vec::new(),
+                rewind_history_complete: true,
+            };
+            self.staged_docs.insert(new_id, cached.clone());
+            Some((new_id, cached))
+        } else {
+            None
         };
-        self.staged_docs.insert(new_id, cached.clone());
         self.created_docs.insert(new_id);
         self.actions.push(StagedAction::Direct {
             write: Box::new(StorageWrite::DocumentCopy {
@@ -828,7 +849,7 @@ impl WriteTx<'_> {
                 source_id: source.record.id,
                 at,
             }),
-            cache_insert: Some((new_id, cached)),
+            cache_insert,
             watch_update: None,
         });
         Ok(())
@@ -1267,6 +1288,7 @@ impl WriteTx<'_> {
             retired: false,
             last_accessed_ms: self.now_ms,
             rewind_history: Vec::new(),
+            rewind_history_complete: true,
         };
         self.staged_docs.insert(id, cached.clone());
         self.created_docs.insert(id);

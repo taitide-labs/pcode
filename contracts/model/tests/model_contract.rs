@@ -428,3 +428,192 @@ async fn model_router_supports_dynamic_register_override_streaming_and_on_payloa
         Err(ModelProviderError::ProviderNotFound { .. })
     ));
 }
+
+struct EmptyTextProvider(ModelInfo);
+
+impl ModelProvider for EmptyTextProvider {
+    fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+        (model_id == self.0.model_id).then(|| self.0.clone())
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _options: &'a ModelCallOptions,
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
+        Box::pin(async move {
+            Ok(ModelResponse {
+                message: AssistantMessage {
+                    model: self.0.model_id.clone(),
+                    content: vec![AssistantContentBlock::text("")],
+                    stop_reason: AssistantStopReason::Stop,
+                    ..AssistantMessage::default()
+                },
+            })
+        })
+    }
+}
+
+#[test]
+fn model_helpers_stop_reasons_and_blocks_are_exact() {
+    let reasons = [
+        ("pending", AssistantStopReason::Pending),
+        ("stop", AssistantStopReason::Stop),
+        ("toolUse", AssistantStopReason::ToolUse),
+        ("length", AssistantStopReason::Length),
+        ("aborted", AssistantStopReason::Aborted),
+        ("error", AssistantStopReason::Error),
+        ("deferred", AssistantStopReason::Deferred),
+    ];
+    for (raw, variant) in reasons {
+        assert_eq!(AssistantStopReason::parse(raw), Some(variant));
+        assert_eq!(variant.as_str(), raw);
+    }
+    assert_eq!(AssistantStopReason::parse("unknown"), None);
+
+    assert_eq!(UserContentBlock::text("hello").as_text(), Some("hello"));
+    assert_eq!(UserContentBlock::image("aa", "image/png").as_text(), None);
+    assert_eq!(
+        pcode_model::UserMessage::text("user body").text_content(),
+        "user body"
+    );
+
+    let mut args = JsonObject::new();
+    args.insert("x".to_owned(), json!(1));
+    let call_block = AssistantContentBlock::tool_call("c1", "tool_a", args);
+    assert_eq!(call_block.as_tool_call().map(|c| c.id.as_str()), Some("c1"));
+    assert!(AssistantContentBlock::text("t").as_tool_call().is_none());
+
+    let amsg_with_call = AssistantMessage {
+        model: "m".to_owned(),
+        content: vec![AssistantContentBlock::text("hi"), call_block],
+        stop_reason: AssistantStopReason::ToolUse,
+        ..AssistantMessage::default()
+    };
+    assert!(amsg_with_call.has_tool_calls());
+    assert_eq!(amsg_with_call.tool_calls().count(), 1);
+
+    let amsg_no_call = AssistantMessage {
+        model: "m".to_owned(),
+        content: vec![AssistantContentBlock::text("hi")],
+        stop_reason: AssistantStopReason::Stop,
+        ..AssistantMessage::default()
+    };
+    assert!(!amsg_no_call.has_tool_calls());
+    assert_eq!(amsg_no_call.tool_calls().count(), 0);
+
+    assert_eq!(ToolResultContentBlock::text("ok").as_text(), Some("ok"));
+    assert_eq!(
+        ToolResultContentBlock::image("bb", "image/png").as_text(),
+        None
+    );
+    assert_eq!(
+        ToolResultMessage::text("c1", "tool_a", "output", false).text_content(),
+        "output"
+    );
+
+    let sys = ModelMessage::system_text("sys prompt");
+    assert!(sys.is_system());
+    assert!(!sys.is_pending_prompt());
+    assert_eq!(
+        sys,
+        ModelMessage::System(SystemMessage {
+            content: "sys prompt".to_owned(),
+            sections: Vec::new(),
+            tools_added: Vec::new(),
+            tools_removed: Vec::new(),
+        })
+    );
+    let user_m = ModelMessage::user_text("q");
+    assert!(user_m.is_pending_prompt());
+    assert!(!user_m.is_system());
+    assert!(!ModelMessage::assistant(amsg_no_call).is_pending_prompt());
+}
+
+#[tokio::test]
+async fn model_parsed_pico_usd_and_router_edge_cases_are_exact() {
+    let raw_asst_empty_model = json!({
+        "role": "assistant",
+        "model": "",
+        "stopReason": "stop",
+        "content": [{"type": "toolCall", "id": "id1", "name": "n1"}]
+    });
+    assert!(ParsedMessage::parse(&raw_asst_empty_model).is_excluded_assistant());
+    let raw_asst_non_tool = json!({
+        "role": "assistant",
+        "model": "claude",
+        "stopReason": "stop",
+        "content": [{"type": "text", "text": "hello"}]
+    });
+    assert!(!ParsedMessage::parse(&raw_asst_non_tool).is_excluded_assistant());
+    if let ParsedMessage::Assistant { tool_calls, .. } = ParsedMessage::parse(&raw_asst_non_tool) {
+        assert_eq!(tool_calls, []);
+    } else {
+        panic!("expected assistant");
+    }
+
+    let mref = ModelRef::parse("openai/gpt-5").expect("valid ref");
+    assert_eq!(mref.qualified_name(), "openai/gpt-5");
+
+    assert_eq!(PicoUsd::from_usd_f64(f64::NAN), None);
+    assert_eq!(PicoUsd::from_usd_f64(-1.0), None);
+    assert_eq!(PicoUsd::from_usd_f64(f64::INFINITY), None);
+    assert_eq!(PicoUsd::from_usd_f64(1e20), None);
+    assert_eq!(
+        PicoUsd::from_usd_f64(1.5),
+        Some(PicoUsd::from_pico(1_500_000_000_000))
+    );
+    let a = PicoUsd::from_pico(10);
+    let b = PicoUsd::from_pico(25);
+    assert_eq!(a.checked_add(b), Some(PicoUsd::from_pico(35)));
+    assert_eq!(PicoUsd::from_pico(u64::MAX).checked_add(a), None);
+    assert_eq!(a + b, PicoUsd::from_pico(35));
+
+    let router = ModelRouter::new();
+    let info = stub_model_info();
+    let _prev = router
+        .register("anthropic", Arc::new(EmptyTextProvider(info.clone())))
+        .expect("register");
+    assert_eq!(
+        router.registered_providers().expect("providers"),
+        vec!["anthropic".to_owned()]
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev_sink = Arc::clone(&events);
+    let req = ModelRequest::new(
+        info.model_ref().expect("ref"),
+        vec![ModelMessage::user_text("q")],
+    );
+    let _resp = router
+        .complete_streaming(
+            &req,
+            &ModelCallOptions::default(),
+            Arc::new(move |ev| {
+                let ev_sink = Arc::clone(&ev_sink);
+                Box::pin(async move {
+                    if let Ok(mut g) = ev_sink.lock() {
+                        g.push(ev);
+                    }
+                })
+            }),
+        )
+        .await
+        .expect("stream empty text");
+    assert_eq!(events.lock().expect("lock").len(), 0);
+
+    let missing_handle = DeferredHandle {
+        provider: "missing".to_owned(),
+        model_id: "m".to_owned(),
+        api: String::new(),
+        id: "d1".to_owned(),
+        expires_at: None,
+        poll_after_ms: None,
+        data: None,
+    };
+    assert!(matches!(
+        router
+            .cancel_deferred(&missing_handle, &ModelCallOptions::default())
+            .await,
+        Err(ModelProviderError::ProviderNotFound { .. })
+    ));
+}

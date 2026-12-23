@@ -129,7 +129,7 @@ impl ContextCache {
     async fn cold_load_active(
         &self,
         cid: ConversationId,
-    ) -> Result<ContextWindowCache, SessionError> {
+    ) -> Result<(ContextWindowCache, Option<CommitObservation>), SessionError> {
         for _ in 0..=MAX_RELOAD_RETRIES {
             let mut temp_obs = if self.inner.session.is_read_only() {
                 None
@@ -144,11 +144,11 @@ impl ContextCache {
                 .as_mut()
                 .is_some_and(|obs| drain_temp_obs(obs, cid, &mut window));
             if !regressed {
-                return Ok(window);
+                return Ok((window, temp_obs));
             }
         }
         let entries = load_visible_entries(&self.inner.session, cid, None).await?;
-        Ok(ContextWindowCache::from_active_entries(entries))
+        Ok((ContextWindowCache::from_active_entries(entries), None))
     }
 
     fn try_cached_active(&self, cid: ConversationId) -> Option<(Vec<EntryRecord>, DerivedContext)> {
@@ -172,28 +172,49 @@ impl ContextCache {
             return Ok(hit);
         }
 
-        let window = self.cold_load_active(cid).await?;
-        if self.inner.session.is_read_only() {
+        for _ in 0..=MAX_RELOAD_RETRIES {
+            let (mut window, mut temp_obs) = self.cold_load_active(cid).await?;
+            if self.inner.session.is_read_only() {
+                let active = window.active_entries().to_vec();
+                let derived = window.derived().clone();
+                return Ok((active, derived));
+            }
+
+            if let Ok(mut guard) = self.inner.state.lock() {
+                drain_commits_locked(&mut guard);
+                if guard.commits.is_some() {
+                    if let Some(existing) = guard.by_conv.get(&cid) {
+                        return Ok((
+                            existing.active_entries().to_vec(),
+                            existing.derived().clone(),
+                        ));
+                    }
+                    let regressed = temp_obs
+                        .as_mut()
+                        .is_some_and(|obs| drain_temp_obs(obs, cid, &mut window));
+                    if regressed {
+                        continue;
+                    }
+                    if temp_obs.is_some() {
+                        let active = window.active_entries().to_vec();
+                        let derived = window.derived().clone();
+                        guard.by_conv.insert(cid, window);
+                        return Ok((active, derived));
+                    }
+                    let active = window.active_entries().to_vec();
+                    let derived = window.derived().clone();
+                    return Ok((active, derived));
+                }
+                let active = window.active_entries().to_vec();
+                let derived = window.derived().clone();
+                return Ok((active, derived));
+            }
             let active = window.active_entries().to_vec();
             let derived = window.derived().clone();
             return Ok((active, derived));
         }
 
-        if let Ok(mut guard) = self.inner.state.lock() {
-            if guard.commits.is_some() {
-                guard.by_conv.entry(cid).or_insert(window);
-                drain_commits_locked(&mut guard);
-                if let Some(updated) = guard.by_conv.get(&cid) {
-                    return Ok((updated.active_entries().to_vec(), updated.derived().clone()));
-                }
-            } else {
-                let active = window.active_entries().to_vec();
-                let derived = window.derived().clone();
-                return Ok((active, derived));
-            }
-        }
-
-        let fallback = self.cold_load_active(cid).await?;
+        let (fallback, _) = self.cold_load_active(cid).await?;
         Ok((
             fallback.active_entries().to_vec(),
             fallback.derived().clone(),

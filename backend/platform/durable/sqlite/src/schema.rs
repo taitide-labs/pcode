@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_conv_status ON tasks (conversation_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks (owner_task_id);
-CREATE INDEX IF NOT EXISTS idx_tasks_non_terminal ON tasks (status, id) WHERE status != 'terminal';
+CREATE INDEX IF NOT EXISTS idx_tasks_non_terminal ON tasks (id) WHERE status != 'terminal';
 
 CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY,
@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS documents (
     retired_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_documents_addr ON documents (kind, scope_key_json, doc_key);
+CREATE INDEX IF NOT EXISTS idx_documents_scope ON documents (scope_key_json, id);
 
 CREATE TABLE IF NOT EXISTS document_revisions (
     doc_id INTEGER NOT NULL,

@@ -90,59 +90,85 @@ impl Drop for DeferredTimerGuard {
     }
 }
 
-fn ensure_deferred_timer(inner: &Arc<SessionInner>) {
-    if !inner.shared.is_open() {
+fn ensure_deferred_timer_from_shared(
+    shared: &Arc<SessionShared>,
+    actor_weak: &mpsc::WeakSender<ActorMsg>,
+) {
+    if !shared.is_open() {
         return;
     }
-    if inner.shared.deferred_earliest_ms.load(Ordering::Acquire) == u64::MAX {
+    if shared.deferred_earliest_ms.load(Ordering::SeqCst) == u64::MAX {
         return;
     }
-    let spawned = inner
-        .shared
+    let spawned = shared
         .deferred_timer_running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok();
     if spawned {
-        let runner = Arc::clone(inner);
-        drop(tokio::spawn(async move {
-            run_deferred_timer(runner).await;
-        }));
+        let handle = shared
+            .runtime_handle
+            .get()
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(rt) = handle {
+            let shared_clone = Arc::clone(shared);
+            let weak_clone = actor_weak.clone();
+            drop(rt.spawn(async move {
+                run_deferred_timer(shared_clone, weak_clone).await;
+            }));
+        } else {
+            shared
+                .deferred_timer_running
+                .store(false, Ordering::Release);
+        }
     }
-    inner.shared.deferred_timer_notify.notify_one();
+    shared.deferred_timer_notify.notify_one();
 }
 
-async fn run_deferred_timer(inner: Arc<SessionInner>) {
-    let mut timer_guard = DeferredTimerGuard::new(Arc::clone(&inner.shared));
+fn ensure_deferred_timer(inner: &Arc<SessionInner>) {
+    ensure_deferred_timer_from_shared(&inner.shared, &inner.actor_tx.downgrade());
+}
+
+async fn run_deferred_timer(shared: Arc<SessionShared>, actor_weak: mpsc::WeakSender<ActorMsg>) {
+    let mut timer_guard = DeferredTimerGuard::new(Arc::clone(&shared));
     loop {
-        let notified = inner.shared.deferred_timer_notify.notified();
+        let notified = shared.deferred_timer_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let deadline_ms = inner.shared.deferred_earliest_ms.load(Ordering::Acquire);
-        if !inner.shared.is_open() || deadline_ms == u64::MAX {
-            inner
-                .shared
-                .deferred_timer_running
-                .store(false, Ordering::Release);
+        let deadline_ms = shared.deferred_earliest_ms.load(Ordering::SeqCst);
+        if !shared.is_open() || deadline_ms == u64::MAX {
+            shared.deferred_timer_running.store(false, Ordering::SeqCst);
+            if shared.is_open()
+                && shared.deferred_earliest_ms.load(Ordering::SeqCst) != u64::MAX
+                && shared
+                    .deferred_timer_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                continue;
+            }
             timer_guard.disarm();
             return;
         }
 
         tokio::select! {
-            () = inner.shared.options.clock.sleep_until(deadline_ms) => {}
+            () = shared.options.clock.sleep_until(deadline_ms) => {}
             () = notified => {
                 continue;
             }
         }
 
-        let now_ms = inner.shared.options.clock.now_ms();
+        let now_ms = shared.options.clock.now_ms();
         if now_ms < deadline_ms {
             continue;
         }
 
+        let Some(actor_tx) = actor_weak.upgrade() else {
+            return;
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
-        if inner
-            .actor_tx
+        if actor_tx
             .send(ActorMsg::FlushDeferred {
                 due_at_ms: Some(now_ms),
                 reply: reply_tx,
@@ -170,8 +196,17 @@ impl Session {
             published.clone(),
             initial_cached,
         ));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _set = shared.runtime_handle.set(handle);
+        }
         let (actor_tx, actor_rx) = mpsc::channel(MAX_OUTSTANDING);
-        spawn_commit_actor(Arc::clone(&shared), ws, published, actor_rx)?;
+        spawn_commit_actor(
+            Arc::clone(&shared),
+            actor_tx.downgrade(),
+            ws,
+            published,
+            actor_rx,
+        )?;
         Ok(Self {
             inner: Arc::new(SessionInner::new(shared, actor_tx)),
         })
@@ -188,6 +223,11 @@ impl Session {
         F: FnOnce(ReadTx<'_>) -> Result<CommitDecision<R>, SessionError> + Send + 'static,
     {
         self.inner.shared.check_open()?;
+        if matches!(options.persistence, Persistence::Deferred { .. })
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let _set = self.inner.shared.runtime_handle.set(handle);
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = Box::new(ClosureCommitJob {
             options,
@@ -272,9 +312,11 @@ impl Session {
                             }),
                         }))
                     }
-                    Err(err) => actor::CommitJobOutcome::CallbackErr(Box::new(move || {
-                        let _sent = reply.send(Err(err));
-                    })),
+                    Err(err) => {
+                        actor::CommitJobOutcome::CallbackErr(Box::new(move |override_err| {
+                            let _sent = reply.send(Err(override_err.unwrap_or(err)));
+                        }))
+                    }
                 }
             }
 
@@ -284,6 +326,11 @@ impl Session {
         }
 
         self.inner.shared.check_open()?;
+        if matches!(options.persistence, Persistence::Deferred { .. })
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let _set = self.inner.shared.runtime_handle.set(handle);
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = Box::new(CheckedCommitJob {
             options,

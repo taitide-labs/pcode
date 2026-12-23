@@ -28,7 +28,7 @@ pub(super) struct ExecutedWrite {
 
 pub(super) enum CommitJobOutcome {
     Executed(Box<ExecutedWrite>),
-    CallbackErr(Box<dyn FnOnce() + Send>),
+    CallbackErr(Box<dyn FnOnce(Option<SessionError>) + Send>),
 }
 
 pub(super) trait CommitJob: Send + 'static {
@@ -87,8 +87,8 @@ where
                     }),
                 }))
             }
-            Err(err) => CommitJobOutcome::CallbackErr(Box::new(move || {
-                let _sent = reply.send(Err(err));
+            Err(err) => CommitJobOutcome::CallbackErr(Box::new(move |override_err| {
+                let _sent = reply.send(Err(override_err.unwrap_or(err)));
             })),
         }
     }
@@ -177,6 +177,7 @@ struct SnapshotDelta {
     conversations: Vec<ConversationRecord>,
     entry_heads: Vec<(ConversationId, EntryId)>,
     tasks: Vec<TaskRecord>,
+    failed_terminal_wait_targets: BTreeSet<crate::TaskId>,
     doc_ops: Vec<PublishedDocOp>,
     removed_deferred_addrs: Vec<DocumentAddress>,
 }
@@ -190,6 +191,7 @@ struct PreparedBatch {
 
 struct CommitActor {
     shared: Arc<SessionShared>,
+    actor_weak: mpsc::WeakSender<ActorMsg>,
     ws: WorkingSet,
     published_state: PublishedSnapshot,
     rx: mpsc::Receiver<ActorMsg>,
@@ -198,6 +200,7 @@ struct CommitActor {
 
 pub(super) fn spawn_commit_actor(
     shared: Arc<SessionShared>,
+    actor_weak: mpsc::WeakSender<ActorMsg>,
     ws: WorkingSet,
     published_state: PublishedSnapshot,
     rx: mpsc::Receiver<ActorMsg>,
@@ -207,6 +210,7 @@ pub(super) fn spawn_commit_actor(
         .spawn(move || {
             let mut actor = CommitActor {
                 shared,
+                actor_weak,
                 ws,
                 published_state,
                 rx,
@@ -477,7 +481,16 @@ impl CommitActor {
         );
         let exec = match outcome {
             CommitJobOutcome::CallbackErr(finish) => {
-                finish();
+                if group.is_empty() {
+                    finish(None);
+                } else {
+                    self.flush_group(group);
+                    if self.shared.is_open() {
+                        finish(None);
+                    } else {
+                        finish(Some(SessionError::SessionFailed));
+                    }
+                }
                 return;
             }
             CommitJobOutcome::Executed(exec) => *exec,
@@ -616,6 +629,7 @@ impl CommitActor {
                     retired: false,
                     last_accessed_ms: now_ms,
                     rewind_history: Vec::new(),
+                    rewind_history_complete: false,
                 });
             }
 
@@ -651,6 +665,7 @@ impl CommitActor {
             }
         }
         self.sync_deferred_deadline_atomic();
+        super::ensure_deferred_timer_from_shared(&self.shared, &self.actor_weak);
         self.shared.deferred_timer_notify.notify_one();
     }
 
@@ -767,6 +782,7 @@ impl CommitActor {
                 retired: false,
                 last_accessed_ms: now_ms,
                 rewind_history,
+                rewind_history_complete: false,
             });
         }
 
@@ -887,6 +903,9 @@ impl CommitActor {
                 self.ws.failed_terminal_wait_targets.insert(tid);
             }
         }
+        delta
+            .failed_terminal_wait_targets
+            .clone_from(&self.ws.failed_terminal_wait_targets);
         PreparedBatch {
             writes,
             watch_updates,
@@ -1036,6 +1055,9 @@ impl CommitActor {
             }
         }
 
+        delta
+            .failed_terminal_wait_targets
+            .clone_from(&self.ws.failed_terminal_wait_targets);
         Some(PreparedBatch {
             writes,
             watch_updates: Vec::new(),
@@ -1268,8 +1290,7 @@ impl CommitActor {
                     .remove(&tid);
             }
         }
-        self.published_state.failed_terminal_wait_targets =
-            self.ws.failed_terminal_wait_targets.clone();
+        self.published_state.failed_terminal_wait_targets = delta.failed_terminal_wait_targets;
 
         for addr in delta.removed_deferred_addrs {
             drop(self.published_state.deferred_overlay.remove(&addr));

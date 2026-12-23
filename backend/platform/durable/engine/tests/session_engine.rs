@@ -1290,3 +1290,293 @@ async fn create_root_conversation_reserves_id_one_and_handles_concurrency_atomic
 
     session.close().await.expect("close session");
 }
+
+#[tokio::test]
+async fn fork_with_prepare_fork_after_same_tx_doc_retire_does_not_copy_retired_doc() {
+    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open sqlite"));
+    let clock = Arc::new(SimClock::new(1_000));
+    let session = Session::open(
+        Arc::<SqliteStorage>::clone(&storage),
+        make_options(Arc::clone(&clock), false),
+    )
+    .expect("open session");
+
+    let mut initial = JsonObject::new();
+    initial.insert("text".to_owned(), json!("base"));
+    let current_spec = DocumentSpec {
+        kind: "app.current_notes".to_owned(),
+        version: 1,
+        scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Latest {
+            fork: LatestForkPolicy::Current,
+        }),
+        initial,
+        checkpoint_when: Arc::new(|_, _, info| info.deltas_since_base >= 8),
+    };
+
+    let spec_create = current_spec.clone();
+    let (parent_id, entry_id, doc_id) = session
+        .commit(CommitOptions::default(), move |tx| {
+            tx.write(|w| {
+                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let eid = w.append_entry(
+                    cid,
+                    EntryDraft {
+                        kind: "sys.user".to_owned(),
+                        model: None,
+                        data: Some(json!({"turn": 1})),
+                        head: None,
+                        edits: Vec::new(),
+                        by_task_id: None,
+                    },
+                )?;
+                let did = w.create_doc(
+                    &spec_create,
+                    DocumentScope::Conversation {
+                        conversation_id: cid,
+                        policy: ConversationDocPolicy::Latest {
+                            fork: LatestForkPolicy::Current,
+                        },
+                    },
+                    None,
+                )?;
+                Ok((cid, eid, did))
+            })
+        })
+        .await
+        .expect("seed parent conversation and current-fork doc");
+
+    let child_id = session
+        .commit(CommitOptions::default(), move |tx| {
+            tx.prepare_fork(parent_id, entry_id)?;
+            tx.write(|w| {
+                w.retire_doc(doc_id)?;
+                w.fork_conversation(parent_id, entry_id, ConversationOwnership::Ownerless)
+            })
+        })
+        .await
+        .expect("retire parent doc and fork in same tx");
+
+    let child_addr = DocumentAddress {
+        kind: "app.current_notes".to_owned(),
+        scope: DocumentScopeKey::Conversation(child_id),
+        key: None,
+    };
+    assert_eq!(
+        session
+            .snapshot_doc(&child_addr)
+            .await
+            .expect("snapshot child doc"),
+        None
+    );
+    assert_eq!(
+        storage
+            .find_document_by_address(&child_addr, DocumentPoint::Current)
+            .expect("read child doc from storage"),
+        None
+    );
+
+    session.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn fork_as_of_after_reopen_without_prepare_fork_matches_storage_history() {
+    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open sqlite"));
+    let clock = Arc::new(SimClock::new(1_000));
+    let mut initial = JsonObject::new();
+    initial.insert("step".to_owned(), json!("v1"));
+    let rewind_spec = DocumentSpec {
+        kind: "app.agent_hist".to_owned(),
+        version: 1,
+        scope_kind: DocumentScopeKind::Conversation(ConversationDocPolicy::Rewindable {
+            fork: RewindableForkPolicy::AsOf,
+        }),
+        initial,
+        checkpoint_when: Arc::new(|_, _, info| info.deltas_since_base >= 8),
+    };
+
+    let (parent_id, fork_entry_id) = {
+        let session = Session::open(
+            Arc::<SqliteStorage>::clone(&storage),
+            make_options(Arc::clone(&clock), false),
+        )
+        .expect("open session 1");
+        let s1 = rewind_spec.clone();
+        let (cid, eid, did) = session
+            .commit(CommitOptions::default(), move |tx| {
+                tx.write(|w| {
+                    let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                    let did = w.create_doc(
+                        &s1,
+                        DocumentScope::Conversation {
+                            conversation_id: cid,
+                            policy: ConversationDocPolicy::Rewindable {
+                                fork: RewindableForkPolicy::AsOf,
+                            },
+                        },
+                        None,
+                    )?;
+                    let eid = w.append_entry(
+                        cid,
+                        EntryDraft {
+                            kind: "sys.user".to_owned(),
+                            model: None,
+                            data: Some(json!({"turn": 1})),
+                            head: None,
+                            edits: Vec::new(),
+                            by_task_id: None,
+                        },
+                    )?;
+                    Ok((cid, eid, did))
+                })
+            })
+            .await
+            .expect("create v1 and entry");
+
+        let s2 = rewind_spec.clone();
+        session
+            .commit(CommitOptions::default(), move |tx| {
+                tx.write(|w| {
+                    w.change_doc(did, &s2, |c| {
+                        if let Some(obj) = c.state_mut().as_object_mut() {
+                            obj.insert("step".to_owned(), json!("v2"));
+                        }
+                        Ok(())
+                    })
+                })
+            })
+            .await
+            .expect("advance parent doc to v2");
+        session.close().await.expect("close session 1");
+        (cid, eid)
+    };
+
+    let session2 = Session::open(
+        Arc::<SqliteStorage>::clone(&storage),
+        make_options(Arc::clone(&clock), false),
+    )
+    .expect("reopen session 2");
+
+    let child_id = session2
+        .commit(CommitOptions::default(), move |tx| {
+            let _entry = tx.entry(fork_entry_id)?;
+            tx.write(|w| {
+                w.fork_conversation(parent_id, fork_entry_id, ConversationOwnership::Ownerless)
+            })
+        })
+        .await
+        .expect("fork without prepare_fork after reopen");
+
+    let child_addr = DocumentAddress {
+        kind: "app.agent_hist".to_owned(),
+        scope: DocumentScopeKey::Conversation(child_id),
+        key: None,
+    };
+    let child_mem = session2
+        .snapshot_doc(&child_addr)
+        .await
+        .expect("snapshot child doc")
+        .expect("child doc exists");
+    let child_disk = storage
+        .find_document_by_address(&child_addr, DocumentPoint::Current)
+        .expect("read child doc from disk")
+        .expect("child doc exists on disk");
+    assert_eq!(child_mem.get("step"), Some(&json!("v1")));
+    assert_eq!(child_disk.value.get("step"), Some(&json!("v1")));
+
+    session2.close().await.expect("close session 2");
+}
+
+#[tokio::test]
+async fn dropped_deferred_commit_future_still_spawns_timer_and_flushes() {
+    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open sqlite"));
+    let clock = Arc::new(SimClock::new(1_000));
+    let spec = live_spec();
+    let session = Session::open(
+        Arc::<SqliteStorage>::clone(&storage),
+        make_options(Arc::clone(&clock), false),
+    )
+    .expect("open session");
+
+    let spec_create = spec.clone();
+    let (cid, did) = session
+        .commit(CommitOptions::default(), move |tx| {
+            tx.write(|w| {
+                let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let did = w.create_doc(
+                    &spec_create,
+                    DocumentScope::Conversation {
+                        conversation_id: cid,
+                        policy: ConversationDocPolicy::Latest {
+                            fork: LatestForkPolicy::Initial,
+                        },
+                    },
+                    None,
+                )?;
+                Ok((cid, did))
+            })
+        })
+        .await
+        .expect("seed live doc");
+    let live_addr = DocumentAddress {
+        kind: "sys.live".to_owned(),
+        scope: DocumentScopeKey::Conversation(cid),
+        key: None,
+    };
+
+    let mut obs = session.observe_commits().expect("observe commits");
+    let spec_def = spec.clone();
+    let path = Segment::key("text")
+        .map(NonEmptyPath::single)
+        .expect("valid text path");
+    let fut = session.commit(
+        CommitOptions {
+            persistence: Persistence::Deferred { within_ms: 500 },
+        },
+        move |tx| {
+            tx.write(|w| {
+                w.change_doc(did, &spec_def, |c| {
+                    c.append_text(&path, "cancelled-caller")?;
+                    Ok(())
+                })
+            })
+        },
+    );
+    let mut boxed = Box::pin(fut);
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let _poll = boxed.as_mut().poll(&mut cx);
+    drop(boxed);
+
+    let deadline_wait = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Some(snap) = session.snapshot_doc(&live_addr).await.expect("snapshot")
+            && snap.get("text") == Some(&json!("cancelled-caller"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_wait,
+            "deferred overlay never became visible"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    clock.advance_ms(600);
+
+    let published = tokio::time::timeout(std::time::Duration::from_secs(2), obs.next_commit())
+        .await
+        .expect("deferred timer must flush even if commit future was dropped")
+        .expect("commit publication");
+    assert!(
+        published
+            .writes
+            .iter()
+            .any(|w| matches!(w, StorageWrite::DocumentChange { id, .. } if *id == did))
+    );
+    let on_disk = storage
+        .get_document(did, DocumentPoint::Current)
+        .expect("read flushed doc")
+        .expect("doc exists");
+    assert_eq!(on_disk.value.get("text"), Some(&json!("cancelled-caller")));
+
+    session.close().await.expect("close session");
+}
