@@ -8,7 +8,8 @@ use pcode_durable_core::{
     TaskId, TaskRecord, TaskStatus, compute_wake,
 };
 use pcode_harness_domain::{
-    AssistantStopReason, ModelMessage, derive_context, select_compaction_range,
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelMessage, derive_context,
+    select_compaction_range,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,15 +24,20 @@ fn build_entries(count: usize) -> Vec<EntryRecord> {
         .map(|i| {
             let id = EntryId::new(u64::try_from(i + 1).expect("u64")).expect("eid");
             let msg = if i % 2 == 0 {
-                ModelMessage::User {
-                    content: format!("user prompt turn {i} with representative payload text"),
-                }
+                ModelMessage::user_text(format!(
+                    "user prompt turn {i} with representative payload text"
+                ))
             } else {
-                ModelMessage::Assistant {
-                    content: format!("assistant reply turn {i} with detailed technical answer"),
-                    tool_calls: Vec::new(),
+                ModelMessage::assistant(AssistantMessage {
+                    api: "bench".to_owned(),
+                    provider: "bench".to_owned(),
+                    model: "bench-model".to_owned(),
+                    content: vec![AssistantContentBlock::text(format!(
+                        "assistant reply turn {i} with detailed technical answer"
+                    ))],
                     stop_reason: AssistantStopReason::Stop,
-                }
+                    ..AssistantMessage::default()
+                })
             };
             EntryRecord {
                 id,
@@ -41,7 +47,7 @@ fn build_entries(count: usize) -> Vec<EntryRecord> {
                 } else {
                     "sys.assistant".to_owned()
                 },
-                model: Some(vec![msg.to_json()]),
+                model: Some(vec![msg.to_json().expect("encode bench model message")]),
                 data: None,
                 head: None,
                 edits: Vec::new(),

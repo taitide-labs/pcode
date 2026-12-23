@@ -31,17 +31,9 @@ async fn build_single_turn_view_json(
         .await?;
     env.harness.run_until_idle().await?;
 
-    let view = env
-        .harness
-        .conversation_view(
-            cid,
-            ConversationWindow {
-                from: None,
-                min: 10,
-                max: 20,
-            },
-        )
-        .await?;
+    let window = ConversationWindow::try_new(None, 10, 20)
+        .map_err(|_err| pcode_harness_domain::HarnessError::InvalidWindow { min: 10, max: 20 })?;
+    let view = env.harness.conversation_view(cid, window).await?;
     let mut view_json = serde_json::to_value(view).unwrap_or(JsonValue::Null);
     if let Some(provider_doc) = view_json
         .get_mut("docs")

@@ -1,5 +1,4 @@
-use crate::support::{TestEnv, input_draft, read_live_state, text_response};
-use pcode_delta::JsonValue;
+use crate::support::{TestEnv, input_draft, message_text, read_live_state, text_response};
 use pcode_durable_engine::{ConversationOwnership, TaskOutcome};
 use pcode_extension::{
     BeforeCompactDecision, BeforeCompactInput, BoxFuture, ExtensionBundle, ExtensionError,
@@ -46,12 +45,17 @@ impl ExtensionBundle for CustomCompactExt {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end compaction scenario verifies full lifecycle"
+)]
 async fn manual_compaction_tracks_live_compactions_honors_before_compact_and_cleans_up() {
     TestEnv::run_scenario(
         HarnessSettings {
             compaction: CompactionSettings {
                 keep_recent_tokens: 20,
                 threshold_tokens: None,
+                ..CompactionSettings::default()
             },
             ..HarnessSettings::default()
         },
@@ -103,14 +107,20 @@ async fn manual_compaction_tracks_live_compactions_honors_before_compact_and_cle
                 .expect("trigger manual compaction");
 
             let live_before = read_live_state(&env.harness, cid).await;
-            assert_eq!(live_before.compactions.len(), 1);
+            assert_eq!(
+                live_before.compactions.len(),
+                1,
+                "manual compaction must register in sys.live.compactions"
+            );
             assert_eq!(
                 live_before.compactions.first().map(|c| c.task_id),
-                Some(comp_tid)
+                Some(comp_tid),
+                "compaction slot must match returned task_id"
             );
             assert_eq!(
                 live_before.compactions.first().map(|c| c.blocking),
-                Some(false)
+                Some(false),
+                "manual compaction must be non-blocking"
             );
 
             let outcome = env
@@ -123,21 +133,34 @@ async fn manual_compaction_tracks_live_compactions_honors_before_compact_and_cle
             };
             let parsed: CompactionResult =
                 serde_json::from_value(result).expect("decode compaction result");
-            assert!(parsed.submission_id.is_some());
-            assert!(parsed.entry_id.is_some());
+            assert!(
+                parsed.submission_id.is_some(),
+                "manual compaction must place summary via submission"
+            );
+            assert!(
+                parsed.entry_id.is_some(),
+                "manual compaction must record summary entry_id"
+            );
 
             let live_after = read_live_state(&env.harness, cid).await;
-            assert_eq!(live_after.compactions, []);
+            assert_eq!(
+                live_after.compactions,
+                [],
+                "live.compactions must be cleared after completion"
+            );
 
             let ctx = env
                 .harness
                 .context(cid, None)
                 .await
                 .expect("derive context");
-            assert!(ctx.head.is_some());
-            assert!(ctx.messages.iter().any(|m| {
-                m.get("content").and_then(JsonValue::as_str) == Some("custom deterministic summary")
-            }));
+            assert!(ctx.head.is_some(), "compaction must advance context head");
+            assert!(
+                ctx.messages
+                    .iter()
+                    .any(|m| message_text(m) == "custom deterministic summary"),
+                "derived context must contain before_compact custom summary"
+            );
             (env, cid)
         },
     )

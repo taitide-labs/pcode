@@ -1,5 +1,6 @@
 ---
 source: backend/contexts/harness/adapters/tests/acceptance/snapshots.rs
+assertion_line: 58
 expression: view_json
 ---
 {
@@ -24,9 +25,18 @@ expression: view_json
     "sys.usage": {
       "models": {
         "default/model": {
-          "calls": 1,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "cost": {
+            "cacheRead": 0.0,
+            "cacheWrite": 0.0,
+            "input": 0.0,
+            "output": 0.0,
+            "total": 0.0
+          },
           "inputTokens": 12,
-          "outputTokens": 6
+          "outputTokens": 6,
+          "totalTokens": 18
         }
       }
     }
@@ -42,7 +52,12 @@ expression: view_json
       "kind": "sys.user",
       "model": [
         {
-          "content": "ping",
+          "content": [
+            {
+              "text": "ping",
+              "type": "text"
+            }
+          ],
           "role": "user"
         }
       ]
@@ -57,9 +72,31 @@ expression: view_json
       "kind": "sys.assistant",
       "model": [
         {
-          "content": "Hello from durable harness.",
+          "api": "fake-api",
+          "content": [
+            {
+              "text": "Hello from durable harness.",
+              "type": "text"
+            }
+          ],
+          "model": "model",
+          "provider": "default",
           "role": "assistant",
-          "stopReason": "stop"
+          "stopReason": "stop",
+          "usage": {
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "cost": {
+              "cacheRead": 0.0,
+              "cacheWrite": 0.0,
+              "input": 0.0,
+              "output": 0.0,
+              "total": 0.0
+            },
+            "inputTokens": 12,
+            "outputTokens": 6,
+            "totalTokens": 18
+          }
         }
       ]
     }

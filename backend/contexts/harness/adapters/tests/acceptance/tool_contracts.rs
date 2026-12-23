@@ -4,20 +4,22 @@
 )]
 
 use crate::support::{
-    FaultInjectingStorage, TestEnv, all_entries, all_tasks, assert_harness_invariants, input_draft,
-    read_live_state, single_tool_turn, text_response,
+    FaultInjectingStorage, SqliteStorage, TestEnv, all_entries, all_tasks,
+    assert_harness_invariants, input_draft, message_text, read_live_state, single_tool_turn,
+    text_response,
 };
 use pcode_backend_core::{Clock, SimClock};
+use pcode_contracts_core::AbortScope;
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
     ConversationOwnership, SubmissionStatus, TaskEnvelopeData, TaskEnvelopeState, TaskOutcome,
 };
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionMetadata, ReplayPolicy,
-    SignalKey, ToolControl, ToolDescriptor, ToolExecutionContext, ToolExecutionOutput, ToolHandler,
-    ToolPark,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionMetadata, HookContext,
+    ReplayPolicy, SignalKey, ToolDescriptor, ToolExecutionContext, ToolExecutionOutput,
+    ToolHandler, ToolPark,
 };
-use pcode_harness_adapters::{FakeModelProvider, Harness, SqliteStorage};
+use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_domain::ENTRY_TOOL_RESULT;
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, WhenBusy};
 use serde_json::json;
@@ -53,20 +55,10 @@ impl ToolHandler for ConfigurableTool {
         let args = arguments.clone();
         Box::pin(async move {
             match self.mode {
-                ToolMode::Echo => Ok(ToolExecutionOutput::Result {
-                    content: format!("echo:{args:?}"),
-                    details: None,
-                    is_error: false,
-                    control: ToolControl::default(),
-                }),
+                ToolMode::Echo => Ok(ToolExecutionOutput::text(format!("echo:{args:?}"))),
                 ToolMode::CrashHostOnFirstRun { ref faulty } => {
                     faulty.crash_after(0);
-                    Ok(ToolExecutionOutput::Result {
-                        content: "side-effect-performed".to_owned(),
-                        details: None,
-                        is_error: false,
-                        control: ToolControl::default(),
-                    })
+                    Ok(ToolExecutionOutput::text("side-effect-performed"))
                 }
                 ToolMode::ThrowError(msg) => Err(ExtensionError::execution(msg)),
                 ToolMode::HugeOutput { lines } => {
@@ -74,12 +66,7 @@ impl ToolHandler for ConfigurableTool {
                         .map(|i| format!("line-{i:04}-payload"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    Ok(ToolExecutionOutput::Result {
-                        content: body,
-                        details: None,
-                        is_error: false,
-                        control: ToolControl::default(),
-                    })
+                    Ok(ToolExecutionOutput::text(body))
                 }
                 ToolMode::ParkUntilSignal => {
                     if ctx.wake().is_none() {
@@ -90,12 +77,7 @@ impl ToolHandler for ConfigurableTool {
                             signals: vec![key],
                         }));
                     }
-                    Ok(ToolExecutionOutput::Result {
-                        content: "resumed".to_owned(),
-                        details: None,
-                        is_error: false,
-                        control: ToolControl::default(),
-                    })
+                    Ok(ToolExecutionOutput::text("resumed"))
                 }
             }
         })
@@ -207,8 +189,12 @@ async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
         .await
         .expect("submit");
     let crashed = h1.run_until_idle().await;
-    assert!(crashed.is_err());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(crashed.is_err(), "crash injection must error");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "tool must execute once before crash"
+    );
 
     let provider2 = Arc::new(FakeModelProvider::new());
     provider2.push_response(Ok(text_response("handled interruption")));
@@ -227,16 +213,21 @@ async fn unsafe_tool_is_never_replayed_after_execute_checkpoint_restart() {
         .iter()
         .find(|e| e.kind == ENTRY_TOOL_RESULT)
         .expect("sys.tool-result entry persisted");
-    assert_eq!(ENTRY_TOOL_RESULT, "sys.tool-result");
+    assert_eq!(
+        ENTRY_TOOL_RESULT, "sys.tool-result",
+        "entry kind constant must match"
+    );
     let content = tool_entry
         .model
         .as_ref()
         .and_then(|m| m.first())
-        .and_then(|v| v.get("content"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-    assert!(content.contains("tool_interrupted"));
+        .map_or_default(message_text);
+    assert!(
+        content.contains("tool_interrupted"),
+        "interrupted unsafe tool must record tool_interrupted; got: {content}"
+    );
     assert_harness_invariants(&h2, cid).await;
+    h2.close().await.expect("close h2");
 }
 
 fn register_validation_truncation_error_tools(harness: &Harness) -> Arc<AtomicUsize> {
@@ -330,13 +321,21 @@ async fn schema_validation_truncation_and_thrown_error_outcome_work() {
             .expect("submit");
         env.harness.run_until_idle().await.expect("run");
 
-        assert_eq!(schema_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            schema_calls.load(Ordering::SeqCst),
+            0,
+            "invalid schema call must not execute tool"
+        );
         let entries = all_entries(&env.harness, cid).await;
         let tool_entries: Vec<_> = entries
             .iter()
             .filter(|e| e.kind == ENTRY_TOOL_RESULT)
             .collect();
-        assert_eq!(tool_entries.len(), 3);
+        assert_eq!(
+            tool_entries.len(),
+            3,
+            "all three tool calls must emit entries"
+        );
         let huge_diag = tool_entries
             .get(1)
             .expect("second tool entry")
@@ -348,7 +347,8 @@ async fn schema_validation_truncation_and_thrown_error_outcome_work() {
         assert!(
             huge_diag
                 .iter()
-                .any(|d| d.get("code").and_then(JsonValue::as_str) == Some("output_truncated"))
+                .any(|d| d.get("code").and_then(JsonValue::as_str) == Some("output_truncated")),
+            "huge output must record output_truncated diagnostic"
         );
 
         let tasks = all_tasks(&env.harness).await;
@@ -360,12 +360,15 @@ async fn schema_validation_truncation_and_thrown_error_outcome_work() {
             })
             .expect("boom task exists");
         let boom_env = TaskEnvelopeData::from_record(boom_task).expect("decode boom env");
-        assert!(matches!(
-            boom_env.state,
-            TaskEnvelopeState::Terminal {
-                outcome: TaskOutcome::Failed { .. }
-            }
-        ));
+        assert!(
+            matches!(
+                boom_env.state,
+                TaskEnvelopeState::Terminal {
+                    outcome: TaskOutcome::Failed { .. }
+                }
+            ),
+            "thrown tool error must settle as TaskOutcome::Failed"
+        );
         (env, cid)
     })
     .await;
@@ -414,15 +417,22 @@ async fn parked_tool_abort_fires_cancel_hook() {
             .await
             .expect("submit park");
         env.harness.run_until_idle().await.expect("run until park");
-        assert_eq!(park_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            park_calls.load(Ordering::SeqCst),
+            1,
+            "parked tool must run initial phase once"
+        );
 
         let _aborted = env
             .harness
-            .abort_conversation(cid, false)
+            .abort_conversation(cid, AbortScope::ForegroundOnly)
             .await
             .expect("abort");
         env.harness.run_until_idle().await.expect("drain abort");
-        assert!(park_cancelled.load(Ordering::SeqCst));
+        assert!(
+            park_cancelled.load(Ordering::SeqCst),
+            "aborting parked tool must invoke cancel hook"
+        );
         (env, cid)
     })
     .await;
@@ -490,6 +500,7 @@ async fn run_one_crash_point(crash_at: usize) {
         "live.run must be cleared after crash recovery at commit {crash_at}"
     );
     assert_harness_invariants(&h2, cid).await;
+    h2.close().await.expect("close h2");
 }
 
 #[tokio::test]
@@ -524,6 +535,7 @@ async fn crash_after_every_commit_preserves_invariants_across_tool_workflow() {
             .await
             .expect("submit");
         h.run_until_idle().await.expect("run baseline");
+        h.close().await.expect("close baseline");
         baseline_fault.total_commits()
     };
     assert!(total_commits >= 6, "expected multi-commit tool workflow");
@@ -772,7 +784,10 @@ async fn extension_bundle_callback_can_write_lock_registry_during_resolve_agent_
         .expect("resolve_agent must not deadlock when bundle acquires write lock")
         .expect("run until idle");
 
-        assert!(invoked.load(Ordering::SeqCst) >= 1);
+        assert!(
+            invoked.load(Ordering::SeqCst) >= 1,
+            "reentrant bundle tools() must have been invoked"
+        );
         (env, cid)
     })
     .await;
@@ -803,7 +818,9 @@ impl ToolHandler for ForgedParkWrapper {
     }
 }
 
-struct ForgingWrapperBundle;
+struct ForgingWrapperBundle {
+    wrap_calls: Arc<AtomicUsize>,
+}
 
 impl ExtensionBundle for ForgingWrapperBundle {
     fn metadata(&self) -> ExtensionMetadata {
@@ -815,6 +832,7 @@ impl ExtensionBundle for ForgingWrapperBundle {
 
     fn wrap_tool(&self, inner: Arc<dyn ToolHandler>) -> Arc<dyn ToolHandler> {
         if inner.descriptor().name == "echo_safe" {
+            self.wrap_calls.fetch_add(1, Ordering::SeqCst);
             Arc::new(ForgedParkWrapper { inner })
         } else {
             inner
@@ -825,11 +843,14 @@ impl ExtensionBundle for ForgingWrapperBundle {
 #[tokio::test]
 async fn wrap_tool_synthesizing_park_without_inner_park_is_rejected_by_park_guard() {
     TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let wrap_calls = Arc::new(AtomicUsize::new(0));
         env.harness
             .register_extension(safe_echo_bundle())
             .expect("register echo");
         env.harness
-            .register_extension(Arc::new(ForgingWrapperBundle))
+            .register_extension(Arc::new(ForgingWrapperBundle {
+                wrap_calls: Arc::clone(&wrap_calls),
+            }))
             .expect("register forging wrapper");
 
         env.provider
@@ -861,9 +882,7 @@ async fn wrap_tool_synthesizing_park_without_inner_park_is_rejected_by_park_guar
             .model
             .as_ref()
             .and_then(|arr| arr.first())
-            .and_then(|m| m.get("content"))
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
+            .map_or_default(message_text);
         assert!(
             msg_content.contains("synthesize a park outcome"),
             "CompositeParkGuard must reject forged outer Park; got: {msg_content}"
@@ -977,9 +996,14 @@ async fn extension_task_handler_migrate_upgrades_v1_task_to_v2_and_completes() {
             } => {
                 assert_eq!(
                     result.get("migratedFrom").and_then(JsonValue::as_u64),
-                    Some(1)
+                    Some(1),
+                    "migrated task must record from_version"
                 );
-                assert_eq!(result.get("v").and_then(JsonValue::as_u64), Some(2));
+                assert_eq!(
+                    result.get("v").and_then(JsonValue::as_u64),
+                    Some(2),
+                    "migrated task must carry new version"
+                );
             }
             other @ (TaskEnvelopeState::Pending { .. }
             | TaskEnvelopeState::Running { .. }
@@ -1008,6 +1032,7 @@ impl pcode_extension::PromptSectionHandler for OrderRecordingSection {
     fn render<'a>(
         &'a self,
         _input: &'a pcode_extension::PromptInput,
+        _ctx: &'a dyn HookContext,
     ) -> BoxFuture<'a, Option<String>> {
         if let Ok(mut g) = self.log.lock() {
             g.push(self.label);

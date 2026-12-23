@@ -2466,11 +2466,14 @@ dependencies = [
  "pcode-backend-core",
  "pcode-backend-infra",
  "pcode-durable-core",
+ "pcode-durable-engine",
  "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-adapters",
  "pcode-harness-domain",
  "pcode-harness-public",
+ "pcode-model",
+ "tokio",
 ]
 
 [[package]]
@@ -2584,6 +2587,7 @@ version = "0.1.0"
 dependencies = [
  "insta",
  "pcode-backend-core",
+ "pcode-contracts-core",
  "pcode-delta",
  "pcode-durable-core",
  "pcode-durable-engine",
@@ -2592,6 +2596,7 @@ dependencies = [
  "pcode-harness-domain",
  "pcode-harness-features",
  "pcode-harness-public",
+ "pcode-model",
  "serde_json",
  "tokio",
 ]
@@ -2605,6 +2610,7 @@ dependencies = [
  "pcode-durable-core",
  "pcode-extension",
  "pcode-harness-public",
+ "pcode-model",
  "proptest",
  "serde",
  "serde_json",
@@ -2617,12 +2623,15 @@ name = "pcode-harness-features"
 version = "0.1.0"
 dependencies = [
  "pcode-backend-core",
+ "pcode-contracts-core",
  "pcode-delta",
  "pcode-durable-engine",
  "pcode-durable-sqlite",
  "pcode-extension",
  "pcode-harness-domain",
  "pcode-harness-public",
+ "pcode-model",
+ "proptest",
  "serde",
  "serde_json",
  "thiserror",

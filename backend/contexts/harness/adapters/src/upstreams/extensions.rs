@@ -1,32 +1,39 @@
+mod commit_batch;
 mod hook_ctx;
 
+use pcode_backend_core::MonotonicCounter;
+use pcode_contracts_core::{ConversationId, SelectionFilter, TaskId};
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
-    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskRecord, WakeReason,
+    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskHandler, TaskRecord,
+    TaskRegistry, TaskRuntime, TaskScheduler, WakeReason,
 };
 use pcode_extension::{
-    CompositeParkGuard, ExtensionBundle, ExtensionError, ExtensionTaskHandler, ExtensionTaskStep,
-    PromptSectionHandler, ToolCaller, ToolDescriptor, ToolExecutionContext, ToolExecutionOutput,
-    ToolHandler,
+    CompositeParkGuard, ExtensionBundle, ExtensionError, ExtensionTaskHandler, HookContext,
+    PromptSectionHandler, RunEndContext, ToolCaller, ToolDescriptor, ToolExecutionContext,
+    ToolExecutionOutput, ToolHandler, ToolSubjectOutcome,
 };
 use pcode_harness_domain::RESERVED_SYS_PREFIX;
-use pcode_harness_public::{AgentState, HarnessSettings};
-
-use pcode_durable_engine::{TaskHandler, TaskRegistry, TaskRuntime};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
-
-use self::hook_ctx::ScopedTaskContext;
-use pcode_extension::HookContext;
 use pcode_harness_features::{
-    CompactionExtensionPort, GenerationExtensionPort, ResolvedAgent, ToolContextOptions,
+    CompactionExtensionPort, GenerationExtensionPort, Reporter, ResolvedAgent, ToolContextOptions,
     ToolExtensionPort,
 };
+use pcode_harness_public::{AgentState, HarnessSettings};
+use pcode_model::ModelRouter;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, RwLock};
+
+use self::commit_batch::convert_task_step;
+use self::hook_ctx::{ScopedContextConfig, ScopedRunEndContext, ScopedTaskContext};
 
 struct ExtensionTaskAdapter {
+    extension_name: String,
     inner: Arc<dyn ExtensionTaskHandler>,
     session: Session,
     settings: HarnessSettings,
+    extensions: ExtensionRegistry,
+    reporter: Reporter,
+    models: Option<ModelRouter>,
 }
 
 impl TaskHandler for ExtensionTaskAdapter {
@@ -69,14 +76,24 @@ impl TaskHandler for ExtensionTaskAdapter {
         let handler = Arc::clone(&self.inner);
         let session = self.session.clone();
         let settings = self.settings.clone();
+        let extensions = self.extensions.clone();
+        let reporter = self.reporter.clone();
+        let models = self.models.clone();
+        let ext_name = self.extension_name.clone();
         Box::pin(async move {
             let ctx = ScopedTaskContext::new(
                 session,
                 settings,
+                extensions,
+                reporter,
+                models,
                 runtime,
-                String::new(),
-                wake.cloned(),
-                Some(checkpoint.clone()),
+                ScopedContextConfig {
+                    wake: wake.cloned(),
+                    checkpoint: Some(checkpoint.clone()),
+                    extension_name: Some(ext_name),
+                    ..ScopedContextConfig::default()
+                },
             );
             let step = handler
                 .run_phase(&task.input, checkpoint, wake, &ctx)
@@ -84,28 +101,13 @@ impl TaskHandler for ExtensionTaskAdapter {
                 .map_err(|err| SessionError::InvalidTaskState {
                     detail: err.to_string(),
                 })?;
-            let next_state = match step {
-                ExtensionTaskStep::Running { checkpoint } => NextTaskState::Running { checkpoint },
-                ExtensionTaskStep::Waiting {
-                    checkpoint,
-                    on,
-                    policy,
-                } => NextTaskState::Waiting {
-                    checkpoint,
-                    on,
-                    policy,
-                },
-                ExtensionTaskStep::Sleeping {
-                    checkpoint,
-                    until,
-                    signals,
-                } => NextTaskState::Sleeping {
-                    checkpoint,
-                    until,
-                    signals,
-                },
-                ExtensionTaskStep::Terminal { outcome } => NextTaskState::Terminal { outcome },
-            };
+            if ctx.has_committed_state() {
+                return Ok(());
+            }
+            let next_state =
+                convert_task_step(step).map_err(|err| SessionError::InvalidTaskState {
+                    detail: err.to_string(),
+                })?;
             runtime
                 .commit(CommitOptions::default(), move |_w, _cur| {
                     Ok(Some(next_state))
@@ -123,14 +125,23 @@ impl TaskHandler for ExtensionTaskAdapter {
         let handler = Arc::clone(&self.inner);
         let session = self.session.clone();
         let settings = self.settings.clone();
+        let extensions = self.extensions.clone();
+        let reporter = self.reporter.clone();
+        let models = self.models.clone();
+        let ext_name = self.extension_name.clone();
         Box::pin(async move {
             let ctx = ScopedTaskContext::new(
                 session,
                 settings,
+                extensions,
+                reporter,
+                models,
                 runtime,
-                String::new(),
-                None,
-                Some(checkpoint.clone()),
+                ScopedContextConfig {
+                    checkpoint: Some(checkpoint.clone()),
+                    extension_name: Some(ext_name),
+                    ..ScopedContextConfig::default()
+                },
             );
             let outcome = handler
                 .run_abort(&task.input, checkpoint, &ctx)
@@ -138,6 +149,9 @@ impl TaskHandler for ExtensionTaskAdapter {
                 .map_err(|err| SessionError::InvalidTaskState {
                     detail: err.to_string(),
                 })?;
+            if ctx.has_committed_state() {
+                return Ok(());
+            }
             runtime
                 .commit(CommitOptions::default(), move |_w, _cur| {
                     Ok(Some(NextTaskState::Terminal { outcome }))
@@ -147,14 +161,33 @@ impl TaskHandler for ExtensionTaskAdapter {
     }
 }
 
+type ParkGuardMap = Arc<Mutex<BTreeMap<TaskId, Arc<CompositeParkGuard>>>>;
+
+struct GuardSlotCleanup {
+    guards: ParkGuardMap,
+    task_id: TaskId,
+}
+
+impl Drop for GuardSlotCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.guards.lock() {
+            let _removed = map.remove(&self.task_id);
+        }
+    }
+}
+
 struct GuardedInnerTool {
     inner: Arc<dyn ToolHandler>,
-    guard: Arc<CompositeParkGuard>,
+    guards: ParkGuardMap,
 }
 
 impl ToolHandler for GuardedInnerTool {
     fn descriptor(&self) -> ToolDescriptor {
         self.inner.descriptor()
+    }
+
+    fn prepare_arguments(&self, raw: JsonObject) -> JsonObject {
+        self.inner.prepare_arguments(raw)
     }
 
     fn execute<'a>(
@@ -164,7 +197,15 @@ impl ToolHandler for GuardedInnerTool {
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async move {
             let output = self.inner.execute(arguments, ctx).await?;
-            Ok(self.guard.record_inner(output))
+            let guard = self
+                .guards
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&ctx.task_id()).cloned());
+            match guard {
+                Some(active) => Ok(active.record_inner(output)),
+                None => Ok(output),
+            }
         })
     }
 
@@ -176,14 +217,18 @@ impl ToolHandler for GuardedInnerTool {
         self.inner.cancel(arguments, ctx)
     }
 
-    fn subject(&self, arguments: &JsonObject, output: Option<&str>) -> Option<JsonValue> {
-        self.inner.subject(arguments, output)
+    fn subject(
+        &self,
+        arguments: &JsonObject,
+        outcome: Option<&ToolSubjectOutcome>,
+    ) -> Option<JsonObject> {
+        self.inner.subject(arguments, outcome)
     }
 }
 
 struct ParkGuardedTool {
-    bundle: Arc<dyn ExtensionBundle>,
-    inner: Arc<dyn ToolHandler>,
+    wrapped: Arc<dyn ToolHandler>,
+    guards: ParkGuardMap,
     descriptor: ToolDescriptor,
 }
 
@@ -192,19 +237,29 @@ impl ToolHandler for ParkGuardedTool {
         self.descriptor.clone()
     }
 
+    fn prepare_arguments(&self, raw: JsonObject) -> JsonObject {
+        self.wrapped.prepare_arguments(raw)
+    }
+
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async move {
+            let task_id = ctx.task_id();
             let guard = Arc::new(CompositeParkGuard::new());
-            let guarded_inner: Arc<dyn ToolHandler> = Arc::new(GuardedInnerTool {
-                inner: Arc::clone(&self.inner),
-                guard: Arc::clone(&guard),
-            });
-            let wrapped = self.bundle.wrap_tool(guarded_inner);
-            let output = wrapped.execute(arguments, ctx).await?;
+            {
+                let mut map = self.guards.lock().map_err(|err| {
+                    ExtensionError::execution(format!("park guard lock poisoned: {err}"))
+                })?;
+                map.insert(task_id, Arc::clone(&guard));
+            }
+            let _cleanup = GuardSlotCleanup {
+                guards: Arc::clone(&self.guards),
+                task_id,
+            };
+            let output = self.wrapped.execute(arguments, ctx).await?;
             guard.validate_outer(output)
         })
     }
@@ -214,21 +269,21 @@ impl ToolHandler for ParkGuardedTool {
         arguments: &'a JsonObject,
         ctx: &'a dyn ToolExecutionContext,
     ) -> BoxFuture<'a, Result<(), ExtensionError>> {
-        Box::pin(async move {
-            let wrapped = self.bundle.wrap_tool(Arc::clone(&self.inner));
-            wrapped.cancel(arguments, ctx).await
-        })
+        self.wrapped.cancel(arguments, ctx)
     }
 
-    fn subject(&self, arguments: &JsonObject, output: Option<&str>) -> Option<JsonValue> {
-        let wrapped = self.bundle.wrap_tool(Arc::clone(&self.inner));
-        wrapped.subject(arguments, output)
+    fn subject(
+        &self,
+        arguments: &JsonObject,
+        outcome: Option<&ToolSubjectOutcome>,
+    ) -> Option<JsonObject> {
+        self.wrapped.subject(arguments, outcome)
     }
 }
 
 #[derive(Default)]
 struct RegistryState {
-    generation: u64,
+    generation: MonotonicCounter,
     bundle_order: Vec<String>,
     bundles: BTreeMap<String, Arc<dyn ExtensionBundle>>,
 }
@@ -239,6 +294,9 @@ pub struct ExtensionRegistry {
     session: Session,
     task_registry: TaskRegistry,
     settings: HarnessSettings,
+    models: Option<ModelRouter>,
+    reporter: Reporter,
+    scheduler: Arc<RwLock<Option<TaskScheduler>>>,
 }
 
 impl std::fmt::Debug for ExtensionRegistry {
@@ -246,19 +304,45 @@ impl std::fmt::Debug for ExtensionRegistry {
         let count = self.inner.read().map_or(0, |g| g.bundles.len());
         f.debug_struct("ExtensionRegistry")
             .field("bundle_count", &count)
+            .field("reporter", &self.reporter)
             .finish_non_exhaustive()
     }
 }
 
 impl ExtensionRegistry {
     #[must_use]
-    pub fn new(session: Session, task_registry: TaskRegistry, settings: HarnessSettings) -> Self {
+    pub fn new(
+        session: Session,
+        task_registry: TaskRegistry,
+        settings: HarnessSettings,
+        models: Option<ModelRouter>,
+        reporter: Reporter,
+    ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(RegistryState::default())),
             session,
             task_registry,
             settings,
+            models,
+            reporter,
+            scheduler: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn attach_scheduler(&self, scheduler: TaskScheduler) {
+        if let Ok(mut guard) = self.scheduler.write() {
+            *guard = Some(scheduler);
+        }
+    }
+
+    pub fn detach_scheduler(&self) {
+        if let Ok(mut guard) = self.scheduler.write() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn scheduler(&self) -> Option<TaskScheduler> {
+        self.scheduler.read().ok().and_then(|g| g.clone())
     }
 
     #[must_use]
@@ -268,83 +352,68 @@ impl ExtensionRegistry {
 
     pub fn register(&self, bundle: Arc<dyn ExtensionBundle>) -> Result<(), ExtensionError> {
         let meta = bundle.metadata();
-        if meta.name.is_empty() || meta.name.starts_with(RESERVED_SYS_PREFIX) {
-            return Err(ExtensionError::invalid_input(format!(
-                "extension bundle name `{}` must be non-empty and must not use reserved `{RESERVED_SYS_PREFIX}` prefix",
-                meta.name
-            )));
-        }
-
-        let mut seen_tools = BTreeSet::new();
-        for tool in bundle.tools() {
-            let name = tool.descriptor().name;
-            if name.is_empty() || name.starts_with(RESERVED_SYS_PREFIX) {
-                return Err(ExtensionError::invalid_input(format!(
-                    "tool name `{name}` in extension `{}` must not be empty or use reserved `{RESERVED_SYS_PREFIX}` prefix",
-                    meta.name
-                )));
-            }
-            if !seen_tools.insert(name.clone()) {
-                return Err(ExtensionError::invalid_input(format!(
-                    "duplicate tool name `{name}` in extension `{}`",
-                    meta.name
-                )));
-            }
-        }
-
-        let mut seen_sections = BTreeSet::new();
-        for section in bundle.sections() {
-            let key = section.key().to_owned();
-            if key.is_empty() || !seen_sections.insert(key.clone()) {
-                return Err(ExtensionError::invalid_input(format!(
-                    "invalid or duplicate prompt section key `{key}` in extension `{}`",
-                    meta.name
-                )));
-            }
-        }
+        validate_bundle_local(&meta.name, &*bundle)?;
 
         let tasks = bundle.tasks();
-        let mut seen_tasks = BTreeSet::new();
-        for ext_task in &tasks {
-            let kind = ext_task.kind();
-            if kind.is_empty() || kind.starts_with(RESERVED_SYS_PREFIX) {
-                return Err(ExtensionError::invalid_input(format!(
-                    "task kind `{kind}` in extension `{}` must not be empty or use reserved `{RESERVED_SYS_PREFIX}` prefix",
-                    meta.name
-                )));
-            }
-            if !seen_tasks.insert(kind.to_owned()) {
-                return Err(ExtensionError::invalid_input(format!(
-                    "duplicate task kind `{kind}` in extension `{}`",
-                    meta.name
-                )));
-            }
-        }
-
         let new_kinds: BTreeSet<String> = tasks.iter().map(|t| t.kind().to_owned()).collect();
         let previous = {
             let mut guard = self.inner.write().map_err(|err| {
                 ExtensionError::execution(format!("extension registry lock poisoned: {err}"))
             })?;
-            guard.generation = guard.generation.saturating_add(1);
+            for (existing_name, existing_bundle) in &guard.bundles {
+                if existing_name == &meta.name {
+                    continue;
+                }
+                for existing_task in existing_bundle.tasks() {
+                    if new_kinds.contains(existing_task.kind()) {
+                        return Err(ExtensionError::invalid_input(format!(
+                            "task kind `{}` in extension `{}` conflicts with already registered extension `{existing_name}`",
+                            existing_task.kind(),
+                            meta.name
+                        )));
+                    }
+                }
+            }
+            let _next_gen = guard.generation.next_id().map_err(|err| {
+                ExtensionError::execution(format!("extension registry generation overflow: {err}"))
+            })?;
             if !guard.bundles.contains_key(&meta.name) {
                 guard.bundle_order.push(meta.name.clone());
             }
-            guard.bundles.insert(meta.name, bundle)
+            guard.bundles.insert(meta.name.clone(), bundle)
         };
+
         if let Some(old_bundle) = previous {
             for old_task in old_bundle.tasks() {
-                if !new_kinds.contains(old_task.kind()) {
-                    self.task_registry.unregister(old_task.kind());
+                if !new_kinds.contains(old_task.kind())
+                    && let Err(err) = self.task_registry.unregister(old_task.kind())
+                {
+                    self.reporter.emit_extension_error(
+                        None,
+                        None,
+                        Some(meta.name.clone()),
+                        format!(
+                            "failed to unregister replaced task `{}`: {err}",
+                            old_task.kind()
+                        ),
+                    );
                 }
             }
         }
         for ext_task in tasks {
-            self.task_registry.register(Arc::new(ExtensionTaskAdapter {
+            let adapter = Arc::new(ExtensionTaskAdapter {
+                extension_name: meta.name.clone(),
                 inner: ext_task,
                 session: self.session.clone(),
                 settings: self.settings.clone(),
-            }));
+                extensions: self.clone(),
+                reporter: self.reporter.clone(),
+                models: self.models.clone(),
+            });
+            let _gen = self
+                .task_registry
+                .register(adapter)
+                .map_err(|err| ExtensionError::execution(err.to_string()))?;
         }
         Ok(())
     }
@@ -354,20 +423,35 @@ impl ExtensionRegistry {
             let Ok(mut guard) = self.inner.write() else {
                 return;
             };
-            guard.generation = guard.generation.saturating_add(1);
+            if let Err(err) = guard.generation.next_id() {
+                self.reporter.emit_extension_error(
+                    None,
+                    None,
+                    Some(name.to_owned()),
+                    format!("extension registry generation overflow: {err}"),
+                );
+                return;
+            }
             guard.bundle_order.retain(|existing| existing != name);
             guard.bundles.remove(name)
         };
         if let Some(removed_bundle) = removed {
             for task_handler in removed_bundle.tasks() {
-                self.task_registry.unregister(task_handler.kind());
+                if let Err(err) = self.task_registry.unregister(task_handler.kind()) {
+                    self.reporter.emit_extension_error(
+                        None,
+                        None,
+                        Some(name.to_owned()),
+                        format!("failed to unregister task `{}`: {err}", task_handler.kind()),
+                    );
+                }
             }
         }
     }
 
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.inner.read().map_or(0, |g| g.generation)
+        self.inner.read().map_or(0, |g| g.generation.current())
     }
 
     #[must_use]
@@ -376,18 +460,8 @@ impl ExtensionRegistry {
             let Ok(guard) = self.inner.read() else {
                 return ResolvedAgent::default();
             };
-            let selected = match &agent.extensions {
-                Some(names) => names
-                    .iter()
-                    .filter_map(|name| guard.bundles.get(name).cloned())
-                    .collect(),
-                None => guard
-                    .bundle_order
-                    .iter()
-                    .filter_map(|name| guard.bundles.get(name).cloned())
-                    .collect(),
-            };
-            (guard.generation, selected)
+            let selected = select_extensions(agent.extensions.as_ref(), &guard);
+            (guard.generation.current(), selected)
         };
         let mut resolved = ResolvedAgent {
             generation,
@@ -421,32 +495,206 @@ impl ExtensionRegistry {
             }
         }
 
-        let mut wrapped_tools: BTreeMap<String, Arc<dyn ToolHandler>> = BTreeMap::new();
+        let wrapped_tools = self.apply_tool_wrappers(raw_tools, &selected);
+        classify_agent_tools(agent, wrapped_tools, &mut resolved);
+        resolved.sections = self.apply_section_wrappers(section_order, section_map, &selected);
+        resolved
+    }
+
+    fn apply_tool_wrappers(
+        &self,
+        raw_tools: BTreeMap<String, Arc<dyn ToolHandler>>,
+        selected: &[Arc<dyn ExtensionBundle>],
+    ) -> BTreeMap<String, Arc<dyn ToolHandler>> {
+        let mut wrapped_tools = BTreeMap::new();
         for (name, mut tool) in raw_tools {
-            let mut valid = true;
-            for bundle in &selected {
-                let candidate = bundle.wrap_tool(Arc::clone(&tool));
-                let candidate_desc = candidate.descriptor();
-                if candidate_desc.name != name {
-                    valid = false;
-                    break;
+            for bundle in selected {
+                let guards: ParkGuardMap = Arc::new(Mutex::new(BTreeMap::new()));
+                let guarded_inner: Arc<dyn ToolHandler> = Arc::new(GuardedInnerTool {
+                    inner: Arc::clone(&tool),
+                    guards: Arc::clone(&guards),
+                });
+                let wrapped = bundle.wrap_tool(Arc::clone(&guarded_inner));
+                if Arc::ptr_eq(&wrapped, &guarded_inner) {
+                    continue;
                 }
-                if !Arc::ptr_eq(&candidate, &tool) {
-                    tool = Arc::new(ParkGuardedTool {
-                        bundle: Arc::clone(bundle),
-                        inner: tool,
-                        descriptor: candidate_desc,
-                    });
+                let wrapped_desc = wrapped.descriptor();
+                if wrapped_desc.name != name {
+                    let ext_name = bundle.metadata().name;
+                    self.reporter.emit_extension_error(
+                        None,
+                        None,
+                        Some(ext_name.clone()),
+                        format!(
+                            "extension `{ext_name}` wrap_tool tampered tool name from `{name}` to `{}`; skipping wrapper",
+                            wrapped_desc.name
+                        ),
+                    );
+                    continue;
                 }
+                tool = Arc::new(ParkGuardedTool {
+                    wrapped,
+                    guards,
+                    descriptor: wrapped_desc,
+                });
             }
-            if valid {
-                wrapped_tools.insert(name, tool);
+            wrapped_tools.insert(name, tool);
+        }
+        wrapped_tools
+    }
+
+    fn apply_section_wrappers(
+        &self,
+        section_order: Vec<String>,
+        mut section_map: BTreeMap<String, Arc<dyn PromptSectionHandler>>,
+        selected: &[Arc<dyn ExtensionBundle>],
+    ) -> Vec<Arc<dyn PromptSectionHandler>> {
+        let mut out = Vec::new();
+        for key in section_order {
+            if let Some(mut sec) = section_map.remove(&key) {
+                for bundle in selected {
+                    let candidate = bundle.wrap_section(Arc::clone(&sec));
+                    if candidate.key() != key {
+                        let ext_name = bundle.metadata().name;
+                        self.reporter.emit_extension_error(
+                            None,
+                            None,
+                            Some(ext_name.clone()),
+                            format!(
+                                "extension `{ext_name}` wrap_section tampered section key from `{key}` to `{}`; skipping wrapper",
+                                candidate.key()
+                            ),
+                        );
+                        continue;
+                    }
+                    sec = candidate;
+                }
+                out.push(sec);
             }
         }
+        out
+    }
 
-        classify_agent_tools(agent, wrapped_tools, &mut resolved);
-        resolved.sections = apply_section_wrappers(section_order, section_map, &selected);
-        resolved
+    fn build_tool_context<'a>(
+        &self,
+        runtime: &'a TaskRuntime,
+        options: ToolContextOptions,
+    ) -> ScopedTaskContext<'a> {
+        ScopedTaskContext::new(
+            self.session.clone(),
+            self.settings.clone(),
+            self.clone(),
+            self.reporter.clone(),
+            self.models.clone(),
+            runtime,
+            ScopedContextConfig {
+                call_id: options.call_id,
+                wake: options.wake,
+                checkpoint: options.checkpoint,
+                caller_is_unsafe: options.caller_is_unsafe,
+                allow_nested_tools: options.allow_nested_tools,
+                output_limits: options.output_limits,
+                progress: options.progress.unwrap_or(true),
+                extension_name: None,
+            },
+        )
+    }
+}
+
+fn validate_bundle_local(name: &str, bundle: &dyn ExtensionBundle) -> Result<(), ExtensionError> {
+    if name.is_empty() || name.starts_with(RESERVED_SYS_PREFIX) {
+        return Err(ExtensionError::invalid_input(format!(
+            "extension bundle name `{name}` must be non-empty and must not use reserved `{RESERVED_SYS_PREFIX}` prefix"
+        )));
+    }
+
+    let mut seen_tools = BTreeSet::new();
+    for tool in bundle.tools() {
+        let tool_name = tool.descriptor().name;
+        if tool_name.is_empty() || tool_name.starts_with(RESERVED_SYS_PREFIX) {
+            return Err(ExtensionError::invalid_input(format!(
+                "tool name `{tool_name}` in extension `{name}` must not be empty or use reserved `{RESERVED_SYS_PREFIX}` prefix"
+            )));
+        }
+        if !seen_tools.insert(tool_name.clone()) {
+            return Err(ExtensionError::invalid_input(format!(
+                "duplicate tool name `{tool_name}` in extension `{name}`"
+            )));
+        }
+    }
+
+    let mut seen_sections = BTreeSet::new();
+    for section in bundle.sections() {
+        let key = section.key().to_owned();
+        if key.is_empty() || !seen_sections.insert(key.clone()) {
+            return Err(ExtensionError::invalid_input(format!(
+                "invalid or duplicate prompt section key `{key}` in extension `{name}`"
+            )));
+        }
+    }
+
+    let mut seen_tasks = BTreeSet::new();
+    for ext_task in bundle.tasks() {
+        let kind = ext_task.kind();
+        if kind.is_empty() || kind.starts_with(RESERVED_SYS_PREFIX) {
+            return Err(ExtensionError::invalid_input(format!(
+                "task kind `{kind}` in extension `{name}` must not be empty or use reserved `{RESERVED_SYS_PREFIX}` prefix"
+            )));
+        }
+        if !seen_tasks.insert(kind.to_owned()) {
+            return Err(ExtensionError::invalid_input(format!(
+                "duplicate task kind `{kind}` in extension `{name}`"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn select_extensions(
+    filter: Option<&SelectionFilter>,
+    state: &RegistryState,
+) -> Vec<Arc<dyn ExtensionBundle>> {
+    let names: Vec<String> = match filter {
+        None => state.bundle_order.clone(),
+        Some(SelectionFilter::Exact(list)) => list.clone(),
+        Some(SelectionFilter::Patch { add, remove }) => {
+            let removed: BTreeSet<&str> = remove.iter().map(String::as_str).collect();
+            let mut combined = state.bundle_order.clone();
+            for item in add {
+                if !combined.contains(item) {
+                    combined.push(item.clone());
+                }
+            }
+            combined
+                .into_iter()
+                .filter(|name| !removed.contains(name.as_str()))
+                .collect()
+        }
+    };
+    let mut seen = BTreeSet::new();
+    names
+        .into_iter()
+        .filter(|name| seen.insert(name.clone()))
+        .filter_map(|name| state.bundles.get(&name).cloned())
+        .collect()
+}
+
+fn passes_filter(filter: Option<&SelectionFilter>, name: &str) -> bool {
+    match filter {
+        None => true,
+        Some(SelectionFilter::Exact(allow)) => allow.iter().any(|n| n == name),
+        Some(SelectionFilter::Patch { remove, .. }) => !remove.iter().any(|n| n == name),
+    }
+}
+
+fn filter_explicitly_adds(filter: Option<&SelectionFilter>, name: &str) -> bool {
+    match filter {
+        None => false,
+        Some(SelectionFilter::Exact(allow)) => allow.iter().any(|n| n == name),
+        Some(SelectionFilter::Patch { add, remove }) => {
+            add.iter().any(|n| n == name) && !remove.iter().any(|n| n == name)
+        }
     }
 }
 
@@ -457,11 +705,7 @@ fn classify_agent_tools(
 ) {
     for (name, tool) in wrapped_tools {
         let desc = tool.descriptor();
-        let in_agent_tools = agent
-            .tools
-            .as_ref()
-            .is_none_or(|allow| allow.iter().any(|n| n == &name));
-        if !in_agent_tools {
+        if !passes_filter(agent.tools.as_ref(), &name) {
             continue;
         }
         if desc.callers.contains(&ToolCaller::Tools) {
@@ -469,71 +713,20 @@ fn classify_agent_tools(
         }
         if desc.callers.contains(&ToolCaller::Model) {
             let explicitly_enabled = agent.added_tools.iter().any(|n| n == &name)
-                || agent
-                    .model_tools
-                    .as_ref()
-                    .is_some_and(|allow| allow.iter().any(|n| n == &name))
-                || agent
-                    .tools
-                    .as_ref()
-                    .is_some_and(|allow| allow.iter().any(|n| n == &name));
-            let passes_model_filter = agent
-                .model_tools
-                .as_ref()
-                .is_none_or(|allow| allow.iter().any(|n| n == &name));
+                || filter_explicitly_adds(agent.model_tools.as_ref(), &name)
+                || matches!(
+                    agent.tools.as_ref(),
+                    Some(SelectionFilter::Exact(allow)) if allow.iter().any(|n| n == &name)
+                );
+            let passes_model_filter = passes_filter(agent.model_tools.as_ref(), &name);
 
-            if desc.deferred && !explicitly_enabled {
-                resolved.deferred.insert(name);
-            } else if passes_model_filter {
+            if passes_model_filter && (!desc.deferred || explicitly_enabled) {
                 resolved.tools.insert(name, tool);
+            } else if desc.deferred {
+                resolved.deferred.insert(name.clone());
+                resolved.deferred_descriptors.insert(name, desc);
             }
         }
-    }
-}
-
-fn apply_section_wrappers(
-    section_order: Vec<String>,
-    mut section_map: BTreeMap<String, Arc<dyn PromptSectionHandler>>,
-    selected: &[Arc<dyn ExtensionBundle>],
-) -> Vec<Arc<dyn PromptSectionHandler>> {
-    let mut out = Vec::new();
-    for key in section_order {
-        if let Some(mut sec) = section_map.remove(&key) {
-            let mut valid = true;
-            for bundle in selected {
-                let candidate = bundle.wrap_section(Arc::clone(&sec));
-                if candidate.key() != key {
-                    valid = false;
-                    break;
-                }
-                sec = candidate;
-            }
-            if valid {
-                out.push(sec);
-            }
-        }
-    }
-    out
-}
-
-impl ExtensionRegistry {
-    fn build_tool_context<'a>(
-        &self,
-        runtime: &'a TaskRuntime,
-        options: ToolContextOptions,
-    ) -> ScopedTaskContext<'a> {
-        let mut ctx = ScopedTaskContext::new(
-            self.session.clone(),
-            self.settings.clone(),
-            runtime,
-            options.call_id,
-            options.wake,
-            options.checkpoint,
-        );
-        if options.allow_nested_tools {
-            ctx = ctx.with_extensions(self.clone(), options.caller_is_unsafe);
-        }
-        ctx
     }
 }
 
@@ -552,6 +745,18 @@ impl GenerationExtensionPort for ExtensionRegistry {
         options: ToolContextOptions,
     ) -> Box<dyn ToolExecutionContext + 'a> {
         Box::new(self.build_tool_context(runtime, options))
+    }
+
+    fn run_end_context(&self, conversation_id: ConversationId) -> Box<dyn RunEndContext> {
+        Box::new(ScopedRunEndContext::new(
+            self.session.clone(),
+            conversation_id,
+            self.models.clone(),
+        ))
+    }
+
+    fn models(&self) -> Option<ModelRouter> {
+        self.models.clone()
     }
 }
 
