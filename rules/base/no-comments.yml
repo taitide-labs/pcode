@@ -6,8 +6,8 @@ files:
   - "apps/**/*.rs"
   - "backend/**/*.rs"
   - "client/**/*.rs"
-  - "contracts/**/*.rs"
   - "e2e/**/*.rs"
+  - "benches/**/*.rs"
 rule:
   any:
     - kind: line_comment

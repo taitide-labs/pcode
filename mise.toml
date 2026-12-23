@@ -54,7 +54,9 @@ run = [
   "cargo kani -p pcode-backend-core --output-format terse",
   "cargo kani -p pcode-contracts-core --output-format terse",
   "cargo kani -p pcode-delta --output-format terse",
+  "cargo kani -p pcode-model --output-format terse",
   "cargo kani -p pcode-durable-core --output-format terse",
+  "cargo kani -p pcode-harness-domain --output-format terse",
 ]
 
 [tasks.mutants]

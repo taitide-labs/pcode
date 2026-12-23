@@ -33,11 +33,11 @@ flowchart LR
 ## 前缀缓存隔离与用量账本
 
 - **`ModelToolDeclaration`**：仅包含模型可见三字段 `name`、`description` 与 `parameters_schema`。扩展侧的 `ToolDescriptor` 显式通过 `to_model_declaration()` 投影，将重放策略、调用方限制、输出截断与命名空间等应用元数据彻底隔离在模型前缀之外，避免非模型属性变更击穿上游 KV-Cache。
-- **`ModelUsage` 与 `ModelCost`**：完整覆盖 `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`cache_write_1h_tokens`、`reasoning_tokens`、`total_tokens` 与分项成本，并实现 `AddAssign` 以供会话级与跨会话级用量汇总。
+- **`ModelUsage` 与 `ModelCost`（`PicoUsd` 定点金额）**：完整覆盖 `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`cache_write_1h_tokens`、`reasoning_tokens`、`total_tokens` 与分项成本。分项与总成本统一采用定点皮美元新类型 `PicoUsd(u64)`（$10^{-12}$ USD，见 [ADR-0009](/docs/adr/0009-fixed-point-pico-usd-model-cost.md)），精确覆盖低价缓存单 Token 成本、消除浮点累加漂移，并使全消息树满足完整 `Eq` 约束。
 
 ## 供应商接口、动态路由与调用选项
 
-- **`ModelInfo` 与 `ModelRef`**：以 `ModelRef { provider, model_id }` 标识模型，通过 `ModelInfo` 暴露 `api`、`context_window`、`max_output_tokens`、`supports_reasoning` 与 `input_modalities`，支撑窗口自适应压缩与多模态校验。
+- **`ModelInfo` 与 `ModelRef`**：`ModelRef` 通过私有字段与受检构造（`ModelRef::try_new` / `ModelRef::parse` 及自定义 `Deserialize`）强制校验 `provider` 与 `model_id` 非空、不含 NUL 字节且 `provider` 不含 `'/'` 分隔符；`ModelInfo` 暴露 `api`、`context_window`、`max_output_tokens`、`supports_reasoning` 与 `input_modalities`，支撑窗口自适应压缩与多模态校验。
 - **`ModelCallOptions`**：携带两项运行时控制能力：
   - `cancel: CancelToken`：来自 `contracts/core` 的零 `tokio` 协作取消令牌，用于在运行中止或会话关闭时即时中断流式请求。
   - `on_payload: Option<PayloadTransformFn>`：签名为 `Fn(&ModelInfo, JsonValue) -> BoxFuture<Result<JsonValue, ModelProviderError>>`，由具体供应商适配器在拼装完厂商原生线级请求体后、发送前执行（含内部重试重建载荷时重跑），将 `before_provider_request` 精确落在厂商原生协议面上。

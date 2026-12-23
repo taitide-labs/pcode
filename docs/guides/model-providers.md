@@ -30,7 +30,7 @@ pcode-model.workspace = true
 
 - **中途差量系统消息（`SystemMessage`）**：
   - 若目标厂商协议支持在对话中途插入 `system` 角色消息，按原位序列化发送以最大化命中上游提示前缀缓存；
-  - 若目标厂商仅支持顶层单一系统提示字段（例如要求 `system` 作为顶层参数），在适配器内按顺序重放全部 `SystemMessage` 的 `sections`、`tools_added` 与 `tools_removed`，折叠合并为顶层系统提示与最终工具声明列表。
+  - 若目标厂商仅支持顶层单一系统提示字段（例如要求 `system` 作为顶层参数），在适配器内按顺序重放全部 `SystemMessage` 的 `sections`、`tools_removed` 与 `tools_added`（同名工具 Schema 更新会同时出现在两者中，必须**先执行 `tools_removed`，再执行 `tools_added`**），折叠合并为顶层系统提示与最终工具声明列表。
 - **深度思考签名与多模态块**：将 `ThinkingBlock.thinking_signature` 与 `redacted` 按厂商协议原样回传以维持多轮推理连续性；在发送 `ImageBlock` 前按 `ModelInfo.input_modalities` 校验能力边界。
 - **错误分类**：将上游失败准确映射为 `ModelProviderError` 的对应变体——限流与瞬时网络故障映射为 `Retryable`（由内核持久退避重试），上下文超限映射为 `ContextOverflow`（触发内核溢出压缩一次后重试），鉴权失败或非法参数映射为 `Fatal`。
 

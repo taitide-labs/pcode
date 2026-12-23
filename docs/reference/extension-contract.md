@@ -37,7 +37,7 @@
   - `before_tool(&ToolHookCall, &dyn HookContext)` 与 `after_tool(&ToolHookCall, &AfterToolInput, &dyn HookContext)`：`ToolHookCall` 携带 `parent: Option<ParentCallRef>` 以区分模型直调与嵌套工具调用；`AfterToolInput` 与 `AfterToolDecision` 完整覆盖 `output`、`structured_output`、`details`、`diagnostics`、`usage`、`is_error` 与 `control`
   - `after_tools(EntryId, &[EntryId], &dyn HookContext)`
   - `after_run(&RunSummary, &dyn HookContext)`（`RunSummary { reason, first, answer, last }`）
-  - `on_run_end(&RunEnd, &dyn RunEndContext)`（`RunEnd::Answered` 含 `cut: Option<RunCut>`，`RunEnd::Unanswered` 含原因与条目区间）
+  - `on_run_end(&RunEnd, &dyn RunEndContext) -> BoxFuture<Result<(), ExtensionError>>`（`RunEnd::Answered` 含 `cut: Option<RunCut>`，`RunEnd::Unanswered` 含原因与条目区间；由宿主在提交发布后异步派发，错误路由至 `Reporter` 并在 `Session::close` 时配合 `CancelToken` 安全排空）
   - `before_compact(&BeforeCompactInput, &dyn HookContext)`（同时提供 `entries: Vec<EntryRecord>` 与 `messages: Vec<ModelMessage>`）
 - **自定义持久任务（`ExtensionTaskHandler`）**：提供版本号、可选 `migrate`、`initial_checkpoint`、`run_phase` 与 `run_abort`。
 
@@ -48,7 +48,7 @@
 ```mermaid
 flowchart LR
     HC["HookContext: 只读文档/条目/信号/AgentSnapshot/ModelRouter + now + memo"]
-    REC["RunEndContext: 只读文档/条目/ModelRouter + now（纯同步观测）"]
+    REC["RunEndContext: 只读文档/条目/ModelRouter + now（发布后异步观测）"]
     TEC["ToolExecutionContext: 继承 HookContext + CancelToken + 流式窗口 + commit_batch + 多轮子会话控制 + 嵌套 execute_tool"]
     ETR["ExtensionTaskRuntime: 继承 HookContext + CancelToken + memo_get + 原子 commit + 子任务控制与上报"]
 
@@ -58,7 +58,7 @@ flowchart LR
 
 - **`HookContext` 历史一致性约束**：刻意不暴露活跃上下文投影 `context()`。活跃窗口会随并发压缩与重置移动，钩子需要历史依据时只能通过 `get_entry(id)`、`list_entries(query)` 与 `snapshot_doc(address)` 读取已提交快照。`models()` 提供可选 `ModelRouter` 供钩子或工具按需路由模型调用。
 - **声明式原子提交批 `ExtensionCommitBatch`**：为杜绝多次独立写入在崩溃后状态撕裂，协议将所有自定义写操作收敛为 `ExtensionWriteOp` 序列，经 `ToolExecutionContext::commit_batch(batch)` 或 `ExtensionTaskRuntime::commit(batch, next_state)` 在单次两阶段事务内原子落盘并返回 `ExtensionCommitReceipt`：
-  - 支持 `UpsertCustomDoc`、`DeleteCustomDoc`、`AppendCustomEntry`、`CreateTask`（含 `key`、`background`、`abandon_on_restart`）、`DeliverSignal`、`AdmitSubmission`（携带强类型多模态 `ExtensionSubmitDraft`）与 `CreateOwnedConversation`。
+  - 支持 `UpsertCustomDoc`、`DeleteCustomDoc`、`AppendCustomEntry`、`CreateTask`（含 `key`、`background`、`abandon_on_restart`）、`DeliverSignal`、`AdmitSubmission`（携带强类型多模态 `ExtensionSubmitDraft`）与 `CreateOwnedConversation`（携带强类型 `AgentPatch`、`FieldPatch`、`SelectionFilter` 与 `CompactionSettings`；`FieldPatch::Unchanged` 仅允许作为结构体字段省略，独立序列化显式报错以防止静默退化为 `Clear`）。
   - 批内 `create_owned_conversation` 返回 `LocalConvRef`，后续操作可通过 `BatchConversationTarget::Created(LocalConvRef)` 在同一事务内引用刚创建的子会话。
   - 适配器在事务前校验全部非 `sys.` ACL 与引用合法性，在 `ReadTx` 阶段对既有会话的 `AdmitSubmission` 预读准入（杜绝 TOCTOU），在 `WriteTx` 阶段按序落盘并原子推进任务状态。
 - **`ToolExecutionContext` 流式窗口与多轮 Subagent 控制**：

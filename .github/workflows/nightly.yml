@@ -114,6 +114,8 @@ jobs:
             --no-times
           rc=$?
           set -e
+          mkdir -p target/mutants/mutants.out
+          echo "$rc" > target/mutants/mutants.out/exit_code.txt
           case "$rc" in
             0|2|3) ;;
             *) exit "$rc" ;;
@@ -162,13 +164,16 @@ jobs:
       - name: Aggregate mutation report
         shell: bash
         run: |
-          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import os
           import pathlib
+          import sys
 
           base = pathlib.Path("mutants-artifacts")
           totals = {"caught": 0, "missed": 0, "timeout": 0, "unviable": 0}
           by_crate = {}
           missed_by_file = {}
+          unexpected_shards = []
           shards = sorted(base.glob("mutants-shard-*"))
 
           def classify_crate(file_path: str) -> tuple[str, float]:
@@ -201,6 +206,11 @@ jobs:
               out = shard / "mutants.out"
               if not out.exists():
                   out = shard
+              rc_file = out / "exit_code.txt"
+              if rc_file.exists():
+                  rc_val = rc_file.read_text().strip()
+                  if rc_val not in ("0", "2"):
+                      unexpected_shards.append((shard.name, rc_val))
               for key in totals:
                   p = out / f"{key}.txt"
                   if not p.exists():
@@ -220,46 +230,76 @@ jobs:
 
           viable = totals["caught"] + totals["missed"] + totals["timeout"]
           strict_rate = (totals["caught"] * 100.0 / viable) if viable else 0.0
-          eff_rate = ((totals["caught"] + totals["timeout"]) * 100.0 / viable) if viable else 0.0
 
-          print("## Mutation Testing Summary")
-          print("")
-          print(f"- Shards collected: **{len(shards)}**")
-          print(f"- Kill rate (caught / viable): **{totals['caught']}/{viable} ({strict_rate:.1f}%)**")
-          print(f"- Effective kill rate ((caught + timeout) / viable): **{totals['caught'] + totals['timeout']}/{viable} ({eff_rate:.1f}%)**")
-          print("")
-          print("| Caught | Missed | Timeout | Unviable |")
-          print("| ---: | ---: | ---: | ---: |")
-          print(f"| {totals['caught']} | {totals['missed']} | {totals['timeout']} | {totals['unviable']} |")
+          lines_out = [
+              "## Mutation Testing Summary",
+              "",
+              f"- Shards collected: **{len(shards)}**",
+              f"- Strict kill rate (`caught / viable`): **{totals['caught']}/{viable} ({strict_rate:.1f}%)**",
+              "",
+              "| Caught | Missed | Timeout | Unviable |",
+              "| ---: | ---: | ---: | ---: |",
+              f"| {totals['caught']} | {totals['missed']} | {totals['timeout']} | {totals['unviable']} |",
+          ]
 
+          below_crates = []
           if by_crate:
-              print("")
-              print("### Per-Crate Effective Kill Rate")
-              print("")
-              print("| Crate | Caught | Missed | Timeout | Unviable | Effective Kill Rate | Baseline | Status |")
-              print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+              lines_out.extend([
+                  "",
+                  "### Per-Crate Strict Kill Rate (`caught / viable`)",
+                  "",
+                  "| Crate | Caught | Missed | Timeout | Unviable | Strict Kill Rate | Baseline | Status |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+              ])
               for label, stats in sorted(by_crate.items()):
                   c_viable = stats["caught"] + stats["missed"] + stats["timeout"]
                   if c_viable:
-                      c_eff = (stats["caught"] + stats["timeout"]) * 100.0 / c_viable
-                      rate_str = f"{c_eff:.1f}%"
-                      status = "PASS" if c_eff >= stats["target"] else "BELOW"
+                      c_strict = stats["caught"] * 100.0 / c_viable
+                      rate_str = f"{c_strict:.1f}%"
+                      status = "PASS" if c_strict >= stats["target"] else "BELOW"
+                      if status == "BELOW":
+                          below_crates.append((label, c_strict, stats["target"]))
                   else:
                       rate_str = "N/A"
                       status = "N/A"
-                  print(
+                  lines_out.append(
                       f"| `{label}` | {stats['caught']} | {stats['missed']} | {stats['timeout']} "
                       f"| {stats['unviable']} | {rate_str} | >= {stats['target']:.0f}% | {status} |"
                   )
 
           if missed_by_file:
-              print("")
-              print("### Top Missed Files")
-              print("")
-              print("| Missed | File |")
-              print("| ---: | --- |")
+              lines_out.extend([
+                  "",
+                  "### Top Missed Files",
+                  "",
+                  "| Missed | File |",
+                  "| ---: | --- |",
+              ])
               for file_path, count in sorted(missed_by_file.items(), key=lambda item: (-item[1], item[0]))[:15]:
-                  print(f"| {count} | `{file_path}` |")
+                  lines_out.append(f"| {count} | `{file_path}` |")
+
+          report = "\n".join(lines_out) + "\n"
+          summary_env = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_env:
+              pathlib.Path(summary_env).open("a", encoding="utf-8").write(report)
+          print(report)
+
+          if not shards:
+              print("error: no mutation shards collected", file=sys.stderr)
+              sys.exit(1)
+          if unexpected_shards:
+              print(f"error: mutation shards exited unexpectedly: {unexpected_shards}", file=sys.stderr)
+              sys.exit(1)
+          if totals["timeout"] > 0:
+              print(f"error: {totals['timeout']} timed-out mutants detected", file=sys.stderr)
+              sys.exit(1)
+          if below_crates:
+              for label, rate, target in below_crates:
+                  print(
+                      f"error: crate `{label}` strict kill rate {rate:.1f}% is below baseline {target:.0f}%",
+                      file=sys.stderr,
+                  )
+              sys.exit(1)
           PY
 
   kani:

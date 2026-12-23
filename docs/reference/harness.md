@@ -41,7 +41,7 @@ flowchart TB
 
 所有外部输入统一建模为 `SubmitDraft`：`Input`（内容升级为多模态 `Vec<UserContentBlock>`，默认落为 `sys.user`）、`Write`（追加条目、`head` 或 `edits`）与 `Continue`（空闲续跑）：
 
-- **两阶段事务内准入（`prepare_admit` / `commit_admit`）**：遵循 Rust 两阶段消费式 Typestate（[ADR-0002](/docs/adr/0002-two-phase-typestate-transaction.md)），外部调用方与 `ExtensionCommitBatch` 在 `ReadTx` 阶段调用 `prepare_admit` 完成草稿校验、会话存在检查、`RequestId` 幂等去重与 `active_start` 链上预读（消除事务外读取导致的 TOCTOU 竞态），再在 `WriteTx` 阶段调用 `commit_admit` 结合批内前序写入的 `staged_head` 原子落位。
+- **两阶段事务内准入（`prepare_admit` / `commit_admit`）**：遵循纯同步两阶段消费式 Typestate（[ADR-0007](/docs/adr/0007-flat-combining-sync-typestate-commit-line.md)），外部调用方与 `ExtensionCommitBatch` 在同步 `ReadTx` 阶段调用 `prepare_admit` 完成草稿校验、会话存在检查、`RequestId` 幂等去重与 `active_start` 链上预读（消除事务外读取导致的 TOCTOU 竞态），再在 `WriteTx` 阶段调用 `commit_admit` 结合批内前序写入的 `staged_head` 原子落位。
 - **幂等与句柄**：同会话重复 `RequestId` 返回既有 `Submission` 且不二次入队；跨类型复用同 `RequestId` 拒绝。`wait_submission` 采用先订阅 `observe_commits()` 后读取状态的方式消除丢失唤醒，非只读暂停态自动触发调度驱动。`abort_submission` 对 `Queued` 原子撤回，已落位返 `AlreadyPlaced`，终态返 `Settled`。
 - **繁忙定义与排队**：会话是否繁忙唯一由会话文档 `sys.live`（`Latest + Initial`）中 `run` 状态决定（含等待 `after_run` 期间）。`WhenBusy::Reject` 报 `ConversationBusy`；`WhenIdle::Reject` 在空闲（含收件箱 `sys.inbox` 非空时）报 `ConversationIdle`。
 - **纯展示写快路径与空闲非空队列**：无 `model`/`head`/`edits` 的纯展示 `Write`，只要队列前方无未落位 `reset`，无论忙闲直接落盘结案；前方有 `reset` 则排在其后。空闲但 `sys.inbox` 非空时，新 `Input`、非纯展示 `Write` 与 `Continue` 均排在已有排队项之后，并在同提交执行 `Final` 边界（`Continue` 承接 `run_failure.first`）。
@@ -76,7 +76,8 @@ flowchart TB
 
 - **原地重载**：`ExtensionRegistry::register()` 原子校验单扩展内工具与段落键唯一、全局任务名唯一且不占用 `sys.`；通过后原地替换并保持安装顺序、注销旧版已移除的任务处理器并唤醒挂起门禁；卸载重装追加末尾。
 - **`SelectionFilter` 与 `AgentPatch` 子会话继承**：`AgentState` 的 `extensions`、`tools` 与 `model_tools` 使用 `SelectionFilter`（`Exact(Vec<String>) | Patch { add, remove }`）。代理配置持久化于会话文档 `sys.agent`（`Rewindable + AsOf`）。新建 `task-owned` 子会话先复制 owner 所在会话的 `sys.agent`，再通过 `AgentPatch`（每字段采用 `FieldPatch::Unchanged | Set | Clear`）执行字段级合并覆写；无 owner 顶层会话基于默认值应用补丁。
-- **有序段落与 `ModelToolDeclaration` 前缀缓存隔离**：`SystemMessage.sections` 采用有序 `Vec<(String, Option<String>)>`，严格按扩展注册序渲染，后装同名键原地覆写，`instructions` 恒在末尾。工具声明经 `ToolDescriptor::to_model_declaration()` 剥离应用元数据，仅保留 `name`、`description` 与 `parameters_schema`。只要段落文本与模型工具声明无实质变化（仅顺序变化不算），**绝不追加新 `sys.system`**。若活跃上下文存在 `head` 且其后尚无 `sys.system`，`Prepare` 写入完整基线并对活跃区间内更早的旧 `sys.system` 追加 `ContextEdit::Omit`。
+- **有序段落、保序工具列表与 `ModelToolDeclaration` 前缀缓存隔离**：`SystemMessage.sections` 采用有序 `Vec<(String, Option<String>)>`，严格按扩展注册序渲染，后装同名键原地覆写，`instructions` 恒在末尾。模型可见工具严格按扩展非延迟声明序排列，通过 `AddTools` 解锁的延迟工具按 `AgentState.added_tools` 顺序追加在末尾，严禁按字典序重排破坏前缀缓存。工具声明经 `ToolDescriptor::to_model_declaration()` 剥离应用元数据，仅保留 `name`、`description` 与 `parameters_schema`。只要段落文本与模型工具声明无实质变化，**绝不追加新 `sys.system`**。`Prepare` 阶段先计算待写 `PromptDiff` 再评估压缩阈值；生成的 `sys.system` 条目将 `SystemMessage.content` 置空且不在 `EntryDraft.data` 中重复保存第二份 `PromptDiff`。若活跃上下文存在 `head` 且其后尚无 `sys.system`，`Prepare` 写入完整基线并对活跃区间内更早的旧 `sys.system` 追加 `ContextEdit::Omit`。
+- **增量上下文窗口缓存（`ContextWindowCache`）**：按会话缓存活跃头起点、已定型不可变消息前缀与增量尾窗口，`Prepare`、`Request` 与 `Settle` 共享增量投影，避免每轮重复全表扫描历史条目；冷启动时通过 `idx_entries_active_heads` 部分索引直接定位活跃起点。
 - **模型路由与原生载荷改写**：`Harness` 通过线程安全 `ModelRouter` 按 `ModelRef.provider` 动态分发并支持运行时热注册；`before_provider_request` 经 `ModelCallOptions::on_payload` 作用于厂商原生线级请求载荷（含重试重建载荷时重跑）；`ModelInfo.context_window` 支撑窗口自适应的后台与阻塞压缩阈值。
 - **提供商亲和**：每个新会话与分叉会话在 `sys.provider`（`Latest + Initial`）中生成确定性可追踪的 `session_id`，供生成与压缩请求维持上游缓存亲和性。
 
@@ -92,7 +93,7 @@ flowchart TB
 | `before_tool` | 意图落盘前传入含 `parent: Option<ParentCallRef>` 的 `ToolHookCall` 链式改写参数，首个 `Block`/`Sleep` 终止链，抛错转 `Block`；**唤醒或注册表重载后必须从头重跑全链** |
 | `after_tool` | 工具任务亲自写入的每个结果（含错误、`interrupted`、`invalid_park`、`aborted`，除超 `restart_limit` 最后一次）必经此链，完整透传 `parent`、`structured_output` 与 `diagnostics` |
 | `after_tools` / `after_run` | 收集所有扩展请求的非 `sys.*` 子任务并校验已安装；`after_run` 接收 `RunSummary { reason, first, answer, last }`（含 `Terminate` 回合） |
-| `on_run_end` | 运行结束提交发布后触发一次的纯同步观测回调，接收 `RunEnd`（含 `cut`）与只读 `RunEndContext`，永不 `await`，进程内恰好一次 |
+| `on_run_end` | 运行结束提交发布后经统一收尾附注异步触发（覆盖 `Answered`、`Unanswered` 及调度器 `Faulted`/`Orphaned` 终态），接收 `RunEnd` 与只读 `RunEndContext`，错误路由至 `Reporter::emit_extension_error`，关闭时配合 `CancelToken` 排空或取消 |
 | `before_compact` | 选定压缩切点后、摘要模型调用前运行，传入 `entries` 与 `messages`，首个决策（`Decline` 或 `Summary`）生效 |
 
 统一故障出口通过 `HarnessHostOptions::on_report` 与 `Harness::report()` 暴露，完整透传至扩展适配层，归类**内核与宿主核心故障**（`storage_failed`、`task_faulted`、`task_interrupted`、`migration_failed`、`task_outdated`、`host_error`）与**扩展及监听器错误**（`task_error`、`extension_error`、`listener_error`），归因 `conversation_id`、`task_id` 与 `extension`。
@@ -125,7 +126,7 @@ stateDiagram-v2
     Drain --> [*]: "Final 边界启继任或清空 live.run"
 ```
 
-- **结构化块增量流式**：模型以 `ModelStreamEvent` 发射文本、思考增量、思考签名与工具调用增量，更新按块存储的 `LiveGenerationMessage.blocks`；连续文本与思考增量经 `pcode-delta` 的 `Change::append_text` 直接对目标块路径增量追加，避免长回复整串拷贝与全量 diff。中止或异常终态时，部分流在同一事务内通过 `into_aborted_assistant()` 转为 `stop_reason = Aborted` 的 `sys.assistant`、入账 `sys.usage` 并清空部分流。
+- **结构化块增量流式**：模型以 `ModelStreamEvent` 发射文本、思考增量、思考签名与工具调用增量，通过内置文档强类型增量修改器直接更新 `sys.live` 并发射精确 `Op::AppendString` / `Op::Set` / `Op::Delete`（仅当旧字段存在时发射 `Delete`），彻底避免全量 JSON 往返与整树差分。中止或异常终态时，所有清除 `live.run` 的路径（含调度器 `Faulted`/`Orphaned` 兜底清理）统一经单点收尾函数转存部分流、执行 `after_failed_run` 策略并在发布后派发 `on_run_end`。
 - **前置检查、压缩与延迟轮询**：解析不到模型报 `no_model`；活跃上下文不以 `user` 或 `tool_result` 结尾失败 `nothing_to_answer`。基于 `ModelInfo.context_window` 触发后台压缩（不阻塞请求）或阻塞压缩（溢出压缩最多一次，`compacted` 跨重启保留）。供应商返回 deferred handle 时进入 `Poll` 休眠轮询，中止时调用 `cancel_deferred`。
 - **`max_turns` 预算与失败原因**：仅计工具轮次；触达上限仍跑 `on_yield`；`Terminate`/`Handoff` 走 `Finish -> after_run -> Drain -> on_run_end` 按 `Done` 结算。`sys.live.run_failure` 精确覆盖 10 种规范枚举（`model_error`、`no_model`、`aborted`、`reset`、`faulted`、`orphaned`、`interrupted`、`restart_limit`、`nothing_to_answer`、`turn_limit`），仅在后续独立新运行启动时清除。
 
@@ -153,7 +154,7 @@ stateDiagram-v2
 压缩严格遵守非破坏原则：摘要旧前缀并追加携带 `head = first_kept` 的 `sys.compaction` 条目逻辑截断活跃区间。
 
 - **安全切点与策略解析**：倒序累加 Token 至 `keep_recent_tokens`；合法切点仅限 `user`/`assistant`，绝不切开 `assistant` 与其相邻 `tool_result`。策略按「会话 `model_overrides` -> 全局 `model_overrides` -> 会话自身 -> 全局默认」解析。
-- **`O(1)` 检查点与单事务防 TOCTOU 落位**：`Summarize` 检查点仅存 `(tail, first_kept)` 与锁定参数，每次从不可变 `at = tail` 重构文本并以 `cache_retention = None` 请求。阻塞压缩在单次 `WriteTx` 内校验 `first_kept >= active_range_start`；后台压缩经幂等 `RequestId = "compaction:<task_id>"` 准入。仅在摘要真实成功落位时清除 `sys.live.compaction_failure`。
+- **`O(1)` 检查点与单事务防 TOCTOU 落位**：`Select` 阶段将解析后的模型引用与 `thinking_level` 固化至 `Summarize` 检查点，仅存 `(tail, first_kept, model, thinking_level)`，每次从不可变 `at = tail` 重构文本并以 `cache_retention = None` 请求，摘要文本以 `<summary>...</summary>` 标签封装以区分普通用户消息。阻塞压缩在单次 `WriteTx` 内校验 `first_kept >= active_range_start`；后台压缩经幂等 `RequestId = "compaction:<task_id>"` 准入。仅在摘要真实成功落位时清除 `sys.live.compaction_failure`。
 
 ---
 
@@ -161,8 +162,8 @@ stateDiagram-v2
 
 ### 7.1 增量视图与用量查询
 
-- **`ConversationView` SQL 游标下推**：初始化按分叉祖先链分段调用 `scan_entries` 下推 SQL `WHERE`/`ORDER BY`/`LIMIT`，不再全量扫描转录。
-- **共享增量 reactive mount（`watch_conversation_view` / `ConversationViewWatch`）**：在提交线读事务内原子捕获基线并调用 `observe_commits()` 订阅提交发布流，增量维护 `{ conversation, entries, before, docs }`；追加超过 `window.max` 时裁切至 `window.min` 并推进 `before`；窗口参数经 `ValidatedWindow` 强制校验 `min >= 1 && max >= min`。
+- **`ConversationView` 无锁快照与 SQL 游标下推**：初始化直接读取 `PublishedSnapshot`（含 `DeferredOverlay`）并按分叉祖先链分段经只读 WAL 通道调用 `scan_entries` 下推 SQL `WHERE`/`ORDER BY`/`LIMIT`，不占用写提交线且不全量扫描转录。
+- **共享增量 reactive mount（`watch_conversation_view` / `ConversationViewWatch`）**：先订阅 `observe_commits()` 再从无锁只读通道捕获基线，增量维护 `{ conversation, entries, before, docs }`；追加超过 `window.max` 时裁切至 `window.min` 并推进 `before`；窗口参数经 `ValidatedWindow` 强制校验 `min >= 1 && max >= min`。
 - **会话与跨会话用量**：`usage(conversation_id)` 读取会话 `sys.usage` 文档（含 `models`、`tools` 与完整 `ModelUsage` 分项）；`session_usage()` 跨全会话聚合 `UsageState` 用量账本。
 - **`TaskGraph`、`inspect()` 与 `root()`**：只读投影活任务、owned conversations、`Blocked` 原因与 `Wake`；`root()` 幂等获取或创建 `ROOT_CONVERSATION_ID`。
 
