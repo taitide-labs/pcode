@@ -9,6 +9,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pcode-contracts-core.workspace = true
 pcode-delta.workspace = true
 pcode-durable-core.workspace = true
+pcode-extension.workspace = true
+pcode-model.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

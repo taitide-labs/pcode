@@ -1,9 +1,17 @@
 pub mod api;
 
 pub use api::{
-    AfterFailedRunPolicy, AgentState, CompactionReason, CompactionResult, CompactionSettings,
-    ConversationAbortResult, ConversationView, ConversationWindow, HarnessSettings, InboxItem,
-    OnAbortPolicy, QueueMode, RetrySettings, RunFailureReason, SubmissionNotify, SubmitDraft,
-    SubmitOutcome, TaskGraph, TaskGraphNode, TaskGraphState, ToolExecutionMode, WhenBusy, WhenIdle,
-    WithdrawnInput,
+    AfterFailedRunPolicy, AgentPatch, AgentState, CompactionOverride, CompactionReason,
+    CompactionResult, CompactionSettings, ConversationAbortResult, ConversationView,
+    ConversationWindow, FieldPatch, HarnessSettings, InboxItem, PublicContractError, QueueMode,
+    ResolvedCompactionPolicy, RetrySettings, RunFailureReason, SubmitDraft, SubmitOutcome,
+    TaskGraph, TaskGraphNode, TaskGraphState, UsageState, WithdrawnInput,
 };
+pub use pcode_contracts_core::{
+    AbortScope, OnAbortPolicy, SelectionFilter, SubmissionNotify, ToolExecutionMode, WhenBusy,
+    WhenIdle,
+};
+pub use pcode_extension::{
+    HarnessReport, ReportKind, RunCut, RunEnd, RunSummary, ToolControl, ToolDiagnostic,
+};
+pub use pcode_model::{ModelCost, ModelRef, ModelUsage, UserContentBlock};
