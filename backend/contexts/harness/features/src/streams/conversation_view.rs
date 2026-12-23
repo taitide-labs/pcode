@@ -154,7 +154,7 @@ impl ConversationViewWatch {
                         changed = true;
                     }
                 }
-                StorageWrite::DocumentChange { id, content } => {
+                StorageWrite::DocumentChange { id, content, .. } => {
                     if self.apply_doc_change(id, content) {
                         changed = true;
                     }

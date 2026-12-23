@@ -234,6 +234,8 @@ fn assert_documents_delta_and_as_of_copy(storage: &dyn Storage) -> Option<Seq> {
                     },
                 ],
             },
+            rev_idx: None,
+            prune_prior_revisions: false,
         }]],
     );
     assert!(r_delta.first().is_some_and(|(_, s)| *s > seq1));

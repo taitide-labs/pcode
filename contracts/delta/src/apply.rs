@@ -168,7 +168,11 @@ fn apply_delete(root: &mut JsonValue, path: &NonEmptyPath) -> Result<(), DeltaEr
     let (parent, last) = resolve_parent_and_last(root, path)?;
     match (parent, last) {
         (JsonValue::Object(map), Segment::Key(key)) => {
-            map.remove(key.as_str());
+            if map.remove(key.as_str()).is_none() {
+                return Err(DeltaError::UnresolvablePath {
+                    detail: format!("missing object key `{}`", key.as_str()),
+                });
+            }
             Ok(())
         }
         (JsonValue::Array(arr), Segment::Index(idx)) => {
@@ -214,6 +218,13 @@ fn apply_truncate(
     if count == 0 {
         return Ok(());
     }
+    let char_len = existing.chars().count();
+    if count > char_len {
+        return Err(DeltaError::IndexOutOfBounds {
+            index: count,
+            len: char_len,
+        });
+    }
     let byte_offset = existing
         .char_indices()
         .nth(count)
@@ -232,9 +243,20 @@ fn apply_splice(
     let JsonValue::Array(arr) = resolve_mut(root, path)? else {
         return Err(DeltaError::TypeMismatch { expected: "array" });
     };
-    let start = index.min(arr.len());
-    let end = start.saturating_add(remove).min(arr.len());
-    arr.splice(start..end, items.iter().cloned());
+    let len = arr.len();
+    if index > len {
+        return Err(DeltaError::IndexOutOfBounds { index, len });
+    }
+    let end = index
+        .checked_add(remove)
+        .ok_or(DeltaError::IndexOutOfBounds {
+            index: usize::MAX,
+            len,
+        })?;
+    if end > len {
+        return Err(DeltaError::IndexOutOfBounds { index: end, len });
+    }
+    arr.splice(index..end, items.iter().cloned());
     Ok(())
 }
 

@@ -112,7 +112,12 @@ fn sqlite_materialize_doc_after_revisions(bencher: divan::Bencher<'_, '_>, revis
                 }],
             }
         };
-        let batch = vec![vec![StorageWrite::DocumentChange { id: did, content }]];
+        let batch = vec![vec![StorageWrite::DocumentChange {
+            id: did,
+            content,
+            rev_idx: None,
+            prune_prior_revisions: false,
+        }]];
         let _outcome = storage.commit(&batch, &mut |_, _| {}).expect("commit rev");
     }
 

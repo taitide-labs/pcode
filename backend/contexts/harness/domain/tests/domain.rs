@@ -83,6 +83,8 @@ fn checkpoints_and_model_messages_roundtrip_strictly() {
         tail: eid(99),
         first_kept: eid(50),
         attempt: 1,
+        model: pcode_model::ModelRef::default(),
+        thinking_level: None,
     };
     let comp_val = comp_cp.to_json().expect("encode compaction checkpoint");
     assert_eq!(CompactionCheckpoint::from_json(&comp_val), Ok(comp_cp));

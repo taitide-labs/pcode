@@ -72,7 +72,6 @@ impl Tracker {
         Prepared {
             tracker_id: self.id,
             base_revision: self.revision,
-            base: self.value.clone(),
             value,
             ops,
         }
@@ -144,7 +143,6 @@ impl Change<'_> {
         Prepared {
             tracker_id: self.tracker.id,
             base_revision: self.tracker.revision,
-            base: self.tracker.value.clone(),
             value,
             ops,
         }
@@ -153,31 +151,29 @@ impl Change<'_> {
     pub fn abort(self) {}
 }
 
+/// A prepared delta batch produced by [`Tracker`] and ready for adoption.
 #[derive(Debug, Clone)]
 pub struct Prepared {
     tracker_id: u64,
     base_revision: u64,
-    base: JsonValue,
     value: JsonValue,
     ops: Vec<Op>,
 }
 
 impl Prepared {
-    #[must_use]
-    pub const fn base(&self) -> &JsonValue {
-        &self.base
-    }
-
+    /// Returns the resulting JSON document value after applying [`Self::ops`].
     #[must_use]
     pub const fn value(&self) -> &JsonValue {
         &self.value
     }
 
+    /// Returns the minimal ordered operations transforming the tracked base into [`Self::value`].
     #[must_use]
     pub fn ops(&self) -> &[Op] {
         &self.ops
     }
 
+    /// Consumes this prepared change into `(next_value, ops)`.
     #[must_use]
     pub fn into_value_and_ops(self) -> (JsonValue, Vec<Op>) {
         (self.value, self.ops)

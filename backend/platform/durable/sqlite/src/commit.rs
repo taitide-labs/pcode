@@ -516,7 +516,7 @@ fn apply_write_sql(sp: &Savepoint<'_>, seq: Seq, write: &StorageWrite) -> Result
             source_id,
             at,
         } => apply_doc_copy(sp, seq, record, *source_id, *at),
-        StorageWrite::DocumentChange { id, content } => apply_doc_change(sp, seq, *id, content),
+        StorageWrite::DocumentChange { id, content, .. } => apply_doc_change(sp, seq, *id, content),
         StorageWrite::DocumentRetire { id } => apply_doc_retire(sp, seq, *id),
     }
 }

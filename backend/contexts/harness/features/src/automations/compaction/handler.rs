@@ -349,6 +349,26 @@ impl CompactionTaskHandler {
             }
         }
 
+        self.finish_select_decision(
+            task,
+            decision,
+            selection.tail,
+            selection.first_kept,
+            runtime,
+        )
+        .await
+    }
+
+    async fn finish_select_decision(
+        &self,
+        task: &TaskRecord,
+        decision: Option<BeforeCompactDecision>,
+        tail: EntryId,
+        first_kept: EntryId,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
+        let cid = task.conversation_id;
+        let tid = task.id;
         match decision {
             Some(BeforeCompactDecision::Decline) => {
                 self.complete_and_cleanup(
@@ -364,22 +384,23 @@ impl CompactionTaskHandler {
                 .await
             }
             Some(BeforeCompactDecision::Summary { summary }) => {
-                self.place_summary(task, selection.first_kept, summary, None, runtime)
+                self.place_summary(task, first_kept, summary, None, runtime)
                     .await
             }
             None | Some(_) => {
                 let next_cp = CompactionCheckpoint::Summarize {
-                    tail: selection.tail,
-                    first_kept: selection.first_kept,
+                    tail,
+                    first_kept,
                     attempt: 1,
+                    model: self.settings.default_model.clone(),
+                    thinking_level: None,
                 }
                 .to_json()?;
+                let next = Some(NextTaskState::Running {
+                    checkpoint: next_cp,
+                });
                 runtime
-                    .commit(CommitOptions::default(), move |_w, _cur| {
-                        Ok(Some(NextTaskState::Running {
-                            checkpoint: next_cp,
-                        }))
-                    })
+                    .commit(CommitOptions::default(), move |_w, _cur| Ok(next))
                     .await
             }
         }
@@ -405,6 +426,8 @@ impl CompactionTaskHandler {
             attempt: next_attempt,
             until,
             error: retry.detail.clone(),
+            model: self.settings.default_model.clone(),
+            thinking_level: None,
         }
         .to_json()?;
         let detail = retry.detail;
@@ -573,6 +596,8 @@ impl CompactionTaskHandler {
             tail,
             first_kept,
             attempt,
+            model: self.settings.default_model.clone(),
+            thinking_level: None,
         }
         .to_json()?;
         runtime
@@ -638,6 +663,7 @@ impl TaskHandler for CompactionTaskHandler {
                     tail,
                     first_kept,
                     attempt,
+                    ..
                 } => {
                     self.run_summarize(task, tail, first_kept, attempt, runtime)
                         .await

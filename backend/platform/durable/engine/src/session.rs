@@ -494,6 +494,8 @@ fn prepare_immediate_actions_unlocked(
             writes.push(StorageWrite::DocumentChange {
                 id: deferred.id,
                 content,
+                rev_idx: None,
+                prune_prior_revisions: false,
             });
         }
     }
@@ -543,6 +545,8 @@ fn prepare_immediate_actions_unlocked(
                 writes.push(StorageWrite::DocumentChange {
                     id: change.id,
                     content,
+                    rev_idx: None,
+                    prune_prior_revisions: false,
                 });
             }
         }
@@ -648,6 +652,8 @@ fn stage_deferred_flush_locked(
         writes.push(StorageWrite::DocumentChange {
             id: item.id,
             content: item.content,
+            rev_idx: None,
+            prune_prior_revisions: false,
         });
     }
 

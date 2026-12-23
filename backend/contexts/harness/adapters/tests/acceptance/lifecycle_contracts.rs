@@ -225,7 +225,9 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_and_merges_patch() 
             .create_conversation(
                 ConversationOwnership::Ownerless,
                 Some(AgentPatch {
-                    model: FieldPatch::Set(ModelRef::new("default", "model-parent-v1")),
+                    model: FieldPatch::Set(
+                        ModelRef::try_new("default", "model-parent-v1").expect("valid ref"),
+                    ),
                     max_turns: FieldPatch::Set(std::num::NonZeroU32::new(7).expect("non-zero")),
                     cwd: FieldPatch::Set("/workspace/root".to_owned()),
                     ..AgentPatch::default()
@@ -275,7 +277,9 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_and_merges_patch() 
             .configure_agent(
                 parent_cid,
                 AgentPatch {
-                    model: FieldPatch::Set(ModelRef::new("default", "model-parent-v2")),
+                    model: FieldPatch::Set(
+                        ModelRef::try_new("default", "model-parent-v2").expect("valid ref"),
+                    ),
                     max_turns: FieldPatch::Set(std::num::NonZeroU32::new(3).expect("non-zero")),
                     ..AgentPatch::default()
                 },
@@ -299,7 +303,7 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_and_merges_patch() 
                 .expect("decode child agent");
         assert_eq!(
             child_agent.model,
-            Some(ModelRef::new("default", "model-parent-v1")),
+            Some(ModelRef::try_new("default", "model-parent-v1").expect("valid ref")),
             "child must inherit parent model at creation time without later propagation"
         );
         assert_eq!(

@@ -14,4 +14,6 @@ pub use pcode_contracts_core::{
 pub use pcode_extension::{
     HarnessReport, ReportKind, RunCut, RunEnd, RunSummary, ToolControl, ToolDiagnostic,
 };
-pub use pcode_model::{ModelCost, ModelRef, ModelUsage, UserContentBlock};
+pub use pcode_model::{
+    ModelCost, ModelRef, ModelRefError, ModelUsage, PICO_PER_USD, PicoUsd, UserContentBlock,
+};

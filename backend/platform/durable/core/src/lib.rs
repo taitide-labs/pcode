@@ -1,3 +1,4 @@
+mod active_graph;
 mod document;
 mod entries;
 mod error;
@@ -8,6 +9,7 @@ mod storage;
 mod task;
 mod task_graph;
 
+pub use active_graph::{ActiveTaskGraph, PrefixCommitOutcome, PrefixDurabilityState};
 pub use document::{
     CheckpointFn, CheckpointInfo, ConversationDocPolicy, DocumentAddress, DocumentContent,
     DocumentCreate, DocumentPoint, DocumentRecord, DocumentScope, DocumentScopeKey,

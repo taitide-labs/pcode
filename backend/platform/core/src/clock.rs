@@ -75,9 +75,20 @@ impl SimClock {
         next
     }
 
-    pub fn set_ms(&self, timestamp_ms: u64) {
-        self.now_ms.store(timestamp_ms, Ordering::SeqCst);
-        self.wake_due_waiters(timestamp_ms);
+    pub fn advance_to_ms(&self, target_ms: u64) -> u64 {
+        let mut cur = self.now_ms.load(Ordering::SeqCst);
+        let next = loop {
+            let candidate = cur.max(target_ms);
+            match self
+                .now_ms
+                .compare_exchange(cur, candidate, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break candidate,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.wake_due_waiters(next);
+        next
     }
 
     fn wake_due_waiters(&self, now_ms: u64) {

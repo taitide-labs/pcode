@@ -1,3 +1,4 @@
+use crate::AgentPatch;
 use pcode_contracts_core::{
     ConversationId, DocumentAddress, EntryDraft, EntryId, OnAbortPolicy, SignalKey, SubmissionId,
     SubmissionNotify, TaskId, WhenBusy, WhenIdle,
@@ -123,7 +124,7 @@ pub enum ExtensionWriteOp {
     },
     CreateOwnedConversation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_patch: Option<JsonObject>,
+        agent_patch: Option<Box<AgentPatch>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_submit: Option<ExtensionSubmitDraft>,
     },
@@ -198,7 +199,7 @@ impl ExtensionCommitBatch {
 
     pub fn create_owned_conversation(
         &mut self,
-        agent_patch: Option<JsonObject>,
+        agent_patch: Option<AgentPatch>,
         initial_submit: Option<ExtensionSubmitDraft>,
     ) -> LocalConvRef {
         let index = self
@@ -207,7 +208,7 @@ impl ExtensionCommitBatch {
             .filter(|op| matches!(op, ExtensionWriteOp::CreateOwnedConversation { .. }))
             .count();
         self.ops.push(ExtensionWriteOp::CreateOwnedConversation {
-            agent_patch,
+            agent_patch: agent_patch.map(Box::new),
             initial_submit,
         });
         LocalConvRef(index)

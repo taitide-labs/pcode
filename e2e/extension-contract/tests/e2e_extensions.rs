@@ -355,7 +355,7 @@ async fn subagent_reads_real_child_reply_and_runs_multi_turn_follow_up() {
         .register_extension(Arc::new(SubagentExtension))
         .expect("register subagent extension");
 
-    let inherited_model = ModelRef::new("default", "inherited-model");
+    let inherited_model = ModelRef::try_new("default", "inherited-model").expect("valid ref");
     let cid = harness
         .create_conversation(
             ConversationOwnership::Ownerless,
@@ -1287,7 +1287,7 @@ async fn dynamic_second_provider_in_model_router_receives_mutated_wire_payload()
         .expect("register primary provider");
 
     let settings = HarnessSettings {
-        default_model: ModelRef::new("primary", "primary-v1"),
+        default_model: ModelRef::try_new("primary", "primary-v1").expect("valid ref"),
         ..HarnessSettings::default()
     };
     let harness = Harness::open(storage, clock, router, settings).expect("open harness");
@@ -1324,7 +1324,9 @@ async fn dynamic_second_provider_in_model_router_receives_mutated_wire_payload()
         .configure_agent(
             cid,
             AgentPatch {
-                model: FieldPatch::Set(ModelRef::new("secondary", "secondary-v2")),
+                model: FieldPatch::Set(
+                    ModelRef::try_new("secondary", "secondary-v2").expect("valid ref"),
+                ),
                 ..AgentPatch::default()
             },
         )

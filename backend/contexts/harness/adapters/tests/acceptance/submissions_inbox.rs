@@ -27,7 +27,7 @@ async fn idempotent_request_id_and_display_only_write_fast_path() {
             .create_conversation(
                 ConversationOwnership::Ownerless,
                 Some(AgentPatch {
-                    model: FieldPatch::Set(ModelRef::new("default", "v1")),
+                    model: FieldPatch::Set(ModelRef::try_new("default", "v1").expect("valid ref")),
                     instructions: FieldPatch::Set("be concise".to_owned()),
                     ..AgentPatch::default()
                 }),
@@ -392,7 +392,9 @@ async fn fork_inherits_prefix_and_as_of_agent_without_mutating_parent() {
             .create_conversation(
                 ConversationOwnership::Ownerless,
                 Some(AgentPatch {
-                    model: FieldPatch::Set(ModelRef::new("default", "parent")),
+                    model: FieldPatch::Set(
+                        ModelRef::try_new("default", "parent").expect("valid ref"),
+                    ),
                     ..AgentPatch::default()
                 }),
             )

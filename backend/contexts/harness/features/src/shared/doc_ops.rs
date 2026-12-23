@@ -52,7 +52,7 @@ pub(crate) fn model_usage_is_non_empty(usage: ModelUsage) -> bool {
         || usage.total_tokens > 0
         || usage.cache_write_1h_tokens.unwrap_or(0) > 0
         || usage.reasoning_tokens.unwrap_or(0) > 0
-        || usage.cost.total > 0.0
+        || !usage.cost.total.is_zero()
 }
 
 pub(crate) fn convert_partial_stream_in_tx(

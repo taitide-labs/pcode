@@ -29,6 +29,7 @@ pub struct TaskQuery {
     pub conversation_id: Option<ConversationId>,
     pub kind: Option<String>,
     pub status: Option<TaskStatus>,
+    pub exclude_terminal: bool,
     pub abort_requested: Option<bool>,
     pub background: Option<bool>,
     pub order: ScanOrder,
@@ -75,6 +76,10 @@ pub enum StorageWrite {
     DocumentChange {
         id: DocumentId,
         content: DocumentContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev_idx: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prune_prior_revisions: bool,
     },
     DocumentRetire {
         id: DocumentId,

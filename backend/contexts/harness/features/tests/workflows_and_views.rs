@@ -132,7 +132,7 @@ impl ToolExecutionContext for DummyToolCtx {
 
     fn create_owned_conversation(
         &self,
-        _agent_patch: Option<JsonObject>,
+        _agent_patch: Option<AgentPatch>,
     ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>> {
         Box::pin(async { Err(ExtensionError::unsupported("stub")) })
     }
@@ -261,8 +261,8 @@ impl GenerationModelPort for ScriptedModel {
     fn model_info(&self, model: &ModelRef) -> Option<ModelInfo> {
         Some(ModelInfo {
             api: "test".to_owned(),
-            provider: model.provider.clone(),
-            model_id: model.model_id.clone(),
+            provider: model.provider().to_owned(),
+            model_id: model.model_id().to_owned(),
             context_window: 100_000,
             max_output_tokens: 4_096,
             supports_reasoning: true,
@@ -457,10 +457,15 @@ impl ExtensionHooks for LifecycleRecorderHook {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn on_run_end(&self, end: &RunEnd, _ctx: &dyn RunEndContext) {
+    fn on_run_end<'a>(
+        &'a self,
+        end: &'a RunEnd,
+        _ctx: &'a dyn RunEndContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         if let Ok(mut guard) = self.run_ends.lock() {
             guard.push(end.clone());
         }
+        Box::pin(async { Ok(()) })
     }
 }
 

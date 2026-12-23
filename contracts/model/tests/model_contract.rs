@@ -4,7 +4,7 @@ use pcode_model::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, CacheRetention, DeferredHandle,
     ModelCallOptions, ModelCost, ModelInfo, ModelInputModality, ModelMessage, ModelProvider,
     ModelProviderError, ModelRef, ModelRequest, ModelResponse, ModelRouter, ModelStreamEvent,
-    ModelToolDeclaration, ModelUsage, ParsedMessage, SystemMessage, ThinkingBlock,
+    ModelToolDeclaration, ModelUsage, ParsedMessage, PicoUsd, SystemMessage, ThinkingBlock,
     ToolResultContentBlock, ToolResultMessage, UserContentBlock,
 };
 use serde_json::json;
@@ -37,7 +37,7 @@ impl ModelProvider for StubProvider {
                 return Err(ModelProviderError::Cancelled);
             }
             let wire = json!({
-                "model": request.model.model_id,
+                "model": request.model.model_id(),
                 "tag": self.tag,
             });
             let final_payload = match options.on_payload {
@@ -65,11 +65,11 @@ impl ModelProvider for StubProvider {
                         reasoning_tokens: Some(12),
                         total_tokens: 175,
                         cost: ModelCost {
-                            input: 0.001,
-                            output: 0.002,
-                            cache_read: 0.0001,
-                            cache_write: 0.0002,
-                            total: 0.0033,
+                            input: PicoUsd::from_pico(1_000_000_000),
+                            output: PicoUsd::from_pico(2_000_000_000),
+                            cache_read: PicoUsd::from_pico(100_000_000),
+                            cache_write: PicoUsd::from_pico(200_000_000),
+                            total: PicoUsd::from_pico(3_300_000_000),
                             total_from_provider: true,
                         },
                     },
@@ -204,8 +204,8 @@ fn parsed_message_excludes_assistant_without_model_identity_or_failed_stop_reaso
 #[test]
 fn model_ref_parse_and_usage_accumulation_work() {
     let parsed = ModelRef::parse("anthropic/claude-sonnet").expect("valid ref");
-    assert_eq!(parsed.provider, "anthropic");
-    assert_eq!(parsed.model_id, "claude-sonnet");
+    assert_eq!(parsed.provider(), "anthropic");
+    assert_eq!(parsed.model_id(), "claude-sonnet");
     assert_eq!(parsed.to_string(), "anthropic/claude-sonnet");
     assert_eq!(ModelRef::parse("no-slash"), None);
     assert_eq!(ModelRef::parse("/missing-provider"), None);
@@ -221,11 +221,11 @@ fn model_ref_parse_and_usage_accumulation_work() {
         reasoning_tokens: Some(7),
         total_tokens: 37,
         cost: ModelCost {
-            input: 1.0,
-            output: 2.0,
-            cache_read: 0.1,
-            cache_write: 0.2,
-            total: 3.3,
+            input: PicoUsd::from_pico(1_000_000_000_000),
+            output: PicoUsd::from_pico(2_000_000_000_000),
+            cache_read: PicoUsd::from_pico(100_000_000_000),
+            cache_write: PicoUsd::from_pico(200_000_000_000),
+            total: PicoUsd::from_pico(3_300_000_000_000),
             total_from_provider: true,
         },
     };
@@ -255,11 +255,11 @@ fn model_ref_parse_and_usage_accumulation_work() {
 
     total += ModelUsage {
         cost: ModelCost {
-            input: 0.2,
-            output: 0.3,
-            cache_read: 0.0,
-            cache_write: 0.0,
-            total: 0.5,
+            input: PicoUsd::from_pico(200_000_000_000),
+            output: PicoUsd::from_pico(300_000_000_000),
+            cache_read: PicoUsd::ZERO,
+            cache_write: PicoUsd::ZERO,
+            total: PicoUsd::from_pico(500_000_000_000),
             total_from_provider: true,
         },
         ..ModelUsage::default()
@@ -271,11 +271,11 @@ fn model_ref_parse_and_usage_accumulation_work() {
 
     total += ModelUsage {
         cost: ModelCost {
-            input: 0.1,
-            output: 0.1,
-            cache_read: 0.0,
-            cache_write: 0.0,
-            total: 0.2,
+            input: PicoUsd::from_pico(100_000_000_000),
+            output: PicoUsd::from_pico(100_000_000_000),
+            cache_read: PicoUsd::ZERO,
+            cache_write: PicoUsd::ZERO,
+            total: PicoUsd::from_pico(200_000_000_000),
             total_from_provider: false,
         },
         ..ModelUsage::default()
@@ -293,12 +293,12 @@ fn model_ref_parse_and_usage_accumulation_work() {
     );
 
     let mut computed = ModelCost {
-        total: 1.0,
+        total: PicoUsd::from_pico(1_000_000_000_000),
         total_from_provider: false,
         ..ModelCost::default()
     };
     computed += ModelCost {
-        total: 2.0,
+        total: PicoUsd::from_pico(2_000_000_000_000),
         total_from_provider: true,
         ..ModelCost::default()
     };
@@ -326,7 +326,7 @@ async fn model_router_supports_dynamic_register_override_streaming_and_on_payloa
 
     let router = ModelRouter::new();
     let info = stub_model_info();
-    let model_ref = info.model_ref();
+    let model_ref = info.model_ref().expect("valid model_ref");
     let captured = Arc::new(Mutex::new(None));
 
     let v1 = Arc::new(StubProvider {

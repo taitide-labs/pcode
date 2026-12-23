@@ -382,7 +382,9 @@ impl GenerationTaskHandler {
                 cut: Some(RunCut::RestartLimit),
             },
             &*run_end_ctx,
-        );
+            &self.reporter,
+        )
+        .await;
         Ok(())
     }
 
@@ -603,7 +605,7 @@ impl GenerationTaskHandler {
             let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
             let resolved = self.extensions.resolve_agent(&agent);
             let run_end_ctx = self.extensions.run_end_context(cid);
-            notify_run_end(&resolved, &run_end, &*run_end_ctx);
+            notify_run_end(&resolved, &run_end, &*run_end_ctx, &self.reporter).await;
         }
         Ok(())
     }
@@ -697,7 +699,9 @@ impl GenerationTaskHandler {
                     cut: None,
                 },
                 &*run_end_ctx,
-            );
+                &self.reporter,
+            )
+            .await;
         }
         Ok(())
     }
@@ -757,7 +761,9 @@ impl GenerationTaskHandler {
                 cut: None,
             },
             &*run_end_ctx,
-        );
+            &self.reporter,
+        )
+        .await;
         Ok(())
     }
 
@@ -844,14 +850,28 @@ impl GenerationTaskHandler {
                 last: partial_eid.or(last_before),
             },
             &*run_end_ctx,
-        );
+            &self.reporter,
+        )
+        .await;
         Ok(())
     }
 }
 
-pub(super) fn notify_run_end(resolved: &ResolvedAgent, end: &RunEnd, ctx: &dyn RunEndContext) {
+pub(super) async fn notify_run_end(
+    resolved: &ResolvedAgent,
+    end: &RunEnd,
+    ctx: &dyn RunEndContext,
+    reporter: &crate::shared::model_types::Reporter,
+) {
     for hook in &resolved.hooks {
-        hook.on_run_end(end, ctx);
+        if let Err(err) = hook.on_run_end(end, ctx).await {
+            reporter.emit_extension_error(
+                Some(ctx.conversation_id()),
+                None,
+                None,
+                format!("on_run_end hook failed: {err}"),
+            );
+        }
     }
 }
 

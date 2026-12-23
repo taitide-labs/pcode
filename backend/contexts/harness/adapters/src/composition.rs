@@ -94,7 +94,7 @@ impl Harness {
         settings: HarnessSettings,
         host: HarnessHostOptions,
     ) -> Result<Self, HarnessError> {
-        let model_router = models.into_model_router(&settings.default_model.provider)?;
+        let model_router = models.into_model_router(settings.default_model.provider())?;
         let reporter = Reporter::new(host.on_report);
         let session = Session::open(
             storage,

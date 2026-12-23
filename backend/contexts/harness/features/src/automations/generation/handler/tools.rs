@@ -794,7 +794,7 @@ impl GenerationTaskHandler {
             let fresh_agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
             let resolved = self.extensions.resolve_agent(&fresh_agent);
             let run_end_ctx = self.extensions.run_end_context(cid);
-            notify_run_end(&resolved, &run_end, &*run_end_ctx);
+            notify_run_end(&resolved, &run_end, &*run_end_ctx, &self.reporter).await;
         }
         Ok(())
     }

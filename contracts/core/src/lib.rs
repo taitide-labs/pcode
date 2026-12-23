@@ -1,3 +1,6 @@
+//! Zero-I/O core contract primitives: strongly typed monotonic IDs, document addresses,
+//! transcript records, structured-concurrency task enums, and runtime-agnostic [`CancelToken`].
+
 #![deny(clippy::exhaustive_enums)]
 
 mod address;

@@ -4,7 +4,7 @@ use pcode_contracts_core::{
 };
 use pcode_delta::JsonObject;
 use pcode_extension::{
-    BatchConversationTarget, CompositeParkGuard, ExtensionCommitBatch, ExtensionError,
+    AgentPatch, BatchConversationTarget, CompositeParkGuard, ExtensionCommitBatch, ExtensionError,
     ExtensionSubmitDraft, ExtensionWriteOp, HookContext, LocalConvRef, ModelProviderError,
     OutputRetain, ParentCallRef, PromptInput, PromptSectionHandler, ReplayPolicy, RunAnswerReason,
     RunCut, RunEnd, RunSummary, ToolCaller, ToolControl, ToolDescriptor, ToolDiagnostic,
@@ -176,7 +176,7 @@ fn extension_commit_batch_tracks_local_conv_refs_and_roundtrips() {
 
     let conv_a = batch.create_owned_conversation(None, None);
     let conv_b = batch.create_owned_conversation(
-        Some(JsonObject::new()),
+        Some(AgentPatch::default()),
         Some(ExtensionSubmitDraft::input_text("start")),
     );
     assert_eq!(conv_a, LocalConvRef(0));

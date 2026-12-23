@@ -317,12 +317,6 @@ fn validate_single_op(
             agent_patch,
             initial_submit,
         } => {
-            let parsed_patch = agent_patch
-                .map(|obj| serde_json::from_value::<AgentPatch>(JsonValue::Object(obj)))
-                .transpose()
-                .map_err(|err| {
-                    ExtensionError::invalid_input(format!("invalid agent patch: {err}"))
-                })?;
             let local_target = BatchConversationTarget::Created(LocalConvRef(*created_count));
             let parsed_submit = initial_submit.map(convert_submit_draft).transpose()?;
             if let Some(ref submit_draft) = parsed_submit {
@@ -331,7 +325,7 @@ fn validate_single_op(
             *created_count = created_count.saturating_add(1);
             Ok(ValidatedOp::CreateOwnedConversation(Box::new(
                 CreateOwnedConvOp {
-                    agent_patch: parsed_patch,
+                    agent_patch: agent_patch.map(|boxed| *boxed),
                     initial_submit: parsed_submit,
                 },
             )))

@@ -1,3 +1,6 @@
+//! Immutable strict-JSON delta protocol: seven atomic operations, streaming [`Tracker`],
+//! bounded slow-consumer folding ([`PendingOps`]), and optional path-dictionary wire codec.
+
 mod apply;
 mod diff;
 mod error;

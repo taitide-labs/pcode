@@ -97,6 +97,7 @@ impl Default for EntryPageQuery {
     }
 }
 
+/// Lifecycle status of a durable external submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[expect(
@@ -104,10 +105,39 @@ impl Default for EntryPageQuery {
     reason = "closed four-state durable submission lifecycle"
 )]
 pub enum SubmissionStatus {
+    /// Persisted in the conversation inbox awaiting placement.
     Queued,
+    /// Placed into the conversation transcript and awaiting answer settlement.
     Placed,
+    /// Answered and settled successfully.
     Done,
+    /// Settled without an answer (for example aborted, reset, or failed).
     Unanswered,
+}
+
+impl SubmissionStatus {
+    /// Returns the canonical unquoted lowercase storage representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Placed => "placed",
+            Self::Done => "done",
+            Self::Unanswered => "unanswered",
+        }
+    }
+
+    /// Parses the canonical unquoted lowercase storage representation.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "queued" => Some(Self::Queued),
+            "placed" => Some(Self::Placed),
+            "done" => Some(Self::Done),
+            "unanswered" => Some(Self::Unanswered),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

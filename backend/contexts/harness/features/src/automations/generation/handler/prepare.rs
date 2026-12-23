@@ -196,7 +196,7 @@ impl GenerationTaskHandler {
             .model
             .clone()
             .unwrap_or_else(|| self.settings.default_model.clone());
-        if model_ref.provider.trim().is_empty() || model_ref.model_id.trim().is_empty() {
+        if model_ref.provider().trim().is_empty() || model_ref.model_id().trim().is_empty() {
             return self
                 .fail_run(
                     task,

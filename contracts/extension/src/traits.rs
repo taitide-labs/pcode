@@ -8,12 +8,12 @@ use pcode_model::{AssistantMessage, ModelInfo, ModelMessage, ModelRouter};
 use std::sync::Arc;
 
 use crate::{
-    AfterToolDecision, AfterToolInput, AfterToolsDecision, AgentSnapshot, BeforeCompactDecision,
-    BeforeCompactInput, BeforeToolDecision, ExtensionCommitBatch, ExtensionCommitReceipt,
-    ExtensionError, ExtensionMetadata, ExtensionNamespace, ExtensionSubmitDraft, ExtensionTaskStep,
-    HookTaskRequest, NestedToolOutcome, NestedToolRequest, OutputSkip, OutputWindow, PromptInput,
-    RetainedOutput, RunEnd, RunSummary, ToolDescriptor, ToolDiagnostic, ToolExecutionOutput,
-    ToolHookCall, ToolSubjectOutcome, YieldHookDecision,
+    AfterToolDecision, AfterToolInput, AfterToolsDecision, AgentPatch, AgentSnapshot,
+    BeforeCompactDecision, BeforeCompactInput, BeforeToolDecision, ExtensionCommitBatch,
+    ExtensionCommitReceipt, ExtensionError, ExtensionMetadata, ExtensionNamespace,
+    ExtensionSubmitDraft, ExtensionTaskStep, HookTaskRequest, NestedToolOutcome, NestedToolRequest,
+    OutputSkip, OutputWindow, PromptInput, RetainedOutput, RunEnd, RunSummary, ToolDescriptor,
+    ToolDiagnostic, ToolExecutionOutput, ToolHookCall, ToolSubjectOutcome, YieldHookDecision,
 };
 
 pub trait HookContext: Send + Sync {
@@ -139,9 +139,10 @@ pub trait ToolExecutionContext: HookContext {
         })
     }
 
+    /// Creates a task-owned child conversation inheriting `sys.agent` with an optional typed patch.
     fn create_owned_conversation(
         &self,
-        agent_patch: Option<JsonObject>,
+        agent_patch: Option<AgentPatch>,
     ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>>;
 
     fn submit(
@@ -173,10 +174,11 @@ pub trait ToolExecutionContext: HookContext {
         })
     }
 
+    /// Applies a typed [`AgentPatch`] onto `sys.agent` of an owned conversation.
     fn configure_agent(
         &self,
         _conversation_id: ConversationId,
-        patch: JsonObject,
+        patch: AgentPatch,
     ) -> BoxFuture<'_, Result<(), ExtensionError>> {
         drop(patch);
         Box::pin(async {
@@ -432,7 +434,17 @@ pub trait ExtensionHooks: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn on_run_end(&self, _end: &RunEnd, _ctx: &dyn RunEndContext) {}
+    /// Invoked asynchronously by the host after a run-concluding commit is published.
+    ///
+    /// Covers every terminal run transition (`Answered`, `Unanswered`, and scheduler
+    /// `Faulted`/`Orphaned` cleanup). Returned errors are routed to the host `Reporter`.
+    fn on_run_end<'a>(
+        &'a self,
+        _end: &'a RunEnd,
+        _ctx: &'a dyn RunEndContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn before_compact<'a>(
         &'a self,

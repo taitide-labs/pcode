@@ -1,11 +1,19 @@
+//! Versioned zero-I/O extension contract isolating external tools, prompt sections,
+//! lifecycle hooks, declarative commit batches, and custom durable tasks from the kernel.
+
 #![deny(clippy::exhaustive_enums)]
 
+mod agent;
 mod batch;
 mod error;
 mod park_guard;
 mod traits;
 mod types;
 
+pub use agent::{
+    AgentPatch, AgentState, CompactionOverride, CompactionSettings, FieldPatch,
+    ResolvedCompactionPolicy,
+};
 pub use batch::{
     BatchConversationTarget, ExtensionCommitBatch, ExtensionCommitReceipt, ExtensionSubmitDraft,
     ExtensionWriteOp, LocalConvRef,
@@ -21,8 +29,8 @@ pub use pcode_contracts_core::{
 };
 pub use pcode_model::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelCost, ModelInfo,
-    ModelMessage, ModelProviderError, ModelRef, ModelRouter, ModelToolDeclaration, ModelUsage,
-    ToolResultContentBlock, UserContentBlock,
+    ModelMessage, ModelProviderError, ModelRef, ModelRefError, ModelRouter, ModelToolDeclaration,
+    ModelUsage, PICO_PER_USD, PicoUsd, ToolResultContentBlock, UserContentBlock,
 };
 pub use traits::{
     ExtensionBundle, ExtensionHooks, ExtensionTaskHandler, ExtensionTaskRuntime, HookContext,

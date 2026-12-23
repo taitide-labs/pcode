@@ -76,8 +76,8 @@ impl GenerationTaskHandler {
         let model_ref =
             ModelRef::parse(model).unwrap_or_else(|| self.settings.default_model.clone());
         DeferredHandle {
-            provider: model_ref.provider,
-            model_id: model_ref.model_id,
+            provider: model_ref.provider().to_owned(),
+            model_id: model_ref.model_id().to_owned(),
             api: String::new(),
             id: raw.to_owned(),
             expires_at: None,
@@ -403,7 +403,7 @@ impl TaskHandler for GenerationTaskHandler {
             let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
             let resolved = self.extensions.resolve_agent(&agent);
             let run_end_ctx = self.extensions.run_end_context(cid);
-            notify_run_end(&resolved, &run_end, &*run_end_ctx);
+            notify_run_end(&resolved, &run_end, &*run_end_ctx, &self.reporter).await;
             Ok(())
         })
     }

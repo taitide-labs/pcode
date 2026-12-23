@@ -489,7 +489,11 @@ impl ExtensionHooks for BlockedYieldContinueHook {
         })
     }
 
-    fn on_run_end(&self, end: &RunEnd, _ctx: &dyn RunEndContext) {
+    fn on_run_end<'a>(
+        &'a self,
+        end: &'a RunEnd,
+        _ctx: &'a dyn RunEndContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         if let Ok(mut g) = self.run_ends.lock() {
             let tag = match end {
                 RunEnd::Answered { .. } => "Answered".to_owned(),
@@ -498,6 +502,7 @@ impl ExtensionHooks for BlockedYieldContinueHook {
             };
             g.push(tag);
         }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -632,7 +637,11 @@ struct RunEndRecorderHook {
 }
 
 impl ExtensionHooks for RunEndRecorderHook {
-    fn on_run_end(&self, end: &RunEnd, _ctx: &dyn RunEndContext) {
+    fn on_run_end<'a>(
+        &'a self,
+        end: &'a RunEnd,
+        _ctx: &'a dyn RunEndContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         if let Ok(mut g) = self.run_ends.lock() {
             let tag = match end {
                 RunEnd::Answered { .. } => "Answered".to_owned(),
@@ -641,6 +650,7 @@ impl ExtensionHooks for RunEndRecorderHook {
             };
             g.push(tag);
         }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -815,7 +825,11 @@ impl ExtensionHooks for TurnLimitYieldHook {
         })
     }
 
-    fn on_run_end(&self, end: &RunEnd, _ctx: &dyn RunEndContext) {
+    fn on_run_end<'a>(
+        &'a self,
+        end: &'a RunEnd,
+        _ctx: &'a dyn RunEndContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         if let Ok(mut g) = self.run_ends.lock() {
             let tag = match end {
                 RunEnd::Answered { .. } => "Answered".to_owned(),
@@ -824,6 +838,7 @@ impl ExtensionHooks for TurnLimitYieldHook {
             };
             g.push(tag);
         }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -1241,33 +1256,28 @@ impl ExtensionHooks for ForkInspectHook {
         })
     }
 
-    fn on_run_end(&self, _end: &RunEnd, ctx: &dyn RunEndContext) {
-        if self.target_cid.lock().ok().and_then(|g| *g) == Some(ctx.conversation_id()) {
-            let (asc, desc) = std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                        else {
-                            return (Vec::new(), Vec::new());
-                        };
-                        let asc = rt
-                            .block_on(collect_run_end_entries(ctx, ScanOrder::Ascending, 2))
-                            .unwrap_or_default();
-                        let desc = rt
-                            .block_on(collect_run_end_entries(ctx, ScanOrder::Descending, 2))
-                            .unwrap_or_default();
-                        (asc, desc)
-                    })
-                    .join()
-                    .unwrap_or_default()
-            });
-            if let Ok(mut g) = self.obs.lock() {
-                g.run_end_asc = asc;
-                g.run_end_desc = desc;
+    fn on_run_end<'a>(
+        &'a self,
+        _end: &'a RunEnd,
+        ctx: &'a dyn RunEndContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
+        let target = self.target_cid.lock().ok().and_then(|g| *g);
+        let obs = Arc::clone(&self.obs);
+        Box::pin(async move {
+            if target == Some(ctx.conversation_id()) {
+                let asc = collect_run_end_entries(ctx, ScanOrder::Ascending, 2)
+                    .await
+                    .unwrap_or_default();
+                let desc = collect_run_end_entries(ctx, ScanOrder::Descending, 2)
+                    .await
+                    .unwrap_or_default();
+                if let Ok(mut g) = obs.lock() {
+                    g.run_end_asc = asc;
+                    g.run_end_desc = desc;
+                }
             }
-        }
+            Ok(())
+        })
     }
 }
 

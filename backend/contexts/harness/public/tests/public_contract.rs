@@ -42,7 +42,7 @@ fn conversation_window_enforces_bounds_on_try_new_and_deserialize() {
 #[test]
 fn agent_patch_merges_fields_and_distinguishes_absent_null_and_value() {
     let mut parent = AgentState {
-        model: Some(ModelRef::new("anthropic", "claude")),
+        model: Some(ModelRef::try_new("anthropic", "claude").expect("valid ref")),
         extensions: Some(SelectionFilter::exact(vec!["core".to_owned()])),
         cwd: Some("/workspace".to_owned()),
         max_turns: NonZeroU32::new(10),
@@ -62,7 +62,10 @@ fn agent_patch_merges_fields_and_distinguishes_absent_null_and_value() {
     );
 
     patch.apply_to(&mut parent);
-    assert_eq!(parent.model, Some(ModelRef::new("anthropic", "claude")));
+    assert_eq!(
+        parent.model,
+        Some(ModelRef::try_new("anthropic", "claude").expect("valid ref"))
+    );
     assert_eq!(parent.cwd.as_deref(), Some("/sub"));
     assert_eq!(parent.instructions, None);
     assert_eq!(parent.max_turns, NonZeroU32::new(4));
@@ -70,9 +73,9 @@ fn agent_patch_merges_fields_and_distinguishes_absent_null_and_value() {
 
 #[test]
 fn resolve_compaction_honors_four_layer_precedence_and_conv_disable() {
-    let model = ModelRef::new("anthropic", "claude");
+    let model = ModelRef::try_new("anthropic", "claude").expect("valid ref");
     let mut settings = HarnessSettings::default();
-    settings.model_compaction_overrides.insert(
+    settings.compaction.model_overrides.insert(
         model.qualified_name(),
         CompactionOverride {
             enabled: Some(true),

@@ -206,6 +206,16 @@ pub fn evaluate_threshold_compaction(
     policy: ResolvedCompactionPolicy,
     context_window: Option<usize>,
 ) -> ThresholdCompactionDecision {
+    evaluate_threshold_compaction_with_extra_tokens(context, 0, policy, context_window)
+}
+
+#[must_use]
+pub fn evaluate_threshold_compaction_with_extra_tokens(
+    context: &DerivedContext,
+    extra_tokens: usize,
+    policy: ResolvedCompactionPolicy,
+    context_window: Option<usize>,
+) -> ThresholdCompactionDecision {
     if !policy.enabled {
         return ThresholdCompactionDecision::None;
     }
@@ -214,7 +224,7 @@ pub fn evaluate_threshold_compaction(
     if blocking.is_none() && background.is_none() {
         return ThresholdCompactionDecision::None;
     }
-    let tokens = estimate_context_tokens(context);
+    let tokens = estimate_context_tokens(context).saturating_add(extra_tokens);
     let candidate = if blocking.is_some_and(|limit| tokens >= limit) {
         ThresholdCompactionDecision::Blocking
     } else if background.is_some_and(|limit| tokens >= limit) {
@@ -227,6 +237,15 @@ pub fn evaluate_threshold_compaction(
     } else {
         ThresholdCompactionDecision::None
     }
+}
+
+#[must_use]
+pub fn wrap_compaction_summary(summary: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.starts_with("<summary>") && trimmed.ends_with("</summary>") {
+        return trimmed.to_owned();
+    }
+    format!("<summary>\n{trimmed}\n</summary>")
 }
 
 #[must_use]

@@ -1,46 +1,92 @@
 use pcode_contracts_core::{BoxFuture, CancelToken};
 use pcode_delta::{JsonObject, JsonValue};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::{
     AssistantContentBlock, AssistantMessage, DeferredHandle, ModelMessage, ModelProviderError,
-    ModelToolDeclaration,
+    ModelRefError, ModelToolDeclaration,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Validated `<provider>/<model_id>` model identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRef {
-    pub provider: String,
-    pub model_id: String,
+    provider: String,
+    model_id: String,
 }
 
 impl ModelRef {
-    #[must_use]
-    pub fn new(provider: impl Into<String>, model_id: impl Into<String>) -> Self {
-        Self {
-            provider: provider.into(),
-            model_id: model_id.into(),
+    /// Constructs a validated [`ModelRef`], rejecting empty fields, NUL bytes, and `'/'` in
+    /// `provider`.
+    pub fn try_new(
+        provider: impl Into<String>,
+        model_id: impl Into<String>,
+    ) -> Result<Self, ModelRefError> {
+        let provider = provider.into();
+        let model_id = model_id.into();
+        if provider.trim().is_empty() {
+            return Err(ModelRefError::EmptyProvider);
         }
+        if model_id.trim().is_empty() {
+            return Err(ModelRefError::EmptyModelId);
+        }
+        if provider.contains('\0') || model_id.contains('\0') {
+            return Err(ModelRefError::ContainsNul);
+        }
+        if provider.contains('/') {
+            return Err(ModelRefError::InvalidProviderSeparator { provider });
+        }
+        Ok(Self { provider, model_id })
     }
 
+    /// Parses a qualified `<provider>/<model_id>` string into a validated [`ModelRef`].
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let (provider, model_id) = raw.split_once('/')?;
-        if provider.is_empty() || model_id.is_empty() {
-            return None;
-        }
-        Some(Self {
-            provider: provider.to_owned(),
-            model_id: model_id.to_owned(),
-        })
+        Self::try_new(provider, model_id).ok()
     }
 
+    /// Returns the provider key segment.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// Returns the provider-local model identifier segment.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Formats this reference as `<provider>/<model_id>`.
     #[must_use]
     pub fn qualified_name(&self) -> String {
         format!("{}/{}", self.provider, self.model_id)
+    }
+}
+
+impl Default for ModelRef {
+    fn default() -> Self {
+        Self {
+            provider: "default".to_owned(),
+            model_id: "model".to_owned(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawModelRef {
+            provider: String,
+            model_id: String,
+        }
+        let raw = RawModelRef::deserialize(deserializer)?;
+        Self::try_new(raw.provider, raw.model_id).map_err(serde::de::Error::custom)
     }
 }
 
@@ -71,9 +117,9 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
-    #[must_use]
-    pub fn model_ref(&self) -> ModelRef {
-        ModelRef::new(self.provider.clone(), self.model_id.clone())
+    /// Builds a validated [`ModelRef`] from this metadata entry.
+    pub fn model_ref(&self) -> Result<ModelRef, ModelRefError> {
+        ModelRef::try_new(self.provider.clone(), self.model_id.clone())
     }
 }
 
@@ -197,7 +243,8 @@ pub enum ModelStreamEvent {
 
 pub type ModelStreamSink = Arc<dyn Fn(ModelStreamEvent) -> BoxFuture<'static, ()> + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Normalized model completion response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelResponse {
     pub message: AssistantMessage,
@@ -209,7 +256,8 @@ impl From<AssistantMessage> for ModelResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Polling result for an asynchronous deferred model request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum DeferredPollOutcome {

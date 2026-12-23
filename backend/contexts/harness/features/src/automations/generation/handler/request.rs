@@ -256,8 +256,8 @@ fn apply_stream_event_to_change(
         .and_then(|val| serde_json::from_value::<LiveGenerationMessage>(val.clone()).ok())
         .unwrap_or_else(|| LiveGenerationMessage {
             api: String::new(),
-            provider: model.provider.clone(),
-            model: model.model_id.clone(),
+            provider: model.provider().to_owned(),
+            model: model.model_id().to_owned(),
             blocks: Vec::new(),
             thinking_level: thinking_level.map(str::to_owned),
             usage: ModelUsage::default(),
