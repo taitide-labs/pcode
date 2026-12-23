@@ -55,6 +55,19 @@ pub const fn decide_input_admission(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboxQueueState {
+    Empty,
+    HasItems,
+    HasQueuedReset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WriteHeadState {
+    Current,
+    Stale,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteAdmissionDecision {
     DirectDisplayWrite,
@@ -69,28 +82,46 @@ pub enum WriteAdmissionDecision {
 pub const fn decide_write_admission(
     activity: ConversationActivity,
     write_kind: WriteKind,
-    inbox_empty: bool,
-    queued_reset: bool,
-    stale_head: bool,
+    inbox: InboxQueueState,
+    head: WriteHeadState,
 ) -> WriteAdmissionDecision {
-    match (write_kind, activity, queued_reset, inbox_empty, stale_head) {
-        (WriteKind::DisplayOnly, _, false, _, _) => WriteAdmissionDecision::DirectDisplayWrite,
-        (WriteKind::DisplayOnly, ConversationActivity::Busy, true, _, _)
-        | (WriteKind::Context | WriteKind::Reset, ConversationActivity::Busy, _, _, _) => {
+    match (write_kind, activity, inbox, head) {
+        (WriteKind::DisplayOnly, _, InboxQueueState::Empty | InboxQueueState::HasItems, _) => {
+            WriteAdmissionDecision::DirectDisplayWrite
+        }
+        (
+            WriteKind::DisplayOnly,
+            ConversationActivity::Busy,
+            InboxQueueState::HasQueuedReset,
+            _,
+        )
+        | (WriteKind::Context | WriteKind::Reset, ConversationActivity::Busy, _, _) => {
             WriteAdmissionDecision::EnqueueWhenBusy
         }
-        (WriteKind::DisplayOnly, ConversationActivity::Idle, true, _, _) => {
-            WriteAdmissionDecision::QueueBehindReset
-        }
-        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, false, _) => {
-            WriteAdmissionDecision::DrainInboxWithWrite
-        }
-        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, true, true) => {
-            WriteAdmissionDecision::RejectStale
-        }
-        (WriteKind::Context | WriteKind::Reset, ConversationActivity::Idle, _, true, false) => {
-            WriteAdmissionDecision::PlaceImmediately
-        }
+        (
+            WriteKind::DisplayOnly,
+            ConversationActivity::Idle,
+            InboxQueueState::HasQueuedReset,
+            _,
+        ) => WriteAdmissionDecision::QueueBehindReset,
+        (
+            WriteKind::Context | WriteKind::Reset,
+            ConversationActivity::Idle,
+            InboxQueueState::HasItems | InboxQueueState::HasQueuedReset,
+            _,
+        ) => WriteAdmissionDecision::DrainInboxWithWrite,
+        (
+            WriteKind::Context | WriteKind::Reset,
+            ConversationActivity::Idle,
+            InboxQueueState::Empty,
+            WriteHeadState::Stale,
+        ) => WriteAdmissionDecision::RejectStale,
+        (
+            WriteKind::Context | WriteKind::Reset,
+            ConversationActivity::Idle,
+            InboxQueueState::Empty,
+            WriteHeadState::Current,
+        ) => WriteAdmissionDecision::PlaceImmediately,
     }
 }
 

@@ -3,9 +3,9 @@ use pcode_durable_engine::{
     SubmissionRecord, SubmissionStatus, WriteTx,
 };
 use pcode_harness_domain::{
-    BoundaryKind, ConversationActivity, EntryKind, HarnessError, InboxState,
+    BoundaryKind, ConversationActivity, EntryKind, HarnessError, InboxQueueState, InboxState,
     InputAdmissionDecision, LiveState, QueuedInputMode, RequestId, RunState, SubmissionKind,
-    UnansweredReason, WriteAdmissionDecision, WriteKind, decide_input_admission,
+    UnansweredReason, WriteAdmissionDecision, WriteHeadState, WriteKind, decide_input_admission,
     decide_write_admission, encode_entry_draft, has_queued_reset, inbox_doc_spec,
     is_stale_head_write, live_doc_spec,
 };
@@ -420,12 +420,23 @@ pub(crate) fn admit_write_in_tx(
     notify: Option<&SubmissionNotify>,
 ) -> Result<Result<SubmitOutcome, HarnessError>, SessionError> {
     let sid = w.alloc_submission_id()?;
+    let inbox_state = if has_queued_reset(ctx.inbox) {
+        InboxQueueState::HasQueuedReset
+    } else if ctx.inbox.items.is_empty() {
+        InboxQueueState::Empty
+    } else {
+        InboxQueueState::HasItems
+    };
+    let head_state = if is_stale_head_write(entry_draft.head, *ctx.active_start) {
+        WriteHeadState::Stale
+    } else {
+        WriteHeadState::Current
+    };
     let decision = decide_write_admission(
         ctx.activity(),
         WriteKind::classify(&entry_draft),
-        ctx.inbox.items.is_empty(),
-        has_queued_reset(ctx.inbox),
-        is_stale_head_write(entry_draft.head, *ctx.active_start),
+        inbox_state,
+        head_state,
     );
     let sub = SubmissionRecord {
         id: sid,

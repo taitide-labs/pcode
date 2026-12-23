@@ -1,5 +1,5 @@
 use pcode_durable_core::{EntryDraft, EntryHead, EntryId};
-use pcode_harness_public::{ConversationWindow, RunFailureReason};
+use pcode_harness_public::ConversationWindow;
 
 use crate::{HarnessError, RESERVED_SYS_PREFIX, TASK_COMPACTION, TASK_GENERATION, TASK_TOOL};
 
@@ -18,35 +18,13 @@ impl EntryKind {
     }
 
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
     pub fn is_sys_reserved(&self) -> bool {
         self.0.starts_with(RESERVED_SYS_PREFIX)
-    }
-
-    #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(String);
-
-impl std::fmt::Display for EntryKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for EntryKind {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
 
 impl RequestId {
     pub fn try_new(raw: impl Into<String>) -> Result<Self, HarnessError> {
@@ -61,23 +39,6 @@ impl RequestId {
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0
-    }
-}
-
-impl std::fmt::Display for RequestId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for RequestId {
-    fn as_ref(&self) -> &str {
         &self.0
     }
 }
@@ -142,15 +103,6 @@ impl BuiltinTaskKind {
             _ => None,
         }
     }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Generation => TASK_GENERATION,
-            Self::Tool => TASK_TOOL,
-            Self::Compaction => TASK_COMPACTION,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -213,22 +165,6 @@ impl UnansweredReason {
             Self::NoModel => "no_model",
             Self::NothingToAnswer => "nothing_to_answer",
             Self::TurnLimit => "turn_limit",
-        }
-    }
-
-    #[must_use]
-    pub const fn from_run_failure(reason: RunFailureReason) -> Self {
-        match reason {
-            RunFailureReason::ModelError => Self::ModelError,
-            RunFailureReason::NoModel => Self::NoModel,
-            RunFailureReason::Aborted => Self::Aborted,
-            RunFailureReason::Reset => Self::Reset,
-            RunFailureReason::Faulted => Self::Faulted,
-            RunFailureReason::Orphaned => Self::Orphaned,
-            RunFailureReason::Interrupted => Self::Interrupted,
-            RunFailureReason::RestartLimit => Self::RestartLimit,
-            RunFailureReason::NothingToAnswer => Self::NothingToAnswer,
-            RunFailureReason::TurnLimit => Self::TurnLimit,
         }
     }
 }

@@ -3,10 +3,14 @@ language: rust
 severity: error
 files:
   - "e2e/extension-contract/src/**/*.rs"
-message: "零侵入契约扩展源码严禁导入 Harness/Infra 内部 crate；仅允许依赖 pcode-extension 与纯数据契约"
+message: "零侵入契约扩展源码严禁导入 Harness/Durable/Backend 内部 crate；仅允许依赖 pcode-extension 与纯数据契约"
 rule:
   any:
     - kind: use_declaration
-      regex: "pcode_harness_"
-    - kind: use_declaration
-      regex: "pcode_backend_infra"
+      regex: "\\b(pcode_harness_|pcode_durable_|pcode_backend_)[a-z0-9_]*\\b"
+    - kind: scoped_identifier
+      regex: "^(pcode_harness_|pcode_durable_|pcode_backend_)[a-z0-9_]*::"
+      not:
+        inside:
+          kind: use_declaration
+          stopBy: end

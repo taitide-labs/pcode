@@ -8,9 +8,9 @@ use pcode_durable_core::{
     ContextEdit, ConversationId, EntryDraft, EntryHead, EntryId, EntryRecord, SubmissionId,
 };
 use pcode_harness_domain::{
-    AssistantStopReason, BoundaryKind, ConversationActivity, EntryKind, InboxState,
-    InputAdmissionDecision, MessageRole, ModelMessage, ModelToolCall, ParsedMessage,
-    QueuedInputMode, RequestId, ValidatedWindow, WriteAdmissionDecision, WriteKind,
+    AssistantStopReason, BoundaryKind, ConversationActivity, EntryKind, InboxQueueState,
+    InboxState, InputAdmissionDecision, MessageRole, ModelMessage, ModelToolCall, ParsedMessage,
+    QueuedInputMode, RequestId, ValidatedWindow, WriteAdmissionDecision, WriteHeadState, WriteKind,
     decide_input_admission, decide_write_admission, decode_entry_draft, derive_context,
     encode_entry_draft, select_boundary, select_compaction_range, withdraw_on_abort,
 };
@@ -153,9 +153,8 @@ fn write_admission_decision_table_covers_display_fast_path_and_reset_barrier() {
         decide_write_admission(
             ConversationActivity::Busy,
             WriteKind::DisplayOnly,
-            false,
-            false,
-            false,
+            InboxQueueState::HasItems,
+            WriteHeadState::Current,
         ),
         WriteAdmissionDecision::DirectDisplayWrite,
         "display-only write without queued reset lands immediately even when busy"
@@ -164,9 +163,8 @@ fn write_admission_decision_table_covers_display_fast_path_and_reset_barrier() {
         decide_write_admission(
             ConversationActivity::Busy,
             WriteKind::DisplayOnly,
-            false,
-            true,
-            false,
+            InboxQueueState::HasQueuedReset,
+            WriteHeadState::Current,
         ),
         WriteAdmissionDecision::EnqueueWhenBusy,
         "display-only write behind queued reset must enqueue when busy"
@@ -175,9 +173,8 @@ fn write_admission_decision_table_covers_display_fast_path_and_reset_barrier() {
         decide_write_admission(
             ConversationActivity::Idle,
             WriteKind::DisplayOnly,
-            false,
-            true,
-            false,
+            InboxQueueState::HasQueuedReset,
+            WriteHeadState::Current,
         ),
         WriteAdmissionDecision::QueueBehindReset,
         "display-only write behind queued reset must queue behind reset when idle"
@@ -186,9 +183,8 @@ fn write_admission_decision_table_covers_display_fast_path_and_reset_barrier() {
         decide_write_admission(
             ConversationActivity::Idle,
             WriteKind::Context,
-            true,
-            false,
-            true,
+            InboxQueueState::Empty,
+            WriteHeadState::Stale,
         ),
         WriteAdmissionDecision::RejectStale,
         "stale context write on empty idle inbox must be rejected as stale"
@@ -317,12 +313,18 @@ fn apply_input_step(s: &mut RealInboxState, when_busy: WhenBusy, tag: u8) -> Opt
 fn apply_reset_step(s: &mut RealInboxState) {
     let id = s.next_id;
     s.next_id = s.next_id.saturating_add(1);
+    let inbox_state = if s.inbox_items.iter().any(|(_, t)| *t == 3) {
+        InboxQueueState::HasQueuedReset
+    } else if s.inbox_items.is_empty() {
+        InboxQueueState::Empty
+    } else {
+        InboxQueueState::HasItems
+    };
     let dec = decide_write_admission(
         s.activity,
         WriteKind::Reset,
-        s.inbox_items.is_empty(),
-        s.inbox_items.iter().any(|(_, t)| *t == 3),
-        false,
+        inbox_state,
+        WriteHeadState::Current,
     );
     match dec {
         WriteAdmissionDecision::EnqueueWhenBusy => {

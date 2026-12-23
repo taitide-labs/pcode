@@ -112,6 +112,12 @@ fn truncate_output(content: String) -> (String, usize, usize, Vec<JsonValue>) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolInvokeOutcome {
+    Returned,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolTaskSettlement {
     Completed { is_error: bool },
     Failed { is_error: bool },
@@ -119,11 +125,10 @@ pub(super) enum ToolTaskSettlement {
 }
 
 impl ToolTaskSettlement {
-    const fn from_execution(threw_err: bool, is_error: bool) -> Self {
-        if threw_err {
-            Self::Failed { is_error }
-        } else {
-            Self::Completed { is_error }
+    const fn from_execution(outcome: ToolInvokeOutcome, is_error: bool) -> Self {
+        match outcome {
+            ToolInvokeOutcome::Failed => Self::Failed { is_error },
+            ToolInvokeOutcome::Returned => Self::Completed { is_error },
         }
     }
 
@@ -270,9 +275,9 @@ async fn invoke_tool_handler(
     tool: &Arc<dyn pcode_extension::ToolHandler>,
     args: &JsonObject,
     ctx: &dyn ToolExecutionContext,
-) -> (ToolExecutionOutput, bool) {
+) -> (ToolExecutionOutput, ToolInvokeOutcome) {
     match tool.execute(args, ctx).await {
-        Ok(out) => (out, false),
+        Ok(out) => (out, ToolInvokeOutcome::Returned),
         Err(err) => (
             ToolExecutionOutput::Result {
                 content: err.to_string(),
@@ -280,7 +285,7 @@ async fn invoke_tool_handler(
                 is_error: true,
                 control: ToolControl::default(),
             },
-            true,
+            ToolInvokeOutcome::Failed,
         ),
     }
 }
@@ -376,7 +381,7 @@ pub(super) async fn execute_committed_intent(
         },
     );
 
-    let (output, threw_err) = invoke_tool_handler(&tool, &args, &*ctx).await;
+    let (output, invoke_outcome) = invoke_tool_handler(&tool, &args, &*ctx).await;
 
     match output {
         ToolExecutionOutput::Result {
@@ -395,7 +400,7 @@ pub(super) async fn execute_committed_intent(
                         content: truncated,
                         details,
                         is_error,
-                        task_failed: threw_err,
+                        task_failed: matches!(invoke_outcome, ToolInvokeOutcome::Failed),
                         diagnostics,
                     },
                     runtime,
@@ -408,7 +413,7 @@ pub(super) async fn execute_committed_intent(
                 content: truncated,
                 details,
                 control,
-                settlement: ToolTaskSettlement::from_execution(threw_err, is_error),
+                settlement: ToolTaskSettlement::from_execution(invoke_outcome, is_error),
                 diagnostics,
                 dropped_bytes,
                 dropped_lines,

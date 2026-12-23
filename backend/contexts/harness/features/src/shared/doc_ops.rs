@@ -16,7 +16,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[must_use]
 pub fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> DocumentAddress {
@@ -27,20 +26,14 @@ pub fn conv_doc_addr(conversation_id: ConversationId, kind: &str) -> DocumentAdd
     }
 }
 
-static SESSION_UUID_SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn mint_provider_session_id(now_ms: u64, conversation_id: ConversationId) -> String {
-    let seq = SESSION_UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cid = conversation_id.get();
     let ts_hi = (now_ms >> 16) & 0xffff_ffff;
     let ts_lo = now_ms & 0xffff;
-    let ver_rand_a = 0x7000 | ((seq ^ conversation_id.get()) & 0x0fff);
-    let var_rand_b = 0x8000 | ((conversation_id.get().wrapping_mul(2_654_435_761) ^ seq) & 0x3fff);
-    let node = (conversation_id.get() << 24)
-        ^ (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0xffff_ffff_ffff);
-    format!(
-        "{ts_hi:08x}-{ts_lo:04x}-{ver_rand_a:04x}-{var_rand_b:04x}-{:012x}",
-        node & 0xffff_ffff_ffff
-    )
+    let ver = 0x7000 | ((cid >> 48) & 0x0fff);
+    let var = 0x8000 | ((cid >> 60) & 0x000f);
+    let node = cid & 0xffff_ffff_ffff;
+    format!("{ts_hi:08x}-{ts_lo:04x}-{ver:04x}-{var:04x}-{node:012x}")
 }
 
 pub(crate) fn convert_partial_stream_in_tx(

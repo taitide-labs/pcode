@@ -27,10 +27,11 @@ pub use docs::{
 };
 pub use error::HarnessError;
 pub use inbox::{
-    BoundaryKind, BoundarySelection, ConversationActivity, InboxState, InputAdmissionDecision,
-    QueuedInputMode, WriteAdmissionDecision, decide_input_admission, decide_write_admission,
-    decode_entry_draft, encode_entry_draft, has_queued_reset, is_display_only_write,
-    is_stale_head_write, select_boundary, withdraw_on_abort,
+    BoundaryKind, BoundarySelection, ConversationActivity, InboxQueueState, InboxState,
+    InputAdmissionDecision, QueuedInputMode, WriteAdmissionDecision, WriteHeadState,
+    decide_input_admission, decide_write_admission, decode_entry_draft, encode_entry_draft,
+    has_queued_reset, is_display_only_write, is_stale_head_write, select_boundary,
+    withdraw_on_abort,
 };
 pub use live::{
     CompactionFailure, CompactionRetry, CompactionStatus, LiveGenerationMessage, LiveState,

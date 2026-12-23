@@ -90,7 +90,7 @@ jobs:
               pkg_args+=(-p "$pkg")
             done < <(
               cargo metadata --no-deps --format-version 1 \
-                | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/platform/durable/(core|engine)/|backend/contexts/harness/(domain|features)/)")) | .name' \
+                | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/platform/durable/(core|engine|sqlite)/|backend/contexts/harness/(domain|features|adapters)/)")) | .name' \
                 | sort
             )
           fi
@@ -167,8 +167,35 @@ jobs:
 
           base = pathlib.Path("mutants-artifacts")
           totals = {"caught": 0, "missed": 0, "timeout": 0, "unviable": 0}
+          by_crate = {}
           missed_by_file = {}
           shards = sorted(base.glob("mutants-shard-*"))
+
+          def classify_crate(file_path: str) -> tuple[str, float]:
+              normalized = file_path.replace("\\", "/")
+              prefixes = [
+                  ("contracts/core/", "contracts/core", 85.0),
+                  ("contracts/delta/", "contracts/delta", 85.0),
+                  ("contracts/extension/", "contracts/extension", 85.0),
+                  ("contracts/model/", "contracts/model", 85.0),
+                  ("backend/platform/durable/core/", "durable/core", 85.0),
+                  ("backend/platform/durable/engine/", "durable/engine", 75.0),
+                  ("backend/platform/durable/sqlite/", "durable/sqlite", 75.0),
+                  ("backend/contexts/harness/public/", "harness/public", 85.0),
+                  ("backend/contexts/harness/domain/", "harness/domain", 85.0),
+                  ("backend/contexts/harness/features/", "harness/features", 75.0),
+                  ("backend/contexts/harness/adapters/", "harness/adapters", 75.0),
+              ]
+              for prefix, label, target in prefixes:
+                  if normalized.startswith(prefix):
+                      return label, target
+              if normalized.startswith("contracts/"):
+                  parts = normalized.split("/")
+                  label = "/".join(parts[:2]) if len(parts) >= 2 else normalized
+                  return label, 85.0
+              if "/src/" in normalized:
+                  return normalized.split("/src/", 1)[0], 75.0
+              return normalized, 75.0
 
           for shard in shards:
               out = shard / "mutants.out"
@@ -180,9 +207,15 @@ jobs:
                       continue
                   lines = [line.strip() for line in p.read_text().splitlines() if line.strip()]
                   totals[key] += len(lines)
-                  if key == "missed":
-                      for line in lines:
-                          file_path = line.split(":", 1)[0]
+                  for line in lines:
+                      file_path = line.split(":", 1)[0]
+                      crate_label, target = classify_crate(file_path)
+                      entry = by_crate.setdefault(
+                          crate_label,
+                          {"caught": 0, "missed": 0, "timeout": 0, "unviable": 0, "target": target},
+                      )
+                      entry[key] += 1
+                      if key == "missed":
                           missed_by_file[file_path] = missed_by_file.get(file_path, 0) + 1
 
           viable = totals["caught"] + totals["missed"] + totals["timeout"]
@@ -198,6 +231,26 @@ jobs:
           print("| Caught | Missed | Timeout | Unviable |")
           print("| ---: | ---: | ---: | ---: |")
           print(f"| {totals['caught']} | {totals['missed']} | {totals['timeout']} | {totals['unviable']} |")
+
+          if by_crate:
+              print("")
+              print("### Per-Crate Effective Kill Rate")
+              print("")
+              print("| Crate | Caught | Missed | Timeout | Unviable | Effective Kill Rate | Baseline | Status |")
+              print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+              for label, stats in sorted(by_crate.items()):
+                  c_viable = stats["caught"] + stats["missed"] + stats["timeout"]
+                  if c_viable:
+                      c_eff = (stats["caught"] + stats["timeout"]) * 100.0 / c_viable
+                      rate_str = f"{c_eff:.1f}%"
+                      status = "PASS" if c_eff >= stats["target"] else "BELOW"
+                  else:
+                      rate_str = "N/A"
+                      status = "N/A"
+                  print(
+                      f"| `{label}` | {stats['caught']} | {stats['missed']} | {stats['timeout']} "
+                      f"| {stats['unviable']} | {rate_str} | >= {stats['target']:.0f}% | {status} |"
+                  )
 
           if missed_by_file:
               print("")
