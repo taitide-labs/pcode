@@ -785,8 +785,7 @@ fn classify_agent_tools(
         }
         let desc = tool.descriptor();
         if desc.callers.contains(&ToolCaller::Model) && desc.deferred {
-            resolved.deferred.insert(name.clone());
-            resolved.deferred_descriptors.insert(name.clone(), desc);
+            resolved.deferred.insert(desc);
         }
     }
 }

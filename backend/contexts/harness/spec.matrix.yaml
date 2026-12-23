@@ -15,6 +15,9 @@ cases:
   - id: HARNESS-L2-TOOL-PREFIX-ORDER-PRESERVED
     layer: L2
     summary: 动态解锁字典序靠前延迟工具时既有模型工具声明前缀切片逐项不变
+  - id: HARNESS-L2-DEFERRED-CATALOG-HOT-RELOAD-PREFIX
+    layer: L2
+    summary: 动态注册新扩展追加字典序靠前延迟工具时 AgentSnapshot.deferred_tools 与提示词段保持注册顺序前缀不变
   - id: HARNESS-L2-INBOX-ADMISSION-STATERIGHT
     layer: L2
     summary: Stateright 绑定生产准入纯函数验证多提交幂等、冲突与忙闲边界不变量

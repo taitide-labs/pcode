@@ -5,7 +5,7 @@ use pcode_extension::{
     PromptSectionHandler, ReportKind, ToolDescriptor, ToolHandler, ToolOutputLimits,
 };
 use pcode_harness_public::AgentState;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -183,12 +183,80 @@ impl fmt::Debug for OrderedTools {
 }
 
 #[derive(Clone, Default)]
+pub struct OrderedDescriptors {
+    entries: Vec<ToolDescriptor>,
+}
+
+impl OrderedDescriptors {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn insert(&mut self, descriptor: ToolDescriptor) {
+        if let Some(existing) = self.entries.iter_mut().find(|d| d.name == descriptor.name) {
+            *existing = descriptor;
+        } else {
+            self.entries.push(descriptor);
+        }
+    }
+
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.iter().any(|d| d.name == name)
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&ToolDescriptor> {
+        self.entries.iter().find(|d| d.name == name)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, ToolDescriptor> {
+        self.entries.iter()
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[ToolDescriptor] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl<'a> IntoIterator for &'a OrderedDescriptors {
+    type Item = &'a ToolDescriptor;
+    type IntoIter = std::slice::Iter<'a, ToolDescriptor>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl fmt::Debug for OrderedDescriptors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.entries.iter().map(|d| d.name.as_str()).collect();
+        f.debug_struct("OrderedDescriptors")
+            .field("names", &names)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ResolvedAgent {
     pub generation: u64,
     pub tools: OrderedTools,
-    pub callable: BTreeMap<String, Arc<dyn ToolHandler>>,
-    pub deferred: BTreeSet<String>,
-    pub deferred_descriptors: BTreeMap<String, ToolDescriptor>,
+    pub callable: OrderedTools,
+    pub deferred: OrderedDescriptors,
     pub namespaces: BTreeMap<String, ExtensionNamespace>,
     pub sections: Vec<Arc<dyn PromptSectionHandler>>,
     pub hooks: Vec<Arc<dyn ExtensionHooks>>,
@@ -203,16 +271,7 @@ impl ResolvedAgent {
     ) -> AgentSnapshot {
         let offered_tools = self.tools.values().map(|t| t.descriptor()).collect();
         let callable_tools = self.callable.values().map(|t| t.descriptor()).collect();
-        let deferred_tools = self
-            .deferred
-            .iter()
-            .filter_map(|name| {
-                self.deferred_descriptors
-                    .get(name)
-                    .cloned()
-                    .or_else(|| self.callable.get(name).map(|t| t.descriptor()))
-            })
-            .collect();
+        let deferred_tools = self.deferred.as_slice().to_vec();
         let namespaces = self.namespaces.values().cloned().collect();
         AgentSnapshot {
             model: effective_model.or_else(|| agent.model.clone()),
@@ -232,10 +291,6 @@ impl fmt::Debug for ResolvedAgent {
             .field("tool_count", &self.tools.len())
             .field("callable_count", &self.callable.len())
             .field("deferred_count", &self.deferred.len())
-            .field(
-                "deferred_descriptor_count",
-                &self.deferred_descriptors.len(),
-            )
             .field("namespace_count", &self.namespaces.len())
             .field("section_count", &self.sections.len())
             .field("hook_count", &self.hooks.len())

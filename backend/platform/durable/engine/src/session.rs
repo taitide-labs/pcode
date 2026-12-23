@@ -1,4 +1,5 @@
 mod actor;
+mod queries;
 mod state;
 mod tx;
 
@@ -12,7 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::{mpsc, oneshot};
 
-use self::actor::{ActorMsg, ClosureCommitJob, ClosureReadAndObserveJob, spawn_commit_actor};
+use self::actor::{
+    ActorMsg, CheckedCommitJob, ClosureCommitJob, ClosureReadAndObserveJob, spawn_commit_actor,
+};
 pub use self::state::CloseListenerFn;
 use self::state::{MAX_OUTSTANDING, PublishedSnapshot, SessionInner, SessionShared, WorkingSet};
 pub use self::tx::{CommitDecision, ReadTx, WriteTx};
@@ -97,12 +100,13 @@ fn ensure_deferred_timer_from_shared(
     if !shared.is_open() {
         return;
     }
+    // ORDERING: Dekker SeqCst check on deferred_earliest_ms + compare_exchange on deferred_timer_running prevents lost timer spawn against timer exit.
     if shared.deferred_earliest_ms.load(Ordering::SeqCst) == u64::MAX {
         return;
     }
     let spawned = shared
         .deferred_timer_running
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok();
     if spawned {
         let handle = shared
@@ -138,12 +142,13 @@ async fn run_deferred_timer(shared: Arc<SessionShared>, actor_weak: mpsc::WeakSe
 
         let deadline_ms = shared.deferred_earliest_ms.load(Ordering::SeqCst);
         if !shared.is_open() || deadline_ms == u64::MAX {
+            // ORDERING: Dekker SeqCst clear of deferred_timer_running before re-reading deferred_earliest_ms guarantees either this timer re-arms or the producer spawns a new one.
             shared.deferred_timer_running.store(false, Ordering::SeqCst);
             if shared.is_open()
                 && shared.deferred_earliest_ms.load(Ordering::SeqCst) != u64::MAX
                 && shared
                     .deferred_timer_running
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             {
                 continue;
@@ -264,67 +269,6 @@ impl Session {
             + Send
             + 'static,
     {
-        struct CheckedCommitJob<R, F> {
-            options: CommitOptions,
-            callback: F,
-            reply: oneshot::Sender<Result<R, SessionError>>,
-        }
-
-        impl<R, F> actor::CommitJob for CheckedCommitJob<R, F>
-        where
-            R: Send + 'static,
-            F: FnOnce(ReadTx<'_>, &dyn Storage) -> Result<CommitDecision<R>, SessionError>
-                + Send
-                + 'static,
-        {
-            fn run(
-                self: Box<Self>,
-                ws: &WorkingSet,
-                storage: &dyn Storage,
-                now_ms: u64,
-                read_only_session: bool,
-            ) -> actor::CommitJobOutcome {
-                let Self {
-                    options,
-                    callback,
-                    reply,
-                } = *self;
-                let read_tx = ReadTx::new(ws, storage, now_ms, read_only_session);
-                match callback(read_tx, storage) {
-                    Ok(decision) => {
-                        let output = decision.output;
-                        let unit_decision = CommitDecision {
-                            output: (),
-                            actions: decision.actions,
-                            touched_deferred_ids: decision.touched_deferred_ids,
-                            touched_deferred_addrs: decision.touched_deferred_addrs,
-                            next_counters: decision.next_counters,
-                            prefetched_docs: decision.prefetched_docs,
-                            prefetched_entries: decision.prefetched_entries,
-                            extra_failed_terminal_wait_targets: decision
-                                .extra_failed_terminal_wait_targets,
-                        };
-                        actor::CommitJobOutcome::Executed(Box::new(actor::ExecutedWrite {
-                            options,
-                            decision: unit_decision,
-                            finish: Box::new(move |res| {
-                                let _sent = reply.send(res.map(|()| output));
-                            }),
-                        }))
-                    }
-                    Err(err) => {
-                        actor::CommitJobOutcome::CallbackErr(Box::new(move |override_err| {
-                            let _sent = reply.send(Err(override_err.unwrap_or(err)));
-                        }))
-                    }
-                }
-            }
-
-            fn fail(self: Box<Self>, err: SessionError) {
-                let _sent = self.reply.send(Err(err));
-            }
-        }
-
         self.inner.shared.check_open()?;
         if matches!(options.persistence, Persistence::Deferred { .. })
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -566,205 +510,6 @@ impl Session {
     #[must_use]
     pub fn clock(&self) -> &dyn Clock {
         self.inner.shared.options.clock.as_ref()
-    }
-
-    pub async fn get_conversation(
-        &self,
-        id: crate::ConversationId,
-    ) -> Result<Option<crate::ConversationRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        if !self.inner.shared.options.read_only {
-            return Ok(self
-                .inner
-                .shared
-                .published
-                .load()
-                .conversations
-                .get(&id)
-                .cloned());
-        }
-        self.inner
-            .shared
-            .run_storage(move |s| s.get_conversation(id))
-            .await
-    }
-
-    pub async fn get_entry(
-        &self,
-        id: crate::EntryId,
-    ) -> Result<Option<crate::EntryRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        self.inner
-            .shared
-            .run_storage(move |s| s.get_entry(id))
-            .await
-    }
-
-    pub async fn get_submission(
-        &self,
-        id: crate::SubmissionId,
-    ) -> Result<Option<crate::SubmissionRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        self.inner
-            .shared
-            .run_storage(move |s| s.get_submission(id))
-            .await
-    }
-
-    pub async fn scan_entries(
-        &self,
-        query: &crate::EntryQuery,
-        limit: usize,
-        cursor: Option<crate::Cursor>,
-    ) -> Result<crate::Page<crate::EntryRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        let q = query.clone();
-        self.inner
-            .shared
-            .run_storage(move |s| s.scan_entries(&q, limit, cursor))
-            .await
-    }
-
-    pub async fn latest_active_head_published(
-        &self,
-        conversation_id: crate::ConversationId,
-    ) -> Result<Option<crate::EntryId>, SessionError> {
-        self.inner.shared.check_open()?;
-        if !self.inner.shared.options.read_only {
-            return Ok(self
-                .inner
-                .shared
-                .published
-                .load()
-                .conv_latest_head
-                .get(&conversation_id)
-                .copied()
-                .flatten());
-        }
-        self.inner
-            .shared
-            .run_storage(move |s| s.latest_active_head(conversation_id))
-            .await
-    }
-
-    pub async fn scan_active_tasks(&self) -> Result<Vec<crate::TaskRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        if !self.inner.shared.options.read_only {
-            return Ok(self
-                .inner
-                .shared
-                .published
-                .load()
-                .active_tasks
-                .values()
-                .cloned()
-                .collect());
-        }
-        self.inner
-            .shared
-            .run_storage(|s| {
-                let mut out = Vec::new();
-                let mut cursor = None;
-                loop {
-                    let page = s.scan_tasks(
-                        &crate::TaskQuery {
-                            exclude_terminal: true,
-                            ..crate::TaskQuery::default()
-                        },
-                        256,
-                        cursor,
-                    )?;
-                    out.extend(page.items);
-                    match page.next {
-                        Some(next_cur) => cursor = Some(next_cur),
-                        None => break,
-                    }
-                }
-                Ok(out)
-            })
-            .await
-    }
-
-    pub async fn scan_all_tasks(&self) -> Result<Vec<crate::TaskRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        self.inner
-            .shared
-            .run_storage(|s| {
-                let mut out = Vec::new();
-                let mut cursor = None;
-                loop {
-                    let page = s.scan_tasks(&crate::TaskQuery::default(), 256, cursor)?;
-                    out.extend(page.items);
-                    match page.next {
-                        Some(next_cur) => cursor = Some(next_cur),
-                        None => break,
-                    }
-                }
-                Ok(out)
-            })
-            .await
-    }
-
-    pub async fn scan_all_conversations(
-        &self,
-    ) -> Result<Vec<crate::ConversationRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        if !self.inner.shared.options.read_only {
-            return Ok(self
-                .inner
-                .shared
-                .published
-                .load()
-                .conversations
-                .values()
-                .cloned()
-                .collect());
-        }
-        self.inner
-            .shared
-            .run_storage(|s| {
-                let mut out = Vec::new();
-                let mut cursor = None;
-                loop {
-                    let page =
-                        s.scan_conversations(&crate::ConversationQuery::default(), 256, cursor)?;
-                    out.extend(page.items);
-                    match page.next {
-                        Some(next_cur) => cursor = Some(next_cur),
-                        None => break,
-                    }
-                }
-                Ok(out)
-            })
-            .await
-    }
-
-    pub(crate) fn get_active_task_published(
-        &self,
-        id: crate::TaskId,
-    ) -> Result<Option<crate::TaskRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        Ok(self
-            .inner
-            .shared
-            .published
-            .load()
-            .active_tasks
-            .get(&id)
-            .cloned())
-    }
-
-    pub async fn get_task_published(
-        &self,
-        id: crate::TaskId,
-    ) -> Result<Option<crate::TaskRecord>, SessionError> {
-        self.inner.shared.check_open()?;
-        if !self.inner.shared.options.read_only
-            && let Some(task) = self.inner.shared.published.load().active_tasks.get(&id)
-        {
-            return Ok(Some(task.clone()));
-        }
-        self.inner.shared.run_storage(move |s| s.get_task(id)).await
     }
 
     fn closed_or_failed_error(&self) -> SessionError {

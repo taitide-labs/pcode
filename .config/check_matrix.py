@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify every case ID declared in **/spec.matrix.yaml is bound in const MATRIX_CASES in tests."""
+"""Verify every case ID in **/spec.matrix.yaml is bound inside an actual test body via bind_matrix_case(s)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,12 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+TEST_ATTR_RE = re.compile(r"^\s*#\[(?:tokio::)?test(?:\s*\([^)]*\))?\]")
+PROPTEST_MACRO_RE = re.compile(r"^\s*proptest!\s*\{")
+BIND_SINGLE_RE = re.compile(r'\bbind_matrix_case\s*\(\s*"([A-Za-z0-9_.:-]+)"\s*\)')
+BIND_MULTI_RE = re.compile(r"\bbind_matrix_cases\s*\(\s*&\[(.*?)\]\s*\)", re.DOTALL)
+STR_RE = re.compile(r'"([A-Za-z0-9_.:-]+)"')
 
 
 def extract_matrix_ids(matrix_file: pathlib.Path) -> list[str]:
@@ -29,20 +35,61 @@ def extract_matrix_ids(matrix_file: pathlib.Path) -> list[str]:
     return ids
 
 
-def collect_bound_ids(search_root: pathlib.Path) -> set[str]:
+def extract_test_blocks(source: str) -> list[str]:
+    lines = source.splitlines()
+    blocks: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        is_test = bool(TEST_ATTR_RE.match(line))
+        is_prop = bool(PROPTEST_MACRO_RE.match(line))
+        if not is_test and not is_prop:
+            i += 1
+            continue
+        start = i
+        brace_depth = 0
+        opened = False
+        while i < n:
+            cur = lines[i]
+            for ch in cur:
+                if ch == "{":
+                    brace_depth += 1
+                    opened = True
+                elif ch == "}":
+                    brace_depth -= 1
+            i += 1
+            if opened and brace_depth <= 0:
+                break
+        blocks.append("\n".join(lines[start:i]))
+    return blocks
+
+
+def collect_bound_ids(search_root: pathlib.Path) -> tuple[set[str], list[tuple[pathlib.Path, str]]]:
     bound: set[str] = set()
-    const_pattern = re.compile(
-        r"const\s+MATRIX_CASES\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
-        re.DOTALL,
-    )
-    str_pattern = re.compile(r'"([A-Za-z0-9_.:-]+)"')
-    for rs_file in search_root.rglob("*.rs"):
+    outside: list[tuple[pathlib.Path, str]] = []
+    for rs_file in sorted(search_root.rglob("*.rs")):
         if "tests" not in rs_file.parts:
             continue
         content = rs_file.read_text(encoding="utf-8")
-        for block in const_pattern.findall(content):
-            bound.update(str_pattern.findall(block))
-    return bound
+        if "bind_matrix_case" not in content:
+            continue
+
+        file_all_ids: set[str] = set()
+        file_all_ids.update(BIND_SINGLE_RE.findall(content))
+        for block in BIND_MULTI_RE.findall(content):
+            file_all_ids.update(STR_RE.findall(block))
+
+        in_test_ids: set[str] = set()
+        for test_block in extract_test_blocks(content):
+            in_test_ids.update(BIND_SINGLE_RE.findall(test_block))
+            for block in BIND_MULTI_RE.findall(test_block):
+                in_test_ids.update(STR_RE.findall(block))
+
+        for cid in sorted(file_all_ids - in_test_ids):
+            outside.append((rs_file, cid))
+        bound.update(in_test_ids)
+    return bound, outside
 
 
 def main() -> int:
@@ -50,7 +97,15 @@ def main() -> int:
     if not matrix_files:
         return 0
 
-    all_bound = collect_bound_ids(ROOT)
+    all_bound, outside_calls = collect_bound_ids(ROOT)
+    if outside_calls:
+        for path, cid in outside_calls:
+            print(
+                f"error: matrix binding `{cid}` in {path.relative_to(ROOT)} must be called inside a #[test]/#[tokio::test]/proptest! body",
+                file=sys.stderr,
+            )
+        return 1
+
     missing: list[tuple[pathlib.Path, str]] = []
     seen_global: set[str] = set()
     duplicates: list[tuple[pathlib.Path, str]] = []
@@ -72,11 +127,20 @@ def main() -> int:
             print(f"error: duplicate matrix case id `{cid}` in {mf.relative_to(ROOT)}", file=sys.stderr)
         return 1
 
+    unknown = sorted(all_bound - seen_global)
+    if unknown:
+        for cid in unknown:
+            print(
+                f"error: test binds unknown matrix case id `{cid}` not declared in any spec.matrix.yaml",
+                file=sys.stderr,
+            )
+        return 1
+
     if missing:
         for mf, cid in missing:
             print(
                 f"error: unbound matrix case `{cid}` declared in {mf.relative_to(ROOT)} "
-                "(bind in `const MATRIX_CASES: &[&str]` under crate `tests/`)",
+                "(call `bind_matrix_case(\"ID\")` inside a test function under `tests/`)",
                 file=sys.stderr,
             )
         return 1

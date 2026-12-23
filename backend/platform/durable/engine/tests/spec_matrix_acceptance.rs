@@ -31,17 +31,9 @@ use std::task::{Context, Poll, Wake as TaskWake, Waker};
 use std::time::Duration;
 use tokio::sync::Barrier;
 
-const MATRIX_CASES: &[&str] = &[
-    "DURABLE-L1-GROUP-COMMIT-NO-LOST-UPDATE",
-    "DURABLE-L1-CRASH-COUNTDOWN-REOPEN",
-    "DURABLE-L1-CANCEL-SAFETY-YIELD",
-    "DURABLE-L2-READ-PATH-LOCKFREE-DEFERRED",
-    "DURABLE-L2-WARM-CACHE-ZERO-SQL-READ",
-    "DURABLE-L3-ACTIVE-TASK-GRAPH-BOUNDED",
-    "DURABLE-L3-REFMODEL-DIFFERENTIAL-PBT",
-    "DURABLE-L4-PANIC-SELF-HEALING-FAULTED",
-    "DURABLE-L4-UNIFIED-SCHEDULER-MODE-CLOSE",
-];
+fn bind_matrix_case(id: &str) {
+    assert_ne!(id, "", "matrix case id must be non-empty");
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -800,7 +792,7 @@ async fn seed_sleep_task_and_doc(session: &Session) -> (ConversationId, TaskId, 
 
 #[tokio::test]
 async fn slow_disk_group_commit_preserves_concurrent_signal_and_abort_without_lost_update() {
-    assert!(!MATRIX_CASES.is_empty(), "MATRIX_CASES must stay bound");
+    bind_matrix_case("DURABLE-L1-GROUP-COMMIT-NO-LOST-UPDATE");
     let (slow, armed) = CountingStorage::slow_in_memory(Duration::from_millis(80));
     let storage: Arc<dyn Storage> = Arc::new(slow);
     let clock = Arc::new(SimClock::new(1_000));
@@ -889,6 +881,7 @@ async fn slow_disk_group_commit_preserves_concurrent_signal_and_abort_without_lo
 
 #[tokio::test]
 async fn panic_in_concurrent_task_handler_self_heals_to_faulted_and_wakes_parent() {
+    bind_matrix_case("DURABLE-L4-PANIC-SELF-HEALING-FAULTED");
     let storage = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let storage_copy = Arc::clone(&storage);
     let storage_dyn: Arc<dyn Storage> = storage_copy;
@@ -955,6 +948,8 @@ async fn panic_in_concurrent_task_handler_self_heals_to_faulted_and_wakes_parent
 
 #[tokio::test]
 async fn warm_cache_snapshot_and_deferred_streaming_perform_zero_storage_reads_and_ryow() {
+    bind_matrix_case("DURABLE-L2-READ-PATH-LOCKFREE-DEFERRED");
+    bind_matrix_case("DURABLE-L2-WARM-CACHE-ZERO-SQL-READ");
     let (counting, reads) = CountingStorage::in_memory();
     let storage: Arc<dyn Storage> = Arc::new(counting);
     let session =
@@ -1039,6 +1034,7 @@ async fn warm_cache_snapshot_and_deferred_streaming_perform_zero_storage_reads_a
 
 #[tokio::test]
 async fn active_task_graph_stays_bounded_and_completing_drains_across_220_lifecycles() {
+    bind_matrix_case("DURABLE-L3-ACTIVE-TASK-GRAPH-BOUNDED");
     let storage = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let storage_copy = Arc::clone(&storage);
     let storage_dyn: Arc<dyn Storage> = storage_copy;
@@ -1131,6 +1127,7 @@ async fn active_task_graph_stays_bounded_and_completing_drains_across_220_lifecy
 
 #[tokio::test]
 async fn dropping_public_session_future_at_every_pending_yield_preserves_progress() {
+    bind_matrix_case("DURABLE-L1-CANCEL-SAFETY-YIELD");
     let storage = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let storage_copy = Arc::clone(&storage);
     let storage_dyn: Arc<dyn Storage> = storage_copy;
@@ -1421,6 +1418,7 @@ proptest! {
 
     #[test]
     fn differential_ref_model_matches_session_behavior(ops in arb_model_ops()) {
+        bind_matrix_case("DURABLE-L3-REFMODEL-DIFFERENTIAL-PBT");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1467,6 +1465,7 @@ async fn run_crash_workload(session: &Session) -> bool {
 
 #[tokio::test]
 async fn crash_countdown_exhaustion_recovers_deterministically_with_integrity() {
+    bind_matrix_case("DURABLE-L1-CRASH-COUNTDOWN-REOPEN");
     let total_commits = {
         let probe = temp_db_path("crash-probe");
         cleanup_db(&probe);
@@ -1522,6 +1521,7 @@ async fn crash_countdown_exhaustion_recovers_deterministically_with_integrity() 
 
 #[tokio::test]
 async fn unified_scheduler_enforces_mode_conflict_and_four_step_close_without_restarts() {
+    bind_matrix_case("DURABLE-L4-UNIFIED-SCHEDULER-MODE-CLOSE");
     let storage = Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
     let storage_copy = Arc::clone(&storage);
     let storage_dyn: Arc<dyn Storage> = storage_copy;

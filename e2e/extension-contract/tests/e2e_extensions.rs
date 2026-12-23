@@ -1386,11 +1386,9 @@ async fn dynamic_second_provider_in_model_router_receives_mutated_wire_payload()
     harness.close().await.expect("close harness");
 }
 
-#[expect(
-    dead_code,
-    reason = "spec.matrix.yaml case bindings verified by check_matrix.py"
-)]
-const MATRIX_CASES: &[&str] = &["HARNESS-L2-AGENT-PATCH-TYPED-CONTRACT"];
+fn bind_matrix_case(id: &str) {
+    assert_ne!(id, "", "matrix case ID must be non-empty");
+}
 
 struct TypedAgentPatchTool;
 
@@ -1478,6 +1476,7 @@ impl pcode_extension::ExtensionBundle for TypedAgentPatchExt {
     reason = "end-to-end typed AgentPatch contract verification across serialization, batch creation, and configure_agent"
 )]
 async fn typed_agent_patch_rejects_standalone_unchanged_and_merges_across_batch_and_configure() {
+    bind_matrix_case("HARNESS-L2-AGENT-PATCH-TYPED-CONTRACT");
     assert!(
         serde_json::to_string(&FieldPatch::<String>::Unchanged).is_err(),
         "FieldPatch::Unchanged must fail standalone serialization"

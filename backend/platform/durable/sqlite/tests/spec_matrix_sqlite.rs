@@ -25,11 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MATRIX_CASES: &[&str] = &[
-    "DURABLE-L1-SQLITE-PLAN-PARTIAL-INDEX",
-    "DURABLE-L1-PREFIX-REFUSAL-REPLAY",
-    "DURABLE-L1-LEGACY-CORPUS-REOPEN",
-];
+fn bind_matrix_case(id: &str) {
+    assert_ne!(id, "", "matrix case id must be non-empty");
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -91,7 +89,7 @@ fn mk_task(id: u64, status: TaskStatus) -> TaskRecord {
 
 #[test]
 fn sqlite_stores_unquoted_lowercase_status_and_hits_partial_indexes() {
-    assert!(!MATRIX_CASES.is_empty(), "MATRIX_CASES must stay bound");
+    bind_matrix_case("DURABLE-L1-SQLITE-PLAN-PARTIAL-INDEX");
     let db_path = temp_db_path("plan-partial-index");
     cleanup_db(&db_path);
 
@@ -258,6 +256,7 @@ fn sqlite_stores_unquoted_lowercase_status_and_hits_partial_indexes() {
 
 #[test]
 fn sqlite_multi_batch_commit_persists_prefix_and_rolls_back_refused_batch() {
+    bind_matrix_case("DURABLE-L1-PREFIX-REFUSAL-REPLAY");
     let db_path = temp_db_path("prefix-refusal");
     cleanup_db(&db_path);
 
@@ -450,6 +449,7 @@ impl TaskHandler for ResumeEchoHandler {
 
 #[tokio::test]
 async fn legacy_sqlite_corpus_reopens_passes_integrity_reads_state_and_resumes_tasks() {
+    bind_matrix_case("DURABLE-L1-LEGACY-CORPUS-REOPEN");
     let db_path = temp_db_path("legacy-corpus");
     cleanup_db(&db_path);
 

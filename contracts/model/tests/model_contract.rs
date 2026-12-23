@@ -455,7 +455,7 @@ impl ModelProvider for EmptyTextProvider {
 }
 
 #[test]
-fn model_helpers_stop_reasons_and_blocks_are_exact() {
+fn assistant_stop_reasons_parse_and_roundtrip_exactly() {
     let reasons = [
         ("pending", AssistantStopReason::Pending),
         ("stop", AssistantStopReason::Stop),
@@ -470,7 +470,10 @@ fn model_helpers_stop_reasons_and_blocks_are_exact() {
         assert_eq!(variant.as_str(), raw);
     }
     assert_eq!(AssistantStopReason::parse("unknown"), None);
+}
 
+#[test]
+fn message_block_and_predicate_helpers_are_exact() {
     assert_eq!(UserContentBlock::text("hello").as_text(), Some("hello"));
     assert_eq!(UserContentBlock::image("aa", "image/png").as_text(), None);
     assert_eq!(
@@ -530,8 +533,8 @@ fn model_helpers_stop_reasons_and_blocks_are_exact() {
     assert!(!ModelMessage::assistant(amsg_no_call).is_pending_prompt());
 }
 
-#[tokio::test]
-async fn model_parsed_pico_usd_and_router_edge_cases_are_exact() {
+#[test]
+fn parsed_message_and_pico_usd_arithmetic_handle_boundaries() {
     let raw_asst_empty_model = json!({
         "role": "assistant",
         "model": "",
@@ -568,7 +571,10 @@ async fn model_parsed_pico_usd_and_router_edge_cases_are_exact() {
     assert_eq!(a.checked_add(b), Some(PicoUsd::from_pico(35)));
     assert_eq!(PicoUsd::from_pico(u64::MAX).checked_add(a), None);
     assert_eq!(a + b, PicoUsd::from_pico(35));
+}
 
+#[tokio::test]
+async fn router_lists_providers_skips_empty_stream_chunks_and_errors_on_missing_deferred() {
     let router = ModelRouter::new();
     let info = stub_model_info();
     let _prev = router

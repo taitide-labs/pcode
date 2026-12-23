@@ -10,7 +10,9 @@ use pcode_durable_core::{
 use serde_json::json;
 use stateright::{Checker, Model, Property};
 
-const MATRIX_CASES: &[&str] = &["DURABLE-L3-STATERIGHT-PROTOCOL-MODEL"];
+fn bind_matrix_case(id: &str) {
+    assert_ne!(id, "", "matrix case id must be non-empty");
+}
 
 fn cid(raw: u64) -> ConversationId {
     ConversationId::new(raw).unwrap_or(ROOT_CONVERSATION_ID)
@@ -292,7 +294,7 @@ impl Model for ActiveTaskGraphModel {
 
 #[test]
 fn stateright_prefix_durability_and_active_task_graph_models_pass() {
-    assert!(!MATRIX_CASES.is_empty(), "MATRIX_CASES must stay bound");
+    bind_matrix_case("DURABLE-L3-STATERIGHT-PROTOCOL-MODEL");
     PrefixDurabilityModel
         .checker()
         .spawn_bfs()
