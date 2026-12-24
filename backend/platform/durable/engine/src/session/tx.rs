@@ -3,8 +3,8 @@ mod fork;
 mod read;
 mod write;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 use crate::{
     ConversationId, ConversationRecord, DocumentAddress, DocumentId, EntryId, EntryRecord, Seq,
@@ -12,6 +12,8 @@ use crate::{
 };
 
 use super::state::{HotDoc, StagedAction, WorkingSet};
+
+pub use self::doc::DocChange;
 
 #[derive(Default)]
 pub(super) struct PrefetchedReads {
@@ -63,7 +65,7 @@ pub struct ReadTx<'tx> {
     storage: &'tx dyn Storage,
     now_ms: u64,
     read_only_session: bool,
-    cache: Mutex<PrefetchedReads>,
+    cache: RefCell<PrefetchedReads>,
 }
 
 impl std::fmt::Debug for ReadTx<'_> {

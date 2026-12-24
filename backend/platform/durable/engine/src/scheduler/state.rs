@@ -36,6 +36,7 @@ pub(super) struct SchedulerState {
     pub(super) open_watermark_task_id: Option<TaskId>,
     pub(super) abandon_candidates: BTreeSet<TaskId>,
     pub(super) graph: Option<ActiveTaskGraph>,
+    pub(super) last_fatal_error: Option<SessionError>,
 }
 
 pub(super) struct SchedulerInner {
@@ -75,6 +76,7 @@ impl SchedulerInner {
                 open_watermark_task_id: None,
                 abandon_candidates: BTreeSet::new(),
                 graph: None,
+                last_fatal_error: None,
             }),
             driver_wake: Arc::new(Notify::new()),
             in_flight_notify: Arc::new(Notify::new()),
@@ -181,7 +183,14 @@ impl SchedulerInner {
         }
     }
 
-    pub(super) fn apply_publication_to_graph(&self, publication: CommitPublication) {
+    pub(super) fn last_fatal_error(&self) -> Option<SessionError> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.last_fatal_error.clone())
+    }
+
+    pub(super) fn apply_publication_to_graph(&self, publication: &CommitPublication) {
         let abort_marked = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
@@ -190,16 +199,16 @@ impl SchedulerInner {
                 return;
             };
             let mut marked = Vec::new();
-            for write in publication.writes {
+            for write in &publication.writes {
                 match write {
                     StorageWrite::Conversation { value } => {
-                        graph.upsert_conversation(value);
+                        graph.upsert_conversation(value.clone());
                     }
                     StorageWrite::Task { value } => {
                         if value.abort_requested {
                             marked.push(value.id);
                         }
-                        graph.upsert_task(value);
+                        graph.upsert_task(value.clone());
                     }
                     StorageWrite::Entry { .. }
                     | StorageWrite::Submission { .. }
@@ -226,15 +235,23 @@ impl SchedulerInner {
         )
     }
 
-    pub(super) fn clear_driver_state(&self) {
+    pub(super) fn finish_driver(&self, fatal_error: Option<SessionError>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.in_flight.clear();
             guard.graph = None;
             if guard.lifecycle == SchedulerLifecycle::Running {
                 guard.lifecycle = SchedulerLifecycle::Paused;
             }
+            if let Some(ref err) = fatal_error {
+                guard.last_fatal_error = Some(err.clone());
+            }
         }
         self.in_flight_notify.notify_waiters();
+        if let Some(err) = fatal_error
+            && let Some(cb) = &self.options.on_fatal_error
+        {
+            cb(err);
+        }
     }
 
     pub(super) fn take_abandon_candidates(&self) -> Option<(BTreeSet<TaskId>, Option<TaskId>)> {
@@ -251,7 +268,7 @@ impl SchedulerInner {
     fn compute_blocked_set(&self, graph: &ActiveTaskGraph) -> BTreeSet<TaskId> {
         let mut blocked = BTreeSet::new();
         for task in graph.active_tasks() {
-            if matches!(task.status, TaskStatus::Completing | TaskStatus::Terminal) {
+            if matches!(task.status(), TaskStatus::Completing | TaskStatus::Terminal) {
                 continue;
             }
             if matches!(

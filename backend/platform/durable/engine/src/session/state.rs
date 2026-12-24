@@ -1,6 +1,7 @@
 mod registries;
 
 use pcode_delta::{JsonObject, Op, PendingOps};
+use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -8,8 +9,8 @@ use crate::{
     ActiveTaskGraph, CheckpointFn, ConversationId, ConversationQuery, ConversationRecord,
     DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey,
     EntryId, Seq, SessionError, Storage, StorageCounters, StorageWrite, StoredDocument,
-    SubmissionId, SubmissionQuery, SubmissionRecord, SubmissionStatus, TaskEnvelopeData,
-    TaskEnvelopeState, TaskId, TaskQuery, TaskRecord, TaskStatus, WatchFrame,
+    SubmissionId, SubmissionQuery, SubmissionRecord, SubmissionStatus, TaskEnvelopeState, TaskId,
+    TaskQuery, TaskRecord, TaskStatus, WatchFrame,
 };
 
 pub use self::registries::CloseListenerFn;
@@ -39,10 +40,10 @@ pub(super) struct HotDoc {
 }
 
 impl HotDoc {
-    pub(super) fn from_stored(stored: StoredDocument, now_ms: u64) -> Self {
+    pub(super) fn from_stored(stored: StoredDocument, now_ms: u64) -> Result<Self, SessionError> {
         let value_arc = Arc::new(stored.value);
-        let address = stored.record.address();
-        Self {
+        let address = stored.record.address()?;
+        Ok(Self {
             id: stored.record.id,
             address,
             scope: stored.record.scope,
@@ -56,7 +57,7 @@ impl HotDoc {
             last_accessed_ms: now_ms,
             rewind_history: Vec::new(),
             rewind_history_complete: false,
-        }
+        })
     }
 
     pub(super) fn to_stored(&self) -> StoredDocument {
@@ -64,8 +65,8 @@ impl HotDoc {
         StoredDocument {
             record: crate::DocumentRecord {
                 id: self.id,
-                kind: self.address.kind.clone(),
-                key: self.address.key.clone(),
+                kind: self.address.kind().to_owned(),
+                key: self.address.key().map(str::to_owned),
                 scope: self.scope.clone(),
                 created_at: self.created_at.unwrap_or(fallback_seq),
                 retired_at: self.retired_at,
@@ -117,23 +118,49 @@ pub(super) struct PublishedDoc {
     pub(super) value: Arc<JsonObject>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct PublishedSnapshot {
     pub(super) last_seq: u64,
-    pub(super) conversations: BTreeMap<ConversationId, ConversationRecord>,
-    pub(super) active_tasks: BTreeMap<TaskId, TaskRecord>,
-    pub(super) failed_terminal_wait_targets: BTreeSet<TaskId>,
-    pub(super) hot_docs_by_addr: BTreeMap<DocumentAddress, PublishedDoc>,
-    pub(super) deferred_overlay: BTreeMap<DocumentAddress, Arc<JsonObject>>,
-    pub(super) conv_latest_head: BTreeMap<ConversationId, Option<EntryId>>,
+    pub(super) conversations: RedBlackTreeMapSync<ConversationId, ConversationRecord>,
+    pub(super) active_tasks: RedBlackTreeMapSync<TaskId, TaskRecord>,
+    pub(super) failed_terminal_wait_targets: RedBlackTreeSetSync<TaskId>,
+    pub(super) hot_docs_by_addr: RedBlackTreeMapSync<DocumentAddress, PublishedDoc>,
+    pub(super) deferred_overlay: RedBlackTreeMapSync<DocumentAddress, Arc<JsonObject>>,
+    pub(super) conv_latest_head: RedBlackTreeMapSync<ConversationId, Option<EntryId>>,
+}
+
+impl Default for PublishedSnapshot {
+    fn default() -> Self {
+        Self {
+            last_seq: 0,
+            conversations: RedBlackTreeMapSync::new_sync(),
+            active_tasks: RedBlackTreeMapSync::new_sync(),
+            failed_terminal_wait_targets: RedBlackTreeSetSync::new_sync(),
+            hot_docs_by_addr: RedBlackTreeMapSync::new_sync(),
+            deferred_overlay: RedBlackTreeMapSync::new_sync(),
+            conv_latest_head: RedBlackTreeMapSync::new_sync(),
+        }
+    }
 }
 
 impl PublishedSnapshot {
     pub(super) fn from_working_set(ws: &WorkingSet) -> Self {
-        let mut hot_docs_by_addr = BTreeMap::new();
+        let mut conversations = RedBlackTreeMapSync::new_sync();
+        for (&cid, conv) in &ws.conversations {
+            conversations.insert_mut(cid, conv.clone());
+        }
+        let mut active_tasks = RedBlackTreeMapSync::new_sync();
+        for (&tid, task) in &ws.live_tasks {
+            active_tasks.insert_mut(tid, task.clone());
+        }
+        let mut failed_terminal_wait_targets = RedBlackTreeSetSync::new_sync();
+        for &tid in &ws.failed_terminal_wait_targets {
+            failed_terminal_wait_targets.insert_mut(tid);
+        }
+        let mut hot_docs_by_addr = RedBlackTreeMapSync::new_sync();
         for doc in ws.hot_docs.values() {
             if !doc.retired {
-                hot_docs_by_addr.insert(
+                hot_docs_by_addr.insert_mut(
                     doc.address.clone(),
                     PublishedDoc {
                         id: doc.id,
@@ -142,18 +169,22 @@ impl PublishedSnapshot {
                 );
             }
         }
-        let mut deferred_overlay = BTreeMap::new();
+        let mut deferred_overlay = RedBlackTreeMapSync::new_sync();
         for def in ws.deferred.values() {
-            deferred_overlay.insert(def.address.clone(), Arc::clone(&def.current_value));
+            deferred_overlay.insert_mut(def.address.clone(), Arc::clone(&def.current_value));
+        }
+        let mut conv_latest_head = RedBlackTreeMapSync::new_sync();
+        for (&cid, &head) in &ws.conv_latest_head {
+            conv_latest_head.insert_mut(cid, head);
         }
         Self {
             last_seq: ws.counters.last_seq,
-            conversations: ws.conversations.clone(),
-            active_tasks: ws.live_tasks.clone(),
-            failed_terminal_wait_targets: ws.failed_terminal_wait_targets.clone(),
+            conversations,
+            active_tasks,
+            failed_terminal_wait_targets,
             hot_docs_by_addr,
             deferred_overlay,
-            conv_latest_head: ws.conv_latest_head.clone(),
+            conv_latest_head,
         }
     }
 
@@ -223,21 +254,20 @@ impl WorkingSet {
     ) -> Result<BTreeSet<TaskId>, SessionError> {
         let mut failed_terminal_wait_targets = BTreeSet::new();
         for task in live_tasks.values() {
-            if let Ok(env) = TaskEnvelopeData::from_record(task)
-                && let TaskEnvelopeState::Waiting {
-                    on,
-                    policy: crate::JoinPolicy::FailFast,
-                    ..
-                } = env.state
+            if let TaskEnvelopeState::Waiting {
+                ref on,
+                policy: crate::JoinPolicy::FailFast,
+                ..
+            } = task.envelope
             {
-                for target_id in on {
+                for &target_id in on {
                     if !live_tasks.contains_key(&target_id)
                         && let Some(rec) = storage.get_task(target_id)?
-                        && rec.status == TaskStatus::Terminal
-                        && TaskEnvelopeData::from_record(&rec)
-                            .ok()
-                            .and_then(|e| e.state.outcome().cloned())
-                            .is_some_and(|o| !o.is_completed())
+                        && rec.status() == TaskStatus::Terminal
+                        && rec
+                            .envelope
+                            .outcome()
+                            .is_some_and(|outcome| !outcome.is_completed())
                     {
                         failed_terminal_wait_targets.insert(target_id);
                     }
@@ -276,7 +306,7 @@ impl WorkingSet {
                 kind: None,
             })?;
             for stored in docs {
-                let hot = HotDoc::from_stored(stored, now_ms);
+                let hot = HotDoc::from_stored(stored, now_ms)?;
                 if let DocumentScope::Task { task_id } = hot.scope {
                     live_task_docs.entry(task_id).or_default().insert(hot.id);
                 }
@@ -325,7 +355,7 @@ impl WorkingSet {
                 task_cursor,
             )?;
             for task in page.items {
-                if task.status != TaskStatus::Terminal {
+                if task.status() != TaskStatus::Terminal {
                     live_tasks.insert(task.id, task);
                 }
             }
@@ -424,11 +454,11 @@ impl WorkingSet {
 
     pub(super) fn upsert_task(&mut self, task: TaskRecord) {
         let task_id = task.id;
-        if task.status == TaskStatus::Terminal {
-            let non_completed = TaskEnvelopeData::from_record(&task)
-                .ok()
-                .and_then(|e| e.state.outcome().cloned())
-                .is_some_and(|o| !o.is_completed());
+        if task.status() == TaskStatus::Terminal {
+            let non_completed = task
+                .envelope
+                .outcome()
+                .is_some_and(|outcome| !outcome.is_completed());
             drop(self.live_tasks.remove(&task_id));
             drop(self.live_task_docs.remove(&task_id));
             if non_completed && self.is_referenced_by_fail_fast_waiter(task_id) {
@@ -488,16 +518,14 @@ impl WorkingSet {
     fn is_referenced_by_fail_fast_waiter(&self, target_id: TaskId) -> bool {
         self.live_tasks.values().any(|task| {
             !task.abort_requested
-                && TaskEnvelopeData::from_record(task).is_ok_and(|env| {
-                    matches!(
-                        env.state,
-                        TaskEnvelopeState::Waiting {
-                            ref on,
-                            policy: crate::JoinPolicy::FailFast,
-                            ..
-                        } if on.contains(&target_id)
-                    )
-                })
+                && matches!(
+                    task.envelope,
+                    TaskEnvelopeState::Waiting {
+                        ref on,
+                        policy: crate::JoinPolicy::FailFast,
+                        ..
+                    } if on.contains(&target_id)
+                )
         })
     }
 
@@ -510,14 +538,13 @@ impl WorkingSet {
             if task.abort_requested {
                 continue;
             }
-            if let Ok(env) = TaskEnvelopeData::from_record(task)
-                && let TaskEnvelopeState::Waiting {
-                    on,
-                    policy: crate::JoinPolicy::FailFast,
-                    ..
-                } = env.state
+            if let TaskEnvelopeState::Waiting {
+                ref on,
+                policy: crate::JoinPolicy::FailFast,
+                ..
+            } = task.envelope
             {
-                for tid in on {
+                for &tid in on {
                     if self.failed_terminal_wait_targets.contains(&tid) {
                         needed.insert(tid);
                     }

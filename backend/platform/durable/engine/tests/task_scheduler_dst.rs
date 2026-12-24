@@ -12,8 +12,8 @@ use pcode_durable_engine::{
     BoxFuture, CommitOptions, ConversationId, ConversationOwnership, DocumentAddress,
     DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, JoinPolicy, NextTaskState,
     Session, SessionError, SessionOptions, SignalDeliveryResult, SignalSpec, SignalState, Storage,
-    TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome, TaskOutcomeError,
-    TaskOwnership, TaskRecord, Wake, WakeReason,
+    TaskCreateOptions, TaskEnvelopeState, TaskId, TaskOutcome, TaskOutcomeError, TaskOwnership,
+    TaskRecord, Wake, WakeReason,
 };
 use pcode_durable_sqlite::SqliteStorage;
 use serde_json::json;
@@ -207,11 +207,10 @@ async fn effect_sandwich_memo_first_writer_wins_and_task_doc_retires_on_terminal
                 assert_eq!(*log, vec!["key-1".to_owned(), "key-1".to_owned()]);
             }
             let doc_after = session
-                .snapshot_doc(&DocumentAddress {
-                    kind: "test.scratch".to_owned(),
-                    scope: DocumentScopeKey::Task(tid),
-                    key: None,
-                })
+                .snapshot_doc(
+                    &DocumentAddress::try_new("test.scratch", DocumentScopeKey::Task(tid), None)
+                        .expect("valid scratch document address"),
+                )
                 .await;
             assert_eq!(doc_after, Ok(None));
         }
@@ -821,16 +820,14 @@ async fn simulate_one_crash_round(
             .commit(CommitOptions::default(), move |tx| {
                 let rec = tx.task(t_crash)?;
                 tx.write(move |w| {
-                    if let Some(mut r) = rec {
-                        let mut env = TaskEnvelopeData::from_record(&r)?;
-                        if matches!(env.state, TaskEnvelopeState::Pending { .. }) {
-                            env.state = TaskEnvelopeState::Running {
-                                checkpoint: json!({"phase": "stuck"}),
-                                wake: None,
-                            };
-                            env.write_into(&mut r)?;
-                            w.upsert_task(r)?;
-                        }
+                    if let Some(mut r) = rec
+                        && matches!(r.envelope, TaskEnvelopeState::Pending { .. })
+                    {
+                        r.envelope = TaskEnvelopeState::Running {
+                            checkpoint: json!({"phase": "stuck"}),
+                            wake: None,
+                        };
+                        w.upsert_task(r)?;
                     }
                     Ok(())
                 })
@@ -945,9 +942,8 @@ async fn dst_crash_restarts_hit_limit_and_blocked_abort_orphans_with_cleanup() {
             .await
             .expect("read missing task")
             .expect("missing task exists");
-        let missing_env = TaskEnvelopeData::from_record(&missing_rec).expect("decode missing env");
         assert!(matches!(
-            missing_env.state,
+            missing_rec.envelope,
             TaskEnvelopeState::Terminal {
                 outcome: TaskOutcome::Orphaned { .. }
             }

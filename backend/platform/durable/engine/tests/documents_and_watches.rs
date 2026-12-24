@@ -1,3 +1,8 @@
+#![expect(
+    clippy::expect_used,
+    reason = "durable integration tests fail loudly on unexpected setup or runtime errors"
+)]
+
 use pcode_backend_core::SimClock;
 use pcode_delta::{JsonObject, JsonValue, MAX_PENDING_OPS, Op};
 use pcode_durable_engine::{
@@ -34,11 +39,8 @@ fn rewindable_spec(kind: &str) -> DocumentSpec {
 }
 
 fn conv_addr(kind: &str, cid: ConversationId) -> DocumentAddress {
-    DocumentAddress {
-        kind: kind.to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    }
+    DocumentAddress::try_new(kind, DocumentScopeKey::Conversation(cid), None)
+        .expect("valid conversation document address")
 }
 
 #[tokio::test]

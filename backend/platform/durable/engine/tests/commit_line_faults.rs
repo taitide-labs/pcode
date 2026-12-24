@@ -35,30 +35,36 @@ impl ScriptedCommitStorage {
             mode: std::sync::Mutex::new(mode),
         }
     }
-}
 
-impl Storage for ScriptedCommitStorage {
-    fn commit(
+    fn run_commit(
         &self,
-        batches: &[Vec<StorageWrite>],
+        batches: &[&[StorageWrite]],
         receive: &mut dyn FnMut(usize, Seq),
+        validated: bool,
     ) -> Result<CommitOutcome, StorageError> {
         let mode = self.mode.lock().map_or(ScriptedMode::Normal, |g| *g);
+        let forward = |target: &[&[StorageWrite]], recv: &mut dyn FnMut(usize, Seq)| {
+            if validated {
+                self.inner.commit_validated(target, recv)
+            } else {
+                self.inner.commit(target, recv)
+            }
+        };
         match mode {
-            ScriptedMode::Normal => self.inner.commit(batches, receive),
+            ScriptedMode::Normal => forward(batches, receive),
             ScriptedMode::RefuseAtSecondBatch => {
-                let Some(first) = batches.first() else {
+                let Some(&first) = batches.first() else {
                     return Ok(CommitOutcome::Stored { stored: 0 });
                 };
-                drop(self.inner.commit(std::slice::from_ref(first), receive)?);
+                drop(forward(std::slice::from_ref(&first), receive)?);
                 Ok(CommitOutcome::Refused {
                     stored: 1,
                     refused: StorageRefusal::EmptyBatch,
                 })
             }
             ScriptedMode::FatalAfterFirstReceipt => {
-                if let Some(first) = batches.first() {
-                    drop(self.inner.commit(std::slice::from_ref(first), receive)?);
+                if let Some(&first) = batches.first() {
+                    drop(forward(std::slice::from_ref(&first), receive)?);
                 }
                 Err(StorageError::Backend {
                     detail: "disk full after prefix receipt".to_owned(),
@@ -68,6 +74,24 @@ impl Storage for ScriptedCommitStorage {
                 stored: batches.len(),
             }),
         }
+    }
+}
+
+impl Storage for ScriptedCommitStorage {
+    fn commit(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.run_commit(batches, receive, false)
+    }
+
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.run_commit(batches, receive, true)
     }
 
     fn get_conversation(

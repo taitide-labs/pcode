@@ -1,5 +1,6 @@
 use pcode_delta::JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::{
     ConversationId, ConversationOwnership, ConversationRecord, DocumentId, EntryDraft, EntryHead,
@@ -87,7 +88,7 @@ impl WriteTx<'_> {
         }
         if task.abort_requested
             || matches!(
-                task.status,
+                task.status(),
                 crate::TaskStatus::Completing | crate::TaskStatus::Terminal
             )
         {
@@ -295,7 +296,7 @@ impl WriteTx<'_> {
                 }
                 if owner.abort_requested
                     || matches!(
-                        owner.status,
+                        owner.status(),
                         crate::TaskStatus::Completing | crate::TaskStatus::Terminal
                     )
                 {
@@ -311,23 +312,19 @@ impl WriteTx<'_> {
         };
 
         let id = self.alloc_task_id()?;
-        let envelope = crate::TaskEnvelopeData {
-            state: crate::TaskEnvelopeState::Pending {
-                checkpoint: initial_checkpoint,
-                wake: None,
-            },
-            memos: BTreeMap::new(),
-            abort_reason: None,
-            abandon_on_restart: options.abandon_on_restart,
-        };
-        let mut record = TaskRecord {
+        let record = TaskRecord {
             id,
             conversation_id: options.conversation_id,
             kind: kind.into(),
             version,
             input,
-            status: crate::TaskStatus::Pending,
-            state_data: JsonValue::Null,
+            envelope: crate::TaskEnvelopeState::Pending {
+                checkpoint: initial_checkpoint,
+                wake: None,
+            },
+            memos: Arc::default(),
+            abort_reason: None,
+            abandon_on_restart: options.abandon_on_restart,
             owner_task_id,
             background: options.background,
             abort_requested: false,
@@ -335,7 +332,6 @@ impl WriteTx<'_> {
             started_at: None,
             ended_at: None,
         };
-        envelope.write_into(&mut record)?;
         self.upsert_task(record)?;
         Ok(id)
     }
@@ -353,7 +349,7 @@ impl WriteTx<'_> {
         };
         if record.abort_requested
             || matches!(
-                record.status,
+                record.status(),
                 crate::TaskStatus::Completing | crate::TaskStatus::Terminal
             )
         {
@@ -363,8 +359,7 @@ impl WriteTx<'_> {
             return Ok(crate::SignalDeliveryResult::Invalid);
         }
 
-        let mut env = crate::TaskEnvelopeData::from_record(&record)?;
-        match env.get_signal_memo(spec.name(), key)? {
+        match record.get_signal_memo(spec.name(), key)? {
             Some(crate::SignalMemoEntry::Value { .. }) => {
                 return Ok(crate::SignalDeliveryResult::Duplicate);
             }
@@ -378,19 +373,18 @@ impl WriteTx<'_> {
             until: Some(deadline),
             ref signals,
             ..
-        } = env.state
+        } = record.envelope
             && now_ms >= deadline
             && signals
                 .iter()
                 .any(|sig| sig.signal() == spec.name() && sig.key() == key)
         {
-            env.set_signal_memo(spec.name(), key, &crate::SignalMemoEntry::Expired)?;
-            env.write_into(&mut record)?;
+            record.set_signal_memo(spec.name(), key, &crate::SignalMemoEntry::Expired)?;
             self.upsert_task(record)?;
             return Ok(crate::SignalDeliveryResult::Closed);
         }
 
-        env.set_signal_memo(
+        record.set_signal_memo(
             spec.name(),
             key,
             &crate::SignalMemoEntry::Value {
@@ -399,7 +393,6 @@ impl WriteTx<'_> {
                 consumed: false,
             },
         )?;
-        env.write_into(&mut record)?;
         self.upsert_task(record)?;
         Ok(crate::SignalDeliveryResult::Delivered)
     }

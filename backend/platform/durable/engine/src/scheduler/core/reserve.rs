@@ -2,9 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pcode_durable_core::{
-    ActiveTaskGraph, SessionError, SignalMemoEntry, SleepWakeup, TaskEnvelopeData,
-    TaskEnvelopeState, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus, WakeReason,
-    evaluate_sleep_wakeup,
+    ActiveTaskGraph, SessionError, SignalMemoEntry, SleepWakeup, TaskEnvelopeState, TaskId,
+    TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus, WakeReason, evaluate_sleep_wakeup,
 };
 use serde_json::json;
 
@@ -44,7 +43,7 @@ fn restart_limit_outcome() -> TaskOutcome {
 }
 
 fn apply_sleep_wakeup_memos(
-    env: &mut TaskEnvelopeData,
+    rec: &mut TaskRecord,
     sleep_wakeup: Option<&SleepWakeup>,
 ) -> Result<(), SessionError> {
     let Some(sw) = sleep_wakeup else {
@@ -52,9 +51,9 @@ fn apply_sleep_wakeup_memos(
     };
     if let Some(ref sig) = sw.consume_key
         && let Some(SignalMemoEntry::Value { version, value, .. }) =
-            env.get_signal_memo(sig.signal(), sig.key())?
+            rec.get_signal_memo(sig.signal(), sig.key())?
     {
-        env.set_signal_memo(
+        rec.set_signal_memo(
             sig.signal(),
             sig.key(),
             &SignalMemoEntry::Value {
@@ -65,7 +64,7 @@ fn apply_sleep_wakeup_memos(
         )?;
     }
     for exp in &sw.expire_keys {
-        env.set_signal_memo(exp.signal(), exp.key(), &SignalMemoEntry::Expired)?;
+        rec.set_signal_memo(exp.signal(), exp.key(), &SignalMemoEntry::Expired)?;
     }
     Ok(())
 }
@@ -80,9 +79,7 @@ fn is_abort_candidate_runnable(inner: &SchedulerInner, task: &TaskRecord) -> boo
     }
     match resolve_handler_for_task(&inner.registry, task) {
         ResolvedHandler::Ready { .. } => true,
-        ResolvedHandler::Blocked(_) => {
-            TaskEnvelopeData::from_record(task).is_ok_and(|env| env.abort_reason.is_none())
-        }
+        ResolvedHandler::Blocked(_) => task.abort_reason.is_none(),
     }
 }
 
@@ -119,7 +116,7 @@ fn plan_ready_candidates(
             return candidates;
         }
         if in_flight.contains(&task.id)
-            || matches!(task.status, TaskStatus::Completing | TaskStatus::Terminal)
+            || matches!(task.status(), TaskStatus::Completing | TaskStatus::Terminal)
             || !task.abort_requested
         {
             continue;
@@ -137,19 +134,16 @@ fn plan_ready_candidates(
         if in_flight.contains(&task.id)
             || task.abort_requested
             || matches!(
-                task.status,
+                task.status(),
                 TaskStatus::Running | TaskStatus::Completing | TaskStatus::Terminal
             )
         {
             continue;
         }
-        let Ok(env) = TaskEnvelopeData::from_record(task) else {
-            continue;
-        };
-        let (wake_override, sleep_wakeup) = match &env.state {
+        let (wake_override, sleep_wakeup) = match &task.envelope {
             TaskEnvelopeState::Pending { wake, .. } => (wake.clone(), None),
             TaskEnvelopeState::Sleeping { .. } => {
-                let Some(sw) = evaluate_sleep_wakeup(&env, now_ms) else {
+                let Some(sw) = evaluate_sleep_wakeup(task, now_ms) else {
                     continue;
                 };
                 (Some(sw.reason.clone()), Some(sw))
@@ -184,7 +178,8 @@ fn reserve_abort_candidate(
     let Some(mut rec) = w.candidate_task(task_id)? else {
         return Ok(ReserveResult::Skipped);
     };
-    if !rec.abort_requested || matches!(rec.status, TaskStatus::Completing | TaskStatus::Terminal) {
+    if !rec.abort_requested || matches!(rec.status(), TaskStatus::Completing | TaskStatus::Terminal)
+    {
         return Ok(ReserveResult::Skipped);
     }
     let graph = ActiveTaskGraph::from_records(
@@ -213,8 +208,7 @@ fn reserve_abort_candidate(
             handler, migrated, ..
         } => (handler, migrated),
         ResolvedHandler::Blocked(reason) => {
-            let env = TaskEnvelopeData::from_record(&rec)?;
-            if env.abort_reason.is_none() {
+            if rec.abort_reason.is_none() {
                 let _settled = write_scheduler_outcome(
                     w,
                     rec,
@@ -229,9 +223,8 @@ fn reserve_abort_candidate(
             return Ok(ReserveResult::Skipped);
         }
     };
-    let mut env = TaskEnvelopeData::from_record(&rec)?;
-    let mut checkpoint = env
-        .state
+    let mut checkpoint = rec
+        .envelope
         .checkpoint()
         .cloned()
         .unwrap_or(serde_json::Value::Null);
@@ -240,14 +233,13 @@ fn reserve_abort_candidate(
         rec.input = new_input;
         checkpoint = new_cp;
     }
-    env.state = TaskEnvelopeState::Running {
+    rec.envelope = TaskEnvelopeState::Running {
         checkpoint: checkpoint.clone(),
         wake: None,
     };
     if rec.started_at.is_none() {
         rec.started_at = Some(now_ms);
     }
-    env.write_into(&mut rec)?;
     w.upsert_task(rec.clone())?;
     Ok(ReserveResult::Reserved(Box::new(
         ReservedInvocation::Abort(ReservedAbort {
@@ -271,7 +263,7 @@ fn reserve_normal_candidate(
     };
     if rec.abort_requested
         || matches!(
-            rec.status,
+            rec.status(),
             TaskStatus::Running | TaskStatus::Completing | TaskStatus::Terminal
         )
     {
@@ -300,9 +292,8 @@ fn reserve_normal_candidate(
         } => (def_gen, handler, migrated),
         ResolvedHandler::Blocked(_) => return Ok(ReserveResult::Skipped),
     };
-    let mut env = TaskEnvelopeData::from_record(&rec)?;
-    let mut checkpoint = env
-        .state
+    let mut checkpoint = rec
+        .envelope
         .checkpoint()
         .cloned()
         .unwrap_or(serde_json::Value::Null);
@@ -311,20 +302,20 @@ fn reserve_normal_candidate(
         rec.input = new_input;
         checkpoint = new_cp;
     }
-    apply_sleep_wakeup_memos(&mut env, sleep_wakeup)?;
-    env.state = TaskEnvelopeState::Running {
+    apply_sleep_wakeup_memos(&mut rec, sleep_wakeup)?;
+    let state = TaskEnvelopeState::Running {
         checkpoint,
         wake: wake_override,
     };
+    rec.envelope = state.clone();
     if rec.started_at.is_none() {
         rec.started_at = Some(now_ms);
     }
-    env.write_into(&mut rec)?;
     w.upsert_task(rec.clone())?;
     Ok(ReserveResult::Reserved(Box::new(
         ReservedInvocation::Normal(ReservedNormal {
             record: rec,
-            state: env.state,
+            state,
             start_gen,
             handler,
         }),

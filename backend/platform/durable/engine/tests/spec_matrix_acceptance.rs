@@ -11,9 +11,8 @@ use pcode_durable_core::{
     DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, EntryDraft, EntryId,
     EntryQuery, EntryRecord, JoinPolicy, LatestForkPolicy, NextTaskState, Page, Seq, SessionError,
     SignalDeliveryResult, SignalSpec, Storage, StorageCounters, StorageError, StorageWrite,
-    StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskCreateOptions,
-    TaskEnvelopeData, TaskId, TaskOutcome, TaskOwnership, TaskQuery, TaskRecord, TaskStatus, Wake,
-    WakeReason,
+    StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskCreateOptions, TaskId,
+    TaskOutcome, TaskOwnership, TaskQuery, TaskRecord, TaskStatus, Wake, WakeReason,
 };
 use pcode_durable_engine::{
     BoxFuture, CommitOptions, Persistence, SchedulerOptions, Session, SessionOptions, TaskHandler,
@@ -73,11 +72,8 @@ fn latest_spec(kind: &str) -> DocumentSpec {
 }
 
 fn conv_addr(kind: &str, cid: ConversationId) -> DocumentAddress {
-    DocumentAddress {
-        kind: kind.to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    }
+    DocumentAddress::try_new(kind, DocumentScopeKey::Conversation(cid), None)
+        .expect("valid conversation document address")
 }
 
 struct CountingStorage {
@@ -118,13 +114,24 @@ impl CountingStorage {
 impl Storage for CountingStorage {
     fn commit(
         &self,
-        batches: &[Vec<StorageWrite>],
+        batches: &[&[StorageWrite]],
         receive: &mut dyn FnMut(usize, Seq),
     ) -> Result<CommitOutcome, StorageError> {
         if !self.commit_delay.is_zero() && self.delay_next_only.swap(false, Ordering::SeqCst) {
             std::thread::sleep(self.commit_delay);
         }
         self.inner.commit(batches, receive)
+    }
+
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        if !self.commit_delay.is_zero() && self.delay_next_only.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(self.commit_delay);
+        }
+        self.inner.commit_validated(batches, receive)
     }
 
     fn get_conversation(
@@ -255,13 +262,12 @@ impl FaultInjectingStorage {
     fn commits_seen(&self) -> usize {
         self.commits_seen.load(Ordering::SeqCst)
     }
-}
 
-impl Storage for FaultInjectingStorage {
-    fn commit(
+    fn run_commit(
         &self,
-        batches: &[Vec<StorageWrite>],
+        batches: &[&[StorageWrite]],
         receive: &mut dyn FnMut(usize, Seq),
+        validated: bool,
     ) -> Result<CommitOutcome, StorageError> {
         self.commits_seen.fetch_add(1, Ordering::SeqCst);
         let prev = self.countdown.load(Ordering::SeqCst);
@@ -274,7 +280,29 @@ impl Storage for FaultInjectingStorage {
         if prev > 0 {
             self.countdown.store(prev - 1, Ordering::SeqCst);
         }
-        self.inner.commit(batches, receive)
+        if validated {
+            self.inner.commit_validated(batches, receive)
+        } else {
+            self.inner.commit(batches, receive)
+        }
+    }
+}
+
+impl Storage for FaultInjectingStorage {
+    fn commit(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.run_commit(batches, receive, false)
+    }
+
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.run_commit(batches, receive, true)
     }
 
     fn get_conversation(
@@ -856,13 +884,12 @@ async fn slow_disk_group_commit_preserves_concurrent_signal_and_abort_without_lo
         .await
         .expect("get task")
         .expect("task exists");
-    let env = TaskEnvelopeData::from_record(&task).expect("decode envelope");
     assert!(
         task.abort_requested,
         "abort_requested flag must not be lost"
     );
     assert!(
-        env.get_signal_memo("app.sig", "k1")
+        task.get_signal_memo("app.sig", "k1")
             .expect("decode memo")
             .is_some(),
         "signal memo must not be lost when interleaved with abort_task"
@@ -1092,7 +1119,7 @@ async fn active_task_graph_stays_bounded_and_completing_drains_across_220_lifecy
             .expect("get parent")
             .expect("parent exists");
         assert_eq!(
-            rec.status,
+            rec.status(),
             TaskStatus::Terminal,
             "completing parent must auto-drain to Terminal"
         );

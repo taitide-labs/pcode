@@ -9,8 +9,8 @@ use pcode_durable_engine::{
     ConversationOwnership, DocumentAddress, DocumentId, DocumentPoint, DocumentScope,
     DocumentScopeKey, DocumentScopeKind, DocumentSpec, EntryDraft, EntryHead, LatestForkPolicy,
     NextTaskState, Persistence, SchedulerOptions, Session, SessionError, SessionOptions, Storage,
-    TaskCreateOptions, TaskEnvelopeData, TaskHandler, TaskId, TaskOutcome, TaskOwnership,
-    TaskRecord, TaskRegistry, TaskRuntime, TaskScheduler, TaskStatus, Wake, WakeReason,
+    TaskCreateOptions, TaskHandler, TaskId, TaskOutcome, TaskOwnership, TaskRecord, TaskRegistry,
+    TaskRuntime, TaskScheduler, TaskStatus, Wake, WakeReason,
 };
 use pcode_durable_sqlite::SqliteStorage;
 use serde_json::json;
@@ -452,7 +452,7 @@ async fn close_drains_in_flight_via_cancel_token_and_preserves_zero_restarts() {
         .expect("get task")
         .expect("task persists");
     assert_eq!(
-        rec.status,
+        rec.status(),
         TaskStatus::Pending,
         "clean close must revert running task to Pending"
     );
@@ -652,9 +652,8 @@ async fn abandon_on_restart_watermark_protects_post_open_tasks() {
         .await
         .expect("read old")
         .expect("old exists");
-    let old_env = TaskEnvelopeData::from_record(&old_after).expect("decode old env");
     assert!(
-        old_after.abort_requested && old_env.abort_reason == Some(AbortReason::Restart),
+        old_after.abort_requested && old_after.abort_reason == Some(AbortReason::Restart),
         "pre-open task must be marked AbortReason::Restart"
     );
     let new_after = s2
@@ -759,11 +758,8 @@ async fn deferred_doc_deadline_flushes_deterministically_on_sim_clock_advance() 
         .await
         .expect("deferred append");
 
-    let addr = DocumentAddress {
-        kind: "sys.live".to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    };
+    let addr = DocumentAddress::try_new("sys.live", DocumentScopeKey::Conversation(cid), None)
+        .expect("valid document address");
     let mem_snap = session
         .snapshot_doc(&addr)
         .await
@@ -1148,13 +1144,11 @@ async fn seed_interrupted_abandon_tasks(
                 )?;
                 for tid in [t_exempt, t_abandoned] {
                     if let Some(mut rec) = w.candidate_task(tid)? {
-                        let mut env = TaskEnvelopeData::from_record(&rec)?;
-                        env.state = pcode_durable_engine::TaskEnvelopeState::Running {
+                        rec.envelope = pcode_durable_engine::TaskEnvelopeState::Running {
                             checkpoint: json!({"phase": "run"}),
                             wake: None,
                         };
                         rec.restarts = 1;
-                        env.write_into(&mut rec)?;
                         w.upsert_task(rec)?;
                     }
                 }
@@ -1225,10 +1219,9 @@ async fn abandon_on_restart_counts_restarts_for_exempt_tasks_and_resets_when_aba
         .await
         .expect("get final exempt")
         .expect("exempt exists");
-    let exempt_env = TaskEnvelopeData::from_record(&exempt_final).expect("decode exempt env");
     assert!(
         matches!(
-            exempt_env.state,
+            exempt_final.envelope,
             pcode_durable_engine::TaskEnvelopeState::Terminal {
                 outcome: TaskOutcome::Faulted { ref error }
             } if error.detail == Some(json!({"reason": "restart_limit"}))
@@ -1246,11 +1239,9 @@ async fn abandon_on_restart_counts_restarts_for_exempt_tasks_and_resets_when_aba
         .await
         .expect("get final abandoned")
         .expect("abandoned exists");
-    let abandoned_env =
-        TaskEnvelopeData::from_record(&abandoned_final).expect("decode abandoned env");
     assert!(
         matches!(
-            abandoned_env.state,
+            abandoned_final.envelope,
             pcode_durable_engine::TaskEnvelopeState::Terminal {
                 outcome: TaskOutcome::Aborted { .. }
             }

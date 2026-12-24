@@ -13,7 +13,7 @@ use pcode_durable_engine::{
     CommitOptions, CommitOutcome, ConversationDocPolicy, ConversationId, ConversationOwnership,
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint,
     DocumentQuery, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, EntryDraft,
-    EntryHead, EntryId, EntryQuery, EntryRecord, LatestForkPolicy, Page, Persistence,
+    EntryHead, EntryId, EntryQuery, EntryRecord, LatestForkPolicy, ModelMessage, Page, Persistence,
     ROOT_CONVERSATION_ID, RewindableForkPolicy, Seq, Session, SessionError, SessionOptions,
     Storage, StorageCounters, StorageError, StorageRefusal, StorageWrite, StoredDocument,
     SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord, WatchEnd,
@@ -25,6 +25,11 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+fn conv_addr(kind: &str, cid: ConversationId) -> DocumentAddress {
+    DocumentAddress::try_new(kind, DocumentScopeKey::Conversation(cid), None)
+        .expect("valid conversation document address")
+}
 
 fn json_obj(val: &serde_json::Value) -> JsonObject {
     val.as_object().cloned().unwrap_or_default()
@@ -83,13 +88,12 @@ impl FaultyStorage {
             entered_first_commit: Arc::new(Mutex::new(None)),
         }
     }
-}
 
-impl Storage for FaultyStorage {
-    fn commit(
+    fn run_commit(
         &self,
-        batches: &[Vec<StorageWrite>],
+        batches: &[&[StorageWrite]],
         receive: &mut dyn FnMut(usize, Seq),
+        validated: bool,
     ) -> Result<CommitOutcome, StorageError> {
         let call_no = self.commit_calls.fetch_add(1, Ordering::SeqCst);
         self.max_batch_seen
@@ -113,7 +117,29 @@ impl Storage for FaultyStorage {
                 detail: "injected disk fault".to_owned(),
             });
         }
-        self.inner.commit(batches, receive)
+        if validated {
+            self.inner.commit_validated(batches, receive)
+        } else {
+            self.inner.commit(batches, receive)
+        }
+    }
+}
+
+impl Storage for FaultyStorage {
+    fn commit(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.run_commit(batches, receive, false)
+    }
+
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.run_commit(batches, receive, true)
     }
 
     fn get_conversation(
@@ -227,7 +253,7 @@ async fn atomic_commit_rollback_and_read_only_enforcement() {
                         cid,
                         EntryDraft {
                             kind: "sys.user".to_owned(),
-                            model: Some(vec![json!({"role":"user","content":"hello"})]),
+                            model: Some(vec![ModelMessage::user_text("hello")]),
                             data: None,
                             head: Some(EntryHead::SelfEntry),
                             edits: Vec::new(),
@@ -299,11 +325,7 @@ async fn deferred_commit_is_visible_in_watch_before_storage_and_flushes_atomical
             .await;
         assert!(setup.is_ok());
         if let Ok((cid, did)) = setup {
-            let addr = DocumentAddress {
-                kind: "sys.live".to_owned(),
-                scope: DocumentScopeKey::Conversation(cid),
-                key: None,
-            };
+            let addr = conv_addr("sys.live", cid);
             let watch_res = session.watch_doc(&addr).await;
             let obs_res = session.observe_commits();
             assert!(matches!(watch_res, Ok(Some(_))));
@@ -503,7 +525,7 @@ async fn setup_parent_with_agent_doc(
                     cid,
                     EntryDraft {
                         kind: "sys.user".to_owned(),
-                        model: Some(vec![json!({"role":"user","content":"u1"})]),
+                        model: Some(vec![ModelMessage::user_text("u1")]),
                         data: None,
                         head: None,
                         edits: Vec::new(),
@@ -566,11 +588,7 @@ async fn fork_copies_as_of_rewindable_doc_over_sqlite_and_watch_reports_retireme
                 assert!(forked.is_ok());
                 if let Ok(child_id) = forked {
                     let child_snap = session
-                        .snapshot_doc(&DocumentAddress {
-                            kind: "sys.agent".to_owned(),
-                            scope: DocumentScopeKey::Conversation(child_id),
-                            key: None,
-                        })
+                        .snapshot_doc(&conv_addr("sys.agent", child_id))
                         .await;
                     assert!(matches!(
                         child_snap,
@@ -578,11 +596,7 @@ async fn fork_copies_as_of_rewindable_doc_over_sqlite_and_watch_reports_retireme
                     ));
                 }
 
-                let addr = DocumentAddress {
-                    kind: "sys.agent".to_owned(),
-                    scope: DocumentScopeKey::Conversation(parent_id),
-                    key: None,
-                };
+                let addr = conv_addr("sys.agent", parent_id);
                 let w_res = session.watch_doc(&addr).await;
                 assert!(matches!(w_res, Ok(Some(_))));
                 if let Ok(Some(mut watch)) = w_res {
@@ -681,7 +695,7 @@ impl OracleState {
                         cid,
                         EntryDraft {
                             kind: "sys.user".to_owned(),
-                            model: Some(vec![json!({"role":"user","content":t})]),
+                            model: Some(vec![ModelMessage::user_text(t)]),
                             data: None,
                             head: None,
                             edits: Vec::new(),
@@ -788,11 +802,7 @@ async fn run_oracle_sequence(ops: Vec<OracleOp>) {
         session,
         cid,
         did,
-        addr: DocumentAddress {
-            kind: "sys.live".to_owned(),
-            scope: DocumentScopeKey::Conversation(cid),
-            key: None,
-        },
+        addr: conv_addr("sys.live", cid),
         entries: BTreeMap::new(),
         mem_text: String::new(),
         disk_text: String::new(),
@@ -846,11 +856,7 @@ async fn open_sqlite_live_doc_fixture() -> Result<
             })
         })
         .await?;
-    let addr = DocumentAddress {
-        kind: "sys.live".to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    };
+    let addr = conv_addr("sys.live", cid);
     Ok((storage, session, cid, did, addr))
 }
 
@@ -899,7 +905,7 @@ async fn regular_commit_read_touching_deferred_doc_flushes_before_regular_writes
                     cid,
                     EntryDraft {
                         kind: "sys.user".to_owned(),
-                        model: Some(vec![json!({"role":"user","content":"after"})]),
+                        model: Some(vec![ModelMessage::user_text("after")]),
                         data: None,
                         head: None,
                         edits: Vec::new(),
@@ -1020,11 +1026,7 @@ async fn retire_and_recreate_same_address_in_one_tx_reads_new_live_document() {
                     draft.append_text(&path, "fresh")?;
                     Ok(())
                 })?;
-                let addr = DocumentAddress {
-                    kind: spec2.kind.clone(),
-                    scope: DocumentScopeKey::Conversation(cid),
-                    key: None,
-                };
+                let addr = conv_addr(spec2.kind.as_str(), cid);
                 let found = w.find_doc_id(&addr)?;
                 let read = w.read_candidate_doc(&addr)?;
                 Ok((found, read, new_id))
@@ -1164,11 +1166,7 @@ async fn read_and_observe_commits_flushes_deferred_without_replaying_baseline_de
         .await
         .expect("seed conversation and live doc");
 
-    let addr = DocumentAddress {
-        kind: "sys.live".to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    };
+    let addr = conv_addr("sys.live", cid);
 
     append_doc_text(
         &session,
@@ -1356,11 +1354,7 @@ async fn fork_with_prepare_fork_after_same_tx_doc_retire_does_not_copy_retired_d
         .await
         .expect("retire parent doc and fork in same tx");
 
-    let child_addr = DocumentAddress {
-        kind: "app.current_notes".to_owned(),
-        scope: DocumentScopeKey::Conversation(child_id),
-        key: None,
-    };
+    let child_addr = conv_addr("app.current_notes", child_id);
     assert_eq!(
         session
             .snapshot_doc(&child_addr)
@@ -1466,11 +1460,7 @@ async fn fork_as_of_after_reopen_without_prepare_fork_matches_storage_history() 
         .await
         .expect("fork without prepare_fork after reopen");
 
-    let child_addr = DocumentAddress {
-        kind: "app.agent_hist".to_owned(),
-        scope: DocumentScopeKey::Conversation(child_id),
-        key: None,
-    };
+    let child_addr = conv_addr("app.agent_hist", child_id);
     let child_mem = session2
         .snapshot_doc(&child_addr)
         .await
@@ -1517,11 +1507,7 @@ async fn dropped_deferred_commit_future_still_spawns_timer_and_flushes() {
         })
         .await
         .expect("seed live doc");
-    let live_addr = DocumentAddress {
-        kind: "sys.live".to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    };
+    let live_addr = conv_addr("sys.live", cid);
 
     let mut obs = session.observe_commits().expect("observe commits");
     let spec_def = spec.clone();

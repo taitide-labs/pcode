@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Notify, mpsc};
 
-use crate::watch::{CommitEvent, WatchSender};
+use crate::watch::{ObserverSender, WatchSender};
 use crate::{
     CommitPublication, DocumentAddress, Seq, SessionError, SessionOptions, Storage, StorageError,
     StorageWrite, WatchEnd, WatchFrame,
@@ -100,6 +100,9 @@ impl WatchRegistry {
     }
 
     pub(in super::super) fn end_all(&mut self, end: &WatchEnd) {
+        if self.ended.is_some() {
+            return;
+        }
         self.ended = Some(end.clone());
         for senders in self.watches.values_mut() {
             for tx in senders.drain(..) {
@@ -111,7 +114,7 @@ impl WatchRegistry {
 }
 
 pub(in super::super) struct ObserverRegistry {
-    observers: Vec<mpsc::UnboundedSender<CommitEvent>>,
+    observers: Vec<ObserverSender>,
     ended: Option<WatchEnd>,
 }
 
@@ -123,24 +126,30 @@ impl ObserverRegistry {
         }
     }
 
-    pub(in super::super) fn register(&mut self, tx: mpsc::UnboundedSender<CommitEvent>) {
+    pub(in super::super) fn register(&mut self, sender: ObserverSender) {
         if let Some(end) = &self.ended {
-            let _sent = tx.send(CommitEvent::End(end.clone()));
+            sender.end(end);
             return;
         }
-        self.observers.push(tx);
+        self.observers.push(sender);
     }
 
     pub(in super::super) fn notify(&mut self, seq: Seq, writes: Vec<StorageWrite>) {
-        let publication = CommitPublication { seq, writes };
+        if self.observers.is_empty() {
+            return;
+        }
+        let publication = Arc::new(CommitPublication { seq, writes });
         self.observers
-            .retain(|tx| tx.send(CommitEvent::Commit(publication.clone())).is_ok());
+            .retain(|sender| sender.try_send_commit(Arc::clone(&publication)));
     }
 
     pub(in super::super) fn end_all(&mut self, end: &WatchEnd) {
+        if self.ended.is_some() {
+            return;
+        }
         self.ended = Some(end.clone());
-        for tx in self.observers.drain(..) {
-            let _sent = tx.send(CommitEvent::End(end.clone()));
+        for sender in self.observers.drain(..) {
+            sender.end(end);
         }
     }
 }
@@ -155,6 +164,7 @@ pub(in super::super) struct SessionShared {
     pub(in super::super) deferred_timer_running: AtomicBool,
     pub(in super::super) deferred_timer_notify: Arc<Notify>,
     pub(in super::super) runtime_handle: std::sync::OnceLock<tokio::runtime::Handle>,
+    close_listeners_fired: AtomicBool,
     pub(in super::super) close_registry: Mutex<CloseRegistry>,
     pub(in super::super) watch_registry: Mutex<WatchRegistry>,
     pub(in super::super) observer_registry: Mutex<ObserverRegistry>,
@@ -177,6 +187,7 @@ impl SessionShared {
             deferred_timer_running: AtomicBool::new(false),
             deferred_timer_notify: Arc::new(Notify::new()),
             runtime_handle: std::sync::OnceLock::new(),
+            close_listeners_fired: AtomicBool::new(false),
             close_registry: Mutex::new(CloseRegistry::new()),
             watch_registry: Mutex::new(WatchRegistry::new()),
             observer_registry: Mutex::new(ObserverRegistry::new()),
@@ -236,6 +247,12 @@ impl SessionShared {
         })
     }
 
+    pub(in super::super) fn watched_addresses(
+        &self,
+    ) -> Result<BTreeSet<DocumentAddress>, SessionError> {
+        Ok(self.lock_watches()?.watched_addresses())
+    }
+
     pub(in super::super) fn lock_observers(
         &self,
     ) -> Result<MutexGuard<'_, ObserverRegistry>, SessionError> {
@@ -247,6 +264,9 @@ impl SessionShared {
     }
 
     pub(in super::super) fn fire_close_listeners(&self) {
+        if self.close_listeners_fired.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let listeners = self
             .close_registry
             .lock()
