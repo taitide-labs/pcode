@@ -4,11 +4,13 @@
 )]
 
 use pcode_durable_core::{
-    ActiveTaskGraph, ConversationId, ConversationOwner, ConversationRecord, PrefixCommitOutcome,
-    PrefixDurabilityState, ROOT_CONVERSATION_ID, TaskId, TaskRecord, TaskStatus,
+    ActiveTaskGraph, ConversationId, ConversationOwner, ConversationRecord, JoinPolicy,
+    PrefixCommitOutcome, PrefixDurabilityState, ROOT_CONVERSATION_ID, SmallVec, TaskEnvelopeState,
+    TaskId, TaskOutcome, TaskRecord, TaskStatus,
 };
 use serde_json::json;
 use stateright::{Checker, Model, Property};
+use std::sync::Arc;
 
 fn bind_matrix_case(id: &str) {
     assert_ne!(id, "", "matrix case id must be non-empty");
@@ -20,6 +22,35 @@ fn cid(raw: u64) -> ConversationId {
 
 fn tid(raw: u64) -> TaskId {
     TaskId::new(raw).expect("non-zero task id")
+}
+
+fn envelope_for_status(status: TaskStatus) -> TaskEnvelopeState {
+    match status {
+        TaskStatus::Pending => TaskEnvelopeState::Pending {
+            checkpoint: json!({}),
+            wake: None,
+        },
+        TaskStatus::Running => TaskEnvelopeState::Running {
+            checkpoint: json!({}),
+            wake: None,
+        },
+        TaskStatus::Waiting => TaskEnvelopeState::Waiting {
+            checkpoint: json!({}),
+            on: SmallVec::new(),
+            policy: JoinPolicy::AllSettled,
+        },
+        TaskStatus::Sleeping => TaskEnvelopeState::Sleeping {
+            checkpoint: json!({}),
+            until: Some(1_000),
+            signals: Vec::new(),
+        },
+        TaskStatus::Completing => TaskEnvelopeState::Completing {
+            outcome: TaskOutcome::Completed { result: json!(0) },
+        },
+        TaskStatus::Terminal => TaskEnvelopeState::Terminal {
+            outcome: TaskOutcome::Completed { result: json!(0) },
+        },
+    }
 }
 
 fn make_task(
@@ -35,8 +66,10 @@ fn make_task(
         kind: "test.model".to_owned(),
         version: 1,
         input: json!({}),
-        status,
-        state_data: json!({ "state": { "status": status } }),
+        envelope: envelope_for_status(status),
+        memos: Arc::default(),
+        abort_reason: None,
+        abandon_on_restart: false,
         owner_task_id: owner.map(tid),
         background,
         abort_requested: false,
@@ -228,25 +261,36 @@ impl Model for ActiveTaskGraphModel {
 
     fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = last_state.clone();
-        let g = last_state.build_graph();
+        let mut g = last_state.build_graph();
         match action {
             GraphAction::ParentFinish => {
-                next.parent = if g.has_live_ordinary_owned_work(tid(1)) {
-                    TaskStatus::Completing
-                } else {
-                    TaskStatus::Terminal
-                };
+                let updated = g.apply_task_outcome(
+                    tid(1),
+                    TaskOutcome::Completed { result: json!(0) },
+                    1_000,
+                )?;
+                next.parent = updated.status();
             }
             GraphAction::OrdChildTerminal => {
+                let _updated = g.apply_task_outcome(
+                    tid(2),
+                    TaskOutcome::Completed { result: json!(1) },
+                    1_000,
+                )?;
                 next.child_ord = TaskStatus::Terminal;
             }
             GraphAction::BgChildTerminal => {
+                let _updated = g.apply_task_outcome(
+                    tid(3),
+                    TaskOutcome::Completed { result: json!(2) },
+                    1_000,
+                )?;
                 next.child_bg = TaskStatus::Terminal;
             }
             GraphAction::DrainCompleting => {
-                for id in g.drainable_completing_tasks() {
-                    if id == tid(1) {
-                        next.parent = TaskStatus::Terminal;
+                for rec in g.drain_completing_tasks(1_000) {
+                    if rec.id == tid(1) {
+                        next.parent = rec.status();
                     }
                 }
             }

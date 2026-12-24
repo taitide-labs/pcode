@@ -1,40 +1,13 @@
 use pcode_delta::JsonValue;
 use serde::{Deserialize, Serialize};
 
-use crate::{ConversationId, EntryId, SubmissionId, TaskId};
+use crate::{ConversationId, SubmissionId};
 
 pub use pcode_contracts_core::{
-    ContextEdit, EntryDraft, EntryHead, EntryRecord, SubmissionStatus, TaskRecord, TaskStatus,
+    CompactString, ContextEdit, ConversationOwner, ConversationOwnership, ConversationParent,
+    ConversationRecord, EntryDraft, EntryHead, EntryRecord, ModelMessage, SmallVec,
+    SubmissionStatus, TaskRecord, TaskStatus,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationParent {
-    pub conversation_id: ConversationId,
-    pub at: EntryId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationOwner {
-    pub conversation_id: ConversationId,
-    pub task_id: TaskId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ConversationOwnership {
-    Ownerless,
-    Task(ConversationOwner),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationRecord {
-    pub id: ConversationId,
-    pub parent: Option<ConversationParent>,
-    pub owner: Option<ConversationOwner>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

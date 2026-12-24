@@ -14,7 +14,10 @@ fn verify_permutation_bijection_exactness() {
     kani::assume(a <= 3 && b <= 3 && c <= 3);
     let valid = Permutation::is_valid_bijection(&[a, b, c]);
     let expected = a < 3 && b < 3 && c < 3 && a != b && a != c && b != c;
-    assert_eq!(valid, expected);
+    assert_eq!(
+        valid, expected,
+        "bijection validity must match exact 3-element permutation"
+    );
 }
 
 #[kani::proof]
@@ -43,19 +46,29 @@ fn verify_deferred_commit_policy_strictly_matches_latest_initial() {
     };
 
     let expected = is_latest && fork_sel == 0;
-    assert_eq!(policy.allows_deferred(), expected);
+    assert_eq!(
+        policy.allows_deferred(),
+        expected,
+        "deferred commit policy must strictly match Latest::Initial"
+    );
 }
 
 #[kani::proof]
 fn verify_seq_next_strictly_monotonic_below_max() {
     let raw: u64 = kani::any();
     kani::assume(raw >= 1 && raw < u64::MAX);
-    if let Some(seq) = Seq::new(raw) {
-        let Some(next) = seq.checked_next() else {
-            return;
-        };
-        assert!(next > seq);
-        assert_eq!(next.get(), raw + 1);
+    let seq = Seq::new(raw);
+    assert!(seq.is_some(), "Seq::new must succeed for raw >= 1");
+    if let Some(seq) = seq {
+        let next = seq.checked_next();
+        assert!(
+            next.is_some(),
+            "checked_next must succeed for raw < u64::MAX"
+        );
+        if let Some(next) = next {
+            assert!(next > seq, "checked_next must be strictly greater than seq");
+            assert_eq!(next.get(), raw + 1, "checked_next must increment raw by 1");
+        }
     }
 }
 
@@ -92,20 +105,25 @@ fn verify_prefix_durability_group_equivalence() {
         }
     }
 
-    assert_eq!(group_state, step_state);
+    assert_eq!(
+        group_state, step_state,
+        "group commit state must match sequential single-batch state"
+    );
     match first_refused {
         None => assert_eq!(
             group_out,
             PrefixCommitOutcome::AllStored {
                 stored: step_stored
-            }
+            },
+            "all-valid group commit must store every batch"
         ),
         Some(refused_at) => assert_eq!(
             group_out,
             PrefixCommitOutcome::PrefixStoredAndPoisoned {
                 stored: step_stored,
                 refused_at
-            }
+            },
+            "refused group commit must store exact valid prefix and report refusal index"
         ),
     }
 }

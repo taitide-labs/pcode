@@ -110,7 +110,7 @@ pub struct StorageCounters {
 pub trait Storage: Send + Sync {
     fn commit(
         &self,
-        batches: &[Vec<StorageWrite>],
+        batches: &[&[StorageWrite]],
         receive: &mut dyn FnMut(usize, Seq),
     ) -> Result<CommitOutcome, StorageError>;
 

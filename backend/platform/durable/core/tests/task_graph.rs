@@ -1,6 +1,6 @@
 use pcode_durable_core::{
     AbortReason, ConversationId, ConversationOwner, ConversationRecord, JoinPolicy,
-    ROOT_CONVERSATION_ID, SignalKey, SignalMemoEntry, TaskEnvelopeData, TaskEnvelopeState, TaskId,
+    ROOT_CONVERSATION_ID, SignalKey, SignalMemoEntry, SmallVec, TaskEnvelopeState, TaskId,
     TaskOutcome, TaskOutcomeError, TaskRecord, Wake, WakeReason,
 };
 use pcode_durable_core::{
@@ -9,7 +9,8 @@ use pcode_durable_core::{
     ordinary_conversation_live_tasks, ordinary_owned_live_tasks,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 fn cid(raw: u64) -> ConversationId {
     ConversationId::new(raw).unwrap_or(ROOT_CONVERSATION_ID)
@@ -43,46 +44,36 @@ fn mk_task(
     conv: u64,
     owner: Option<u64>,
     flags: TaskFlags,
-    envelope: &TaskEnvelopeData,
+    envelope: &TaskEnvelopeState,
 ) -> TaskRecord {
-    let mut rec = TaskRecord {
+    TaskRecord {
         id: tid(id),
         conversation_id: cid(conv),
         kind: "test.task".to_owned(),
         version: 1,
         input: json!({}),
-        status: envelope.state.status(),
-        state_data: json!({}),
+        envelope: envelope.clone(),
+        memos: Arc::default(),
+        abort_reason: None,
+        abandon_on_restart: false,
         owner_task_id: owner.map(tid),
         background: flags.background,
         abort_requested: flags.abort_requested,
         restarts: 0,
         started_at: None,
         ended_at: None,
-    };
-    let _encoded = envelope.write_into(&mut rec);
-    rec
-}
-
-fn pending_env() -> TaskEnvelopeData {
-    TaskEnvelopeData {
-        state: TaskEnvelopeState::Pending {
-            checkpoint: json!({"phase": "start"}),
-            wake: None,
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
     }
 }
 
-fn terminal_env(outcome: TaskOutcome) -> TaskEnvelopeData {
-    TaskEnvelopeData {
-        state: TaskEnvelopeState::Terminal { outcome },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+fn pending_env() -> TaskEnvelopeState {
+    TaskEnvelopeState::Pending {
+        checkpoint: json!({"phase": "start"}),
+        wake: None,
     }
+}
+
+fn terminal_env(outcome: TaskOutcome) -> TaskEnvelopeState {
+    TaskEnvelopeState::Terminal { outcome }
 }
 
 #[test]
@@ -143,15 +134,10 @@ fn wait_cycle_detection_catches_direct_mutual_and_ownership_cycles_while_allowin
         },
     ];
     let p = pending_env();
-    let w_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Waiting {
-            checkpoint: json!({"phase": "w"}),
-            on: vec![tid(1)],
-            policy: JoinPolicy::AllSettled,
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let w_env = TaskEnvelopeState::Waiting {
+        checkpoint: json!({"phase": "w"}),
+        on: SmallVec::from_slice(&[tid(1)]),
+        policy: JoinPolicy::AllSettled,
     };
     let tasks = vec![
         mk_task(1, 1, None, ORDINARY, &p),
@@ -175,33 +161,23 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
         owner: None,
     }];
     let p = pending_env();
-    let mut parent_env = pending_env();
-    parent_env.abort_reason = Some(AbortReason::Restart);
+    let mut parent = mk_task(1, 1, None, ABORTED, &p);
+    parent.abort_reason = Some(AbortReason::Restart);
 
-    let completing_ok_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Completing {
-            outcome: TaskOutcome::Completed { result: json!(1) },
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let completing_ok_env = TaskEnvelopeState::Completing {
+        outcome: TaskOutcome::Completed { result: json!(1) },
     };
-    let completing_failed_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Completing {
-            outcome: TaskOutcome::Failed {
-                error: TaskOutcomeError {
-                    message: "boom".to_owned(),
-                    detail: None,
-                },
-                result: None,
+    let completing_failed_env = TaskEnvelopeState::Completing {
+        outcome: TaskOutcome::Failed {
+            error: TaskOutcomeError {
+                message: "boom".to_owned(),
+                detail: None,
             },
+            result: None,
         },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
     };
     let tasks = vec![
-        mk_task(1, 1, None, ABORTED, &parent_env),
+        parent,
         mk_task(2, 1, Some(1), ORDINARY, &p),
         mk_task(3, 1, None, ORDINARY, &completing_ok_env),
         mk_task(4, 1, Some(3), ORDINARY, &p),
@@ -214,15 +190,10 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
         vec![(tid(2), Some(AbortReason::Restart)), (tid(6), None)]
     );
 
-    let ff_waiter_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Waiting {
-            checkpoint: json!({"phase": "join"}),
-            on: vec![tid(11), tid(12)],
-            policy: JoinPolicy::FailFast,
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let ff_waiter_env = TaskEnvelopeState::Waiting {
+        checkpoint: json!({"phase": "join"}),
+        on: SmallVec::from_slice(&[tid(11), tid(12)]),
+        policy: JoinPolicy::FailFast,
     };
     let ff_failed_env = terminal_env(TaskOutcome::Failed {
         error: TaskOutcomeError {
@@ -250,19 +221,15 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
 fn sleep_wakeup_obeys_signal_priority_and_deadline_expiry() {
     let sig1 = SignalKey::new("app.ans", "k1").expect("valid signal key k1");
     let sig2 = SignalKey::new("app.ans", "k2").expect("valid signal key k2");
-    let mut env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Sleeping {
-            checkpoint: json!({"phase": "after"}),
-            until: Some(5_000),
-            signals: vec![sig1.clone(), sig2.clone()],
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let sleep_env = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"phase": "after"}),
+        until: Some(5_000),
+        signals: vec![sig1.clone(), sig2.clone()],
     };
-    assert_eq!(evaluate_sleep_wakeup(&env, 4_000), None);
+    let mut task = mk_task(1, 1, None, ORDINARY, &sleep_env);
+    assert_eq!(evaluate_sleep_wakeup(&task, 4_000), None);
 
-    let _set = env.set_signal_memo(
+    let _set = task.set_signal_memo(
         "app.ans",
         "k2",
         &SignalMemoEntry::Value {
@@ -271,7 +238,7 @@ fn sleep_wakeup_obeys_signal_priority_and_deadline_expiry() {
             consumed: false,
         },
     );
-    let woke = evaluate_sleep_wakeup(&env, 4_000);
+    let woke = evaluate_sleep_wakeup(&task, 4_000);
     assert!(matches!(
         woke,
         Some(ref w)
@@ -280,17 +247,8 @@ fn sleep_wakeup_obeys_signal_priority_and_deadline_expiry() {
                 && w.expire_keys.is_empty()
     ));
 
-    let env_empty = TaskEnvelopeData {
-        state: TaskEnvelopeState::Sleeping {
-            checkpoint: json!({"phase": "after"}),
-            until: Some(5_000),
-            signals: vec![sig1.clone(), sig2.clone()],
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
-    };
-    let expired = evaluate_sleep_wakeup(&env_empty, 5_000);
+    let task_empty = mk_task(1, 1, None, ORDINARY, &sleep_env);
+    let expired = evaluate_sleep_wakeup(&task_empty, 5_000);
     assert!(matches!(
         expired,
         Some(ref w)
@@ -308,25 +266,15 @@ fn wait_policy_and_host_wake_reflect_parked_and_blocked_tasks() {
         parent: None,
         owner: None,
     }];
-    let sleep_future_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Sleeping {
-            checkpoint: json!({"phase": "after"}),
-            until: Some(5_000),
-            signals: vec![sig1.clone()],
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let sleep_future_env = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"phase": "after"}),
+        until: Some(5_000),
+        signals: vec![sig1.clone()],
     };
-    let sleep_sig_only_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Sleeping {
-            checkpoint: json!({"phase": "wait"}),
-            until: None,
-            signals: vec![sig1],
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let sleep_sig_only_env = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"phase": "wait"}),
+        until: None,
+        signals: vec![sig1],
     };
     let p = pending_env();
     let mut blocked = BTreeSet::new();
@@ -435,15 +383,10 @@ fn build_fail_fast_fixture() -> (
         }),
     );
     let sibling_live = mk_task(12, 1, Some(10), ORDINARY, &pending_env());
-    let waiter_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Waiting {
-            checkpoint: json!({}),
-            on: vec![tid(11), tid(12)],
-            policy: JoinPolicy::FailFast,
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let waiter_env = TaskEnvelopeState::Waiting {
+        checkpoint: json!({}),
+        on: SmallVec::from_slice(&[tid(11), tid(12)]),
+        policy: JoinPolicy::FailFast,
     };
     let waiter = mk_task(10, 1, None, ORDINARY, &waiter_env);
     let bg_child = mk_task(13, 1, Some(10), BACKGROUND, &pending_env());
@@ -508,16 +451,9 @@ fn active_task_graph_fail_fast_drain_and_invariants_hold() {
         })
     );
 
-    TaskEnvelopeData {
-        state: TaskEnvelopeState::Completing {
-            outcome: TaskOutcome::Completed { result: json!(0) },
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
-    }
-    .write_into(&mut waiter_completing)
-    .expect("write completing");
+    waiter_completing.envelope = TaskEnvelopeState::Completing {
+        outcome: TaskOutcome::Completed { result: json!(0) },
+    };
     graph.upsert_task(waiter_completing);
     assert_eq!(graph.drainable_completing_tasks(), []);
 
@@ -562,15 +498,10 @@ fn active_task_graph_wake_and_prefix_durability_cover_boundaries() {
 
     let mut waiting_graph = ActiveTaskGraph::default();
     waiting_graph.upsert_conversation(conv1);
-    let w_done_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Waiting {
-            checkpoint: json!({}),
-            on: vec![tid(99)],
-            policy: JoinPolicy::AllSettled,
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let w_done_env = TaskEnvelopeState::Waiting {
+        checkpoint: json!({}),
+        on: SmallVec::from_slice(&[tid(99)]),
+        policy: JoinPolicy::AllSettled,
     };
     waiting_graph.upsert_task(mk_task(21, 1, None, ORDINARY, &w_done_env));
     assert!(
@@ -715,12 +646,12 @@ fn task_envelope_state_accessors_and_eq_ignoring_wake_hold() {
     };
     let s_waiting_a = TaskEnvelopeState::Waiting {
         checkpoint: json!({"k": 1}),
-        on: vec![tid(1)],
+        on: SmallVec::from_slice(&[tid(1)]),
         policy: JoinPolicy::Any,
     };
     let s_waiting_b = TaskEnvelopeState::Waiting {
         checkpoint: json!({"k": 1}),
-        on: vec![tid(2)],
+        on: SmallVec::from_slice(&[tid(2)]),
         policy: JoinPolicy::Any,
     };
     let s_sleep_a = TaskEnvelopeState::Sleeping {
@@ -778,25 +709,15 @@ fn legacy_compute_wake_and_transitive_owned_work_hold() {
         &terminal_env(TaskOutcome::Completed { result: json!(1) }),
     );
     let t_live = mk_task(32, 1, None, ORDINARY, &pending_env());
-    let wait_any_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Waiting {
-            checkpoint: json!({}),
-            on: vec![tid(31), tid(32)],
-            policy: JoinPolicy::Any,
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let wait_any_env = TaskEnvelopeState::Waiting {
+        checkpoint: json!({}),
+        on: SmallVec::from_slice(&[tid(31), tid(32)]),
+        policy: JoinPolicy::Any,
     };
-    let wait_all_env = TaskEnvelopeData {
-        state: TaskEnvelopeState::Waiting {
-            checkpoint: json!({}),
-            on: vec![tid(31), tid(32)],
-            policy: JoinPolicy::AllSettled,
-        },
-        memos: BTreeMap::new(),
-        abort_reason: None,
-        abandon_on_restart: false,
+    let wait_all_env = TaskEnvelopeState::Waiting {
+        checkpoint: json!({}),
+        on: SmallVec::from_slice(&[tid(31), tid(32)]),
+        policy: JoinPolicy::AllSettled,
     };
     let mut blk = BTreeSet::new();
     blk.insert(tid(32));

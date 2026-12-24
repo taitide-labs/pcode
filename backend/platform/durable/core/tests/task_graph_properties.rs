@@ -5,14 +5,15 @@
 
 use pcode_durable_core::{
     AbortReason, ConversationId, ConversationOwner, ConversationRecord, JoinPolicy, SignalKey,
-    SignalMemoEntry, TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord,
-    TaskStatus, WakeReason, compute_wake, derive_cascade_marks, evaluate_sleep_wakeup,
+    SignalMemoEntry, SmallVec, TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus,
+    WakeReason, compute_wake, derive_cascade_marks, evaluate_sleep_wakeup,
     has_live_ordinary_owned_work, ordinary_conversation_live_tasks, ordinary_owned_live_tasks,
 };
 use proptest::prelude::*;
 use serde_json::json;
 use stateright::{Checker, Model, Property};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 fn cid(raw: u64) -> ConversationId {
     ConversationId::new(raw).expect("non-zero conv id")
@@ -50,7 +51,7 @@ fn make_task(
     status: TaskStatus,
     abort: AbortMark,
 ) -> TaskRecord {
-    let state = match status {
+    let envelope = match status {
         TaskStatus::Pending => TaskEnvelopeState::Pending {
             checkpoint: json!({}),
             wake: None,
@@ -61,7 +62,7 @@ fn make_task(
         },
         TaskStatus::Waiting => TaskEnvelopeState::Waiting {
             checkpoint: json!({}),
-            on: Vec::new(),
+            on: SmallVec::new(),
             policy: JoinPolicy::AllSettled,
         },
         TaskStatus::Sleeping => TaskEnvelopeState::Sleeping {
@@ -82,29 +83,23 @@ fn make_task(
             },
         },
     };
-    let env = TaskEnvelopeData {
-        state,
-        memos: BTreeMap::new(),
-        abort_reason: abort.reason(),
-        abandon_on_restart: false,
-    };
-    let mut rec = TaskRecord {
+    TaskRecord {
         id: tid(id),
         conversation_id: cid(conv),
         kind: "test.task".to_owned(),
         version: 1,
         input: json!({}),
-        status,
-        state_data: json!({}),
+        envelope,
+        memos: Arc::default(),
+        abort_reason: abort.reason(),
+        abandon_on_restart: false,
         owner_task_id: owner.map(tid),
         background,
         abort_requested: abort.requested(),
         restarts: 0,
         started_at: None,
         ended_at: None,
-    };
-    env.write_into(&mut rec).expect("encode task envelope");
-    rec
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -468,22 +463,23 @@ proptest! {
     fn sleep_wakeup_always_prioritizes_unconsumed_signal_over_deadline_expiry(
         deadline in 0u64..10_000,
         now_ms in 0u64..20_000,
+        has_signals in any::<bool>(),
         signal_present in any::<bool>(),
         signal_consumed in any::<bool>(),
     ) {
         let sig_key = SignalKey::new("app.sig", "k1").expect("valid key");
-        let mut env = TaskEnvelopeData {
-            state: TaskEnvelopeState::Sleeping {
-                checkpoint: json!({}),
-                until: Some(deadline),
-                signals: vec![sig_key.clone()],
+        let mut rec = make_task(1, 1, None, false, TaskStatus::Sleeping, AbortMark::None);
+        rec.envelope = TaskEnvelopeState::Sleeping {
+            checkpoint: json!({}),
+            until: Some(deadline),
+            signals: if has_signals {
+                vec![sig_key.clone()]
+            } else {
+                Vec::new()
             },
-            memos: BTreeMap::new(),
-            abort_reason: None,
-            abandon_on_restart: false,
         };
         if signal_present {
-            env.set_signal_memo(
+            rec.set_signal_memo(
                 sig_key.signal(),
                 sig_key.key(),
                 &SignalMemoEntry::Value {
@@ -494,8 +490,9 @@ proptest! {
             )
             .expect("set memo");
         }
-        let wake = evaluate_sleep_wakeup(&env, now_ms);
-        if signal_present && !signal_consumed {
+        let wake = evaluate_sleep_wakeup(&rec, now_ms);
+        let signal_ready = has_signals && signal_present && !signal_consumed;
+        if signal_ready {
             let sw = wake.expect("unconsumed signal must wake immediately");
             prop_assert_eq!(
                 sw.reason,
@@ -504,17 +501,18 @@ proptest! {
                     key: sig_key.key().to_owned(),
                 }
             );
-        } else if now_ms >= deadline {
-            let sw = wake.expect("reached deadline must wake");
+        } else if now_ms >= deadline && has_signals {
+            let sw = wake.expect("reached deadline with signals must wake expired");
             prop_assert_eq!(sw.reason, WakeReason::Expired);
+        } else if now_ms >= deadline {
+            let sw = wake.expect("reached deadline without signals must wake time");
+            prop_assert_eq!(sw.reason, WakeReason::Time);
         } else {
             prop_assert!(wake.is_none(), "must remain sleeping before deadline without signal");
         }
 
-        let mut rec = make_task(1, 1, None, false, TaskStatus::Sleeping, AbortMark::None);
-        env.write_into(&mut rec).expect("encode");
         let w = compute_wake(&[rec], &[], &BTreeSet::new(), now_ms, false);
-        if (signal_present && !signal_consumed) || now_ms >= deadline {
+        if signal_ready || now_ms >= deadline {
             prop_assert!(w.active, "due sleeping task must report wake active");
         } else {
             prop_assert!(!w.active, "future sleeping task must not report active");
