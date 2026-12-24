@@ -1,5 +1,5 @@
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_durable_core::{ContextEdit, EntryDraft, EntryHead, EntryId, TaskId};
+use pcode_durable_core::{ContextEdit, EntryDraft, EntryHead, EntryId, ModelMessage, TaskId};
 use pcode_harness_public::{InboxItem, OnAbortPolicy, QueueMode, WhenBusy, WhenIdle};
 use serde::{Deserialize, Serialize};
 
@@ -151,7 +151,7 @@ enum WireEntryHead {
 struct WireEntryDraft {
     kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<Vec<JsonValue>>,
+    model: Option<Vec<ModelMessage>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     data: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

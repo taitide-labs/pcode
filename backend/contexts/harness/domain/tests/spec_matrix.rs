@@ -39,7 +39,7 @@ fn mk_model_entry(
         id,
         conversation_id: cid(),
         kind: kind.to_owned(),
-        model: Some(vec![msg.to_json().expect("encode msg")]),
+        model: Some(vec![msg.clone()]),
         data: None,
         head,
         edits: Vec::new(),

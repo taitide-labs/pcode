@@ -10,8 +10,8 @@ use pcode_durable_core::{
 use pcode_harness_domain::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, BoundaryKind,
     ConversationActivity, EntryKind, InboxQueueState, InboxState, InputAdmissionDecision,
-    MessageRole, ModelMessage, ParsedMessage, QueuedInputMode, RequestId, UserContentBlock,
-    ValidatedWindow, WriteAdmissionDecision, WriteHeadState, WriteKind, decide_input_admission,
+    MessageRole, ModelMessage, QueuedInputMode, RequestId, UserContentBlock, ValidatedWindow,
+    WriteAdmissionDecision, WriteHeadState, WriteKind, decide_input_admission,
     decide_write_admission, decode_entry_draft, derive_context, encode_entry_draft,
     select_boundary, select_compaction_range, withdraw_on_abort,
 };
@@ -503,7 +503,7 @@ fn msg_entry(id: EntryId, kind: &str, msg: &ModelMessage, head: Option<EntryId>)
         id,
         conversation_id: cid(),
         kind: kind.to_owned(),
-        model: Some(vec![msg.to_json().expect("encode model message")]),
+        model: Some(vec![msg.clone()]),
         data: None,
         head,
         edits: Vec::new(),
@@ -601,38 +601,37 @@ proptest! {
 
         let mut seen_call_ids = std::collections::BTreeSet::new();
         for msg in &derived.messages {
-            match ParsedMessage::parse(msg) {
-                ParsedMessage::Assistant { has_model, stop_reason, tool_calls } => {
+            match msg {
+                ModelMessage::Assistant(assistant) => {
                     prop_assert!(
-                        has_model,
+                        assistant.has_model_identity(),
                         "assistant missing model identifier leaked into derived context"
                     );
-                    if let Some(reason) = stop_reason {
-                        prop_assert!(
-                            !reason.is_excluded_from_context(),
-                            "excluded assistant stopReason leaked into derived context"
-                        );
-                    }
-                    for call in tool_calls {
-                        seen_call_ids.insert(call.id);
+                    prop_assert!(
+                        !assistant.stop_reason.is_excluded_from_context(),
+                        "excluded assistant stopReason leaked into derived context"
+                    );
+                    for call in assistant.tool_calls() {
+                        seen_call_ids.insert(call.id.clone());
                     }
                 }
-                ParsedMessage::ToolResult { call_id } => {
-                    let cid = call_id.expect("tool result has call_id");
+                ModelMessage::ToolResult(result) => {
                     prop_assert!(
-                        seen_call_ids.contains(&cid),
-                        "orphan tool result `{cid}` leaked into derived context"
+                        seen_call_ids.contains(&result.tool_call_id),
+                        "orphan tool result `{}` leaked into derived context",
+                        result.tool_call_id
                     );
                 }
-                ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {}
+                ModelMessage::System(_) | ModelMessage::User(_) | _ => {}
             }
         }
 
         if let Some(selection) = select_compaction_range(&derived, 10) {
             prop_assert!(
-                selection.messages_to_summarize.iter().all(|m: &JsonValue| {
-                    ParsedMessage::parse(m).role() != MessageRole::System
-                }),
+                selection
+                    .messages_to_summarize
+                    .iter()
+                    .all(|m| m.role() != MessageRole::System),
                 "compaction summary input must omit system messages"
             );
             let cut_contrib = derived
@@ -640,10 +639,7 @@ proptest! {
                 .iter()
                 .find(|c| c.entry_id == selection.first_kept)
                 .expect("first_kept must exist in contributions");
-            let first_role = cut_contrib
-                .messages
-                .first()
-                .map(|m| ParsedMessage::parse(m).role());
+            let first_role = cut_contrib.messages.first().map(ModelMessage::role);
             prop_assert!(
                 matches!(first_role, Some(MessageRole::User | MessageRole::Assistant)),
                 "compaction cut point must start at user or assistant, got {first_role:?}"

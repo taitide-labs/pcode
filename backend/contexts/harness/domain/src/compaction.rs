@@ -1,7 +1,9 @@
-use pcode_delta::JsonValue;
 use pcode_durable_core::EntryId;
 use pcode_harness_public::ResolvedCompactionPolicy;
-use pcode_model::{MessageRole, ModelMessage, ParsedMessage};
+use pcode_model::{
+    AssistantContentBlock, MessageRole, ModelMessage, SystemMessage, ToolResultContentBlock,
+    UserContentBlock,
+};
 use serde::Serialize;
 
 use crate::context::{DerivedContext, EntryContribution};
@@ -12,7 +14,7 @@ const ESTIMATED_IMAGE_CHARS: usize = 4_800;
 pub struct CompactionSelection {
     pub tail: EntryId,
     pub first_kept: EntryId,
-    pub messages_to_summarize: Vec<JsonValue>,
+    pub messages_to_summarize: Vec<ModelMessage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,122 +43,90 @@ fn serialized_len<T: Serialize + ?Sized>(value: &T) -> usize {
     counter.0
 }
 
-fn estimate_text_or_image_blocks_chars(blocks: &[JsonValue]) -> Option<usize> {
+fn estimate_user_blocks_chars(blocks: &[UserContentBlock]) -> usize {
     let mut chars = 0usize;
     for block in blocks {
-        let block_type = block.get("type").and_then(JsonValue::as_str)?;
-        match block_type {
-            "text" => {
-                let text = block.get("text").and_then(JsonValue::as_str)?;
-                chars = chars.saturating_add(text.len());
+        match block {
+            UserContentBlock::Text(text) => {
+                chars = chars.saturating_add(text.text.len());
             }
-            "image" => {
-                let _ = block.get("data").and_then(JsonValue::as_str)?;
-                let _ = block.get("mimeType").and_then(JsonValue::as_str)?;
+            UserContentBlock::Image(_) => {
                 chars = chars.saturating_add(ESTIMATED_IMAGE_CHARS);
             }
-            _ => return None,
+            _ => {
+                chars = chars.saturating_add(serialized_len(block));
+            }
         }
     }
-    Some(chars)
+    chars
 }
 
-fn estimate_assistant_blocks_chars(blocks: &[JsonValue]) -> Option<usize> {
+fn estimate_tool_result_blocks_chars(blocks: &[ToolResultContentBlock]) -> usize {
     let mut chars = 0usize;
     for block in blocks {
-        let block_type = block.get("type").and_then(JsonValue::as_str)?;
-        match block_type {
-            "text" => {
-                let text = block.get("text").and_then(JsonValue::as_str)?;
-                chars = chars.saturating_add(text.len());
+        match block {
+            ToolResultContentBlock::Text(text) => {
+                chars = chars.saturating_add(text.text.len());
             }
-            "thinking" => {
-                let thinking = block.get("thinking").and_then(JsonValue::as_str)?;
-                chars = chars.saturating_add(thinking.len());
+            ToolResultContentBlock::Image(_) => {
+                chars = chars.saturating_add(ESTIMATED_IMAGE_CHARS);
             }
-            "toolCall" => {
-                let name = block.get("name").and_then(JsonValue::as_str)?;
-                chars = chars.saturating_add(name.len());
-                if let Some(args) = block.get("arguments") {
-                    if !args.is_object() {
-                        return None;
-                    }
-                    chars = chars.saturating_add(serialized_len(args));
-                } else {
-                    chars = chars.saturating_add(2);
-                }
+            _ => {
+                chars = chars.saturating_add(serialized_len(block));
             }
-            _ => return None,
         }
     }
-    Some(chars)
+    chars
 }
 
-fn estimate_system_message_chars(obj: &serde_json::Map<String, JsonValue>) -> Option<usize> {
-    let mut chars = match obj.get("content") {
-        None => 0usize,
-        Some(v) => v.as_str()?.len(),
-    };
-    if let Some(sections) = obj.get("sections") {
-        for pair in sections.as_array()? {
-            let arr = pair.as_array()?;
-            if arr.len() != 2 {
-                return None;
+fn estimate_assistant_blocks_chars(blocks: &[AssistantContentBlock]) -> usize {
+    let mut chars = 0usize;
+    for block in blocks {
+        match block {
+            AssistantContentBlock::Text(text) => {
+                chars = chars.saturating_add(text.text.len());
             }
-            let key = arr.first()?.as_str()?;
-            chars = chars.saturating_add(key.len());
-            match arr.get(1)? {
-                JsonValue::Null => {}
-                JsonValue::String(val) => chars = chars.saturating_add(val.len()),
-                JsonValue::Bool(_)
-                | JsonValue::Number(_)
-                | JsonValue::Array(_)
-                | JsonValue::Object(_) => return None,
+            AssistantContentBlock::Thinking(thinking) => {
+                chars = chars.saturating_add(thinking.thinking.len());
+            }
+            AssistantContentBlock::ToolCall(call) => {
+                chars = chars.saturating_add(call.name.len());
+                chars = chars.saturating_add(serialized_len(&call.arguments));
+            }
+            _ => {
+                chars = chars.saturating_add(serialized_len(block));
             }
         }
     }
-    if let Some(tools_added) = obj.get("toolsAdded") {
-        let arr = tools_added.as_array()?;
-        if !arr.is_empty() {
-            chars = chars.saturating_add(serialized_len(tools_added));
-        }
-    }
-    if let Some(tools_removed) = obj.get("toolsRemoved") {
-        for item in tools_removed.as_array()? {
-            chars = chars.saturating_add(item.as_str()?.len());
-        }
-    }
-    Some(chars)
+    chars
 }
 
-fn estimate_message_chars_fast(message: &JsonValue) -> Option<usize> {
-    let obj = message.as_object()?;
-    let role = obj.get("role")?.as_str()?;
-    match role {
-        "system" => estimate_system_message_chars(obj),
-        "user" => match obj.get("content") {
-            None => Some(0),
-            Some(v) => estimate_text_or_image_blocks_chars(v.as_array()?),
-        },
-        "toolResult" => {
-            let _ = obj.get("toolCallId")?.as_str()?;
-            let _ = obj.get("toolName")?.as_str()?;
-            match obj.get("content") {
-                None => Some(0),
-                Some(v) => estimate_text_or_image_blocks_chars(v.as_array()?),
-            }
+fn estimate_system_message_chars(system: &SystemMessage) -> usize {
+    let mut chars = system.content.len();
+    for (key, value) in &system.sections {
+        chars = chars.saturating_add(key.len());
+        if let Some(val) = value {
+            chars = chars.saturating_add(val.len());
         }
-        "assistant" => match obj.get("content") {
-            None => Some(0),
-            Some(v) => estimate_assistant_blocks_chars(v.as_array()?),
-        },
-        _ => None,
     }
+    if !system.tools_added.is_empty() {
+        chars = chars.saturating_add(serialized_len(&system.tools_added));
+    }
+    for item in &system.tools_removed {
+        chars = chars.saturating_add(item.len());
+    }
+    chars
 }
 
 #[must_use]
-pub fn estimate_message_tokens(message: &JsonValue) -> usize {
-    let chars = estimate_message_chars_fast(message).unwrap_or_else(|| serialized_len(message));
+pub fn estimate_message_tokens(message: &ModelMessage) -> usize {
+    let chars = match message {
+        ModelMessage::System(system) => estimate_system_message_chars(system),
+        ModelMessage::User(user) => estimate_user_blocks_chars(&user.content),
+        ModelMessage::ToolResult(result) => estimate_tool_result_blocks_chars(&result.content),
+        ModelMessage::Assistant(assistant) => estimate_assistant_blocks_chars(&assistant.content),
+        _ => serialized_len(message),
+    };
     (chars / 4).max(1)
 }
 
@@ -261,18 +231,17 @@ pub fn should_trigger_threshold_compaction(
 }
 
 #[must_use]
-pub fn extract_summary_source_text(messages: &[JsonValue]) -> String {
+pub fn extract_summary_source_text(messages: &[ModelMessage]) -> String {
     let mut lines = Vec::new();
-    for raw in messages {
-        match ModelMessage::from_json(raw) {
-            Ok(ModelMessage::System(_)) => {}
-            Ok(ModelMessage::User(user)) => {
+    for message in messages {
+        match message {
+            ModelMessage::User(user) => {
                 let text = user.text_content();
                 if !text.is_empty() {
                     lines.push(format!("[User]: {text}"));
                 }
             }
-            Ok(ModelMessage::Assistant(assistant)) => {
+            ModelMessage::Assistant(assistant) => {
                 let text = assistant.text_content();
                 if !text.is_empty() {
                     lines.push(format!("[Assistant]: {text}"));
@@ -285,29 +254,20 @@ pub fn extract_summary_source_text(messages: &[JsonValue]) -> String {
                     ));
                 }
             }
-            Ok(ModelMessage::ToolResult(result)) => {
+            ModelMessage::ToolResult(result) => {
                 let text = result.text_content();
                 if !text.is_empty() {
                     lines.push(format!("[Tool result {}]: {text}", result.tool_name));
                 }
             }
-            Ok(_) | Err(_) => match ParsedMessage::parse_role(raw) {
-                MessageRole::User | MessageRole::Assistant | MessageRole::ToolResult => {
-                    if let Some(content) = raw.get("content").and_then(JsonValue::as_str)
-                        && !content.is_empty()
-                    {
-                        lines.push(content.to_owned());
-                    }
-                }
-                MessageRole::System | MessageRole::Other => {}
-            },
+            ModelMessage::System(_) | _ => {}
         }
     }
     lines.join("\n")
 }
 
 fn contribution_first_role(contrib: &EntryContribution) -> Option<MessageRole> {
-    contrib.messages.first().map(ParsedMessage::parse_role)
+    contrib.messages.first().map(ModelMessage::role)
 }
 
 fn is_cut_candidate(non_markers: &[&EntryContribution], idx: usize) -> bool {
@@ -322,19 +282,19 @@ fn is_cut_candidate(non_markers: &[&EntryContribution], idx: usize) -> bool {
                 match contribution_first_role(later) {
                     Some(MessageRole::Assistant) => break,
                     Some(MessageRole::ToolResult) => return false,
-                    Some(MessageRole::System | MessageRole::User | MessageRole::Other) | None => {
+                    Some(MessageRole::System | MessageRole::User) | None => {
                         cursor = cursor.saturating_add(1);
                     }
                 }
             }
             true
         }
-        Some(MessageRole::System | MessageRole::ToolResult | MessageRole::Other) | None => false,
+        Some(MessageRole::System | MessageRole::ToolResult) | None => false,
     }
 }
 
 #[must_use]
-pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec<JsonValue> {
+pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec<ModelMessage> {
     let head_id = context.head;
     let non_markers: Vec<&EntryContribution> = context
         .contributions
@@ -344,7 +304,6 @@ pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec
     let Some(cut_idx) = non_markers.iter().position(|c| c.entry_id == first_kept) else {
         return Vec::new();
     };
-    let is_non_system = |msg: &JsonValue| ParsedMessage::parse_role(msg) != MessageRole::System;
     let mut messages = Vec::new();
     if let Some(hid) = head_id
         && let Some(head_contrib) = context.contributions.iter().find(|c| c.entry_id == hid)
@@ -353,19 +312,13 @@ pub fn messages_before_cut(context: &DerivedContext, first_kept: EntryId) -> Vec
             head_contrib
                 .messages
                 .iter()
-                .filter(|m| is_non_system(m))
+                .filter(|m| !m.is_system())
                 .cloned(),
         );
     }
     if let Some(prefix) = non_markers.get(..cut_idx) {
         for contrib in prefix {
-            messages.extend(
-                contrib
-                    .messages
-                    .iter()
-                    .filter(|m| is_non_system(m))
-                    .cloned(),
-            );
+            messages.extend(contrib.messages.iter().filter(|m| !m.is_system()).cloned());
         }
     }
     messages
@@ -387,16 +340,17 @@ fn has_compaction_cut(context: &DerivedContext, keep_recent_tokens: usize) -> bo
     if cut_idx == 0 {
         return false;
     }
-    let is_non_system = |msg: &JsonValue| ParsedMessage::parse_role(msg) != MessageRole::System;
     if let Some(hid) = head_id
         && let Some(head_contrib) = context.contributions.iter().find(|c| c.entry_id == hid)
-        && head_contrib.messages.iter().any(is_non_system)
+        && head_contrib.messages.iter().any(|m| !m.is_system())
     {
         return true;
     }
-    non_markers
-        .get(..cut_idx)
-        .is_some_and(|prefix| prefix.iter().any(|c| c.messages.iter().any(is_non_system)))
+    non_markers.get(..cut_idx).is_some_and(|prefix| {
+        prefix
+            .iter()
+            .any(|c| c.messages.iter().any(|m| !m.is_system()))
+    })
 }
 
 fn find_cut_index(non_markers: &[&EntryContribution], keep_recent_tokens: usize) -> Option<usize> {
@@ -438,7 +392,6 @@ pub fn select_compaction_range(
         return None;
     }
     let first_kept = non_markers.get(cut_idx)?.entry_id;
-    let is_non_system = |msg: &JsonValue| ParsedMessage::parse_role(msg) != MessageRole::System;
     let mut messages_to_summarize = Vec::with_capacity(cut_idx);
     if let Some(hid) = head_id
         && let Some(head_contrib) = context.contributions.iter().find(|c| c.entry_id == hid)
@@ -447,19 +400,14 @@ pub fn select_compaction_range(
             head_contrib
                 .messages
                 .iter()
-                .filter(|m| is_non_system(m))
+                .filter(|m| !m.is_system())
                 .cloned(),
         );
     }
     if let Some(prefix) = non_markers.get(..cut_idx) {
         for contrib in prefix {
-            messages_to_summarize.extend(
-                contrib
-                    .messages
-                    .iter()
-                    .filter(|m| is_non_system(m))
-                    .cloned(),
-            );
+            messages_to_summarize
+                .extend(contrib.messages.iter().filter(|m| !m.is_system()).cloned());
         }
     }
     if messages_to_summarize.is_empty() {

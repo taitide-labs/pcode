@@ -14,7 +14,6 @@ use pcode_harness_public::{
 use pcode_model::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, ToolResultMessage,
 };
-use serde_json::json;
 use stateright::{Checker, Model, Property};
 use std::collections::BTreeMap;
 
@@ -516,27 +515,20 @@ fn compaction_thresholds_summary_wrap_and_source_text_are_exact() {
     );
 
     let src = extract_summary_source_text(&[
-        ModelMessage::user_text("").to_json().expect("u empty"),
-        ModelMessage::user_text("u1").to_json().expect("u1"),
+        ModelMessage::user_text(""),
+        ModelMessage::user_text("u1"),
         ModelMessage::assistant(AssistantMessage {
             model: "m".to_owned(),
             content: vec![AssistantContentBlock::text("a1")],
             stop_reason: AssistantStopReason::Stop,
             ..AssistantMessage::default()
-        })
-        .to_json()
-        .expect("a1"),
-        ModelMessage::ToolResult(ToolResultMessage::text("c1", "t1", "", false))
-            .to_json()
-            .expect("tr empty"),
-        ModelMessage::ToolResult(ToolResultMessage::text("c2", "t2", "res", false))
-            .to_json()
-            .expect("tr2"),
-        json!({"role": "user", "content": ""}),
-        json!({"role": "user", "content": "raw-user"}),
+        }),
+        ModelMessage::ToolResult(ToolResultMessage::text("c1", "t1", "", false)),
+        ModelMessage::ToolResult(ToolResultMessage::text("c2", "t2", "res", false)),
+        ModelMessage::user_text("raw-user"),
     ]);
     assert_eq!(
         src,
-        "[User]: u1\n[Assistant]: a1\n[Tool result t2]: res\nraw-user"
+        "[User]: u1\n[Assistant]: a1\n[Tool result t2]: res\n[User]: raw-user"
     );
 }

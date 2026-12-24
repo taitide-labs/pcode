@@ -1,5 +1,6 @@
 ---
 source: backend/contexts/harness/domain/tests/snapshots.rs
+assertion_line: 140
 expression: "json!({\n    \"head\": derived.head.map(EntryId::get), \"messages\": derived.messages,\n})"
 ---
 {
@@ -28,6 +29,7 @@ expression: "json!({\n    \"head\": derived.head.map(EntryId::get), \"messages\"
       "role": "user"
     },
     {
+      "api": "",
       "content": [
         {
           "arguments": {
@@ -47,8 +49,23 @@ expression: "json!({\n    \"head\": derived.head.map(EntryId::get), \"messages\"
         }
       ],
       "model": "test-model",
+      "provider": "",
       "role": "assistant",
-      "stopReason": "toolUse"
+      "stopReason": "toolUse",
+      "usage": {
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "cost": {
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "input": 0,
+          "output": 0,
+          "total": 0
+        },
+        "inputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 0
+      }
     },
     {
       "content": [

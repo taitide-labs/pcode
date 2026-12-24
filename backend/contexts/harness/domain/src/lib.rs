@@ -45,9 +45,9 @@ pub use live::{
 };
 pub use messages::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, DeferredHandle, ImageBlock,
-    MessageRole, ModelMessage, ModelToolDeclaration, ModelUsage, ParsedMessage, SystemMessage,
-    TextBlock, ThinkingBlock, ToolCallBlock, ToolCallRef, ToolResultContentBlock,
-    ToolResultMessage, UserContentBlock, UserMessage,
+    MessageRole, ModelMessage, ModelToolDeclaration, ModelUsage, SystemMessage, TextBlock,
+    ThinkingBlock, ToolCallBlock, ToolCallRef, ToolResultContentBlock, ToolResultMessage,
+    UserContentBlock, UserMessage,
 };
 pub use primitives::{
     BuiltinTaskKind, EntryKind, RequestId, SubmissionKind, UnansweredReason, ValidatedWindow,
@@ -55,7 +55,7 @@ pub use primitives::{
 };
 pub use prompt::{
     INSTRUCTIONS_SECTION_KEY, PromptDiff, compute_system_prompt_diff, order_sections,
-    plan_system_prompt_diff, replay_sections,
+    plan_system_prompt_diff, plan_system_prompt_diff_from_baseline, replay_sections,
 };
 pub use typed_delta::{
     apply_stream_event_with_ops, diff_json_objects, set_generation_message_with_ops,

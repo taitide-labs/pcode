@@ -1,13 +1,12 @@
-use pcode_delta::{JsonObject, JsonValue};
+use pcode_delta::{JsonObject, JsonValue, StreamingJsonParser};
 use pcode_durable_core::{EntryId, SubmissionId, TaskId};
 pub use pcode_harness_public::UsageState;
 use pcode_harness_public::{CompactionReason, RunFailureReason};
 use pcode_model::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelStreamEvent, ModelUsage,
-    ThinkingBlock,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "camelCase")]
@@ -51,7 +50,23 @@ impl RunState {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveToolStream {
+    pub(crate) block_idx: usize,
+    pub(crate) id: String,
+    pub(crate) parser: StreamingJsonParser,
+    pub(crate) root_checked: bool,
+    pub(crate) parser_abandoned: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StreamAccumulator {
+    pub(crate) index_to_block: BTreeMap<usize, usize>,
+    pub(crate) ended_indices: BTreeSet<usize>,
+    pub(crate) active_tools: BTreeMap<usize, ActiveToolStream>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveGenerationMessage {
     #[serde(default)]
@@ -68,9 +83,44 @@ pub struct LiveGenerationMessage {
     pub usage: ModelUsage,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_tool_args: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) stream: StreamAccumulator,
 }
 
+impl PartialEq for LiveGenerationMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.api == other.api
+            && self.provider == other.provider
+            && self.model == other.model
+            && self.blocks == other.blocks
+            && self.thinking_level == other.thinking_level
+            && self.usage == other.usage
+            && self.pending_tool_args == other.pending_tool_args
+    }
+}
+
+impl Eq for LiveGenerationMessage {}
+
 impl LiveGenerationMessage {
+    #[must_use]
+    pub fn new(
+        api: impl Into<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        thinking_level: Option<String>,
+    ) -> Self {
+        Self {
+            api: api.into(),
+            provider: provider.into(),
+            model: model.into(),
+            blocks: Vec::new(),
+            thinking_level,
+            usage: ModelUsage::default(),
+            pending_tool_args: BTreeMap::new(),
+            stream: StreamAccumulator::default(),
+        }
+    }
+
     #[must_use]
     pub fn text_content(&self) -> String {
         let mut out = String::new();
@@ -88,66 +138,7 @@ impl LiveGenerationMessage {
     }
 
     pub fn apply_stream_event(&mut self, event: &ModelStreamEvent) {
-        match event {
-            ModelStreamEvent::TextDelta { delta } => {
-                if let Some(AssistantContentBlock::Text(block)) = self.blocks.last_mut() {
-                    block.text.push_str(delta);
-                } else {
-                    self.blocks.push(AssistantContentBlock::text(delta.clone()));
-                }
-            }
-            ModelStreamEvent::ThinkingDelta { delta } => {
-                if let Some(AssistantContentBlock::Thinking(block)) = self.blocks.last_mut() {
-                    block.thinking.push_str(delta);
-                } else {
-                    self.blocks
-                        .push(AssistantContentBlock::thinking(delta.clone()));
-                }
-            }
-            ModelStreamEvent::ThinkingSignature { signature } => {
-                if let Some(AssistantContentBlock::Thinking(block)) = self
-                    .blocks
-                    .iter_mut()
-                    .rev()
-                    .find(|block| matches!(block, AssistantContentBlock::Thinking(_)))
-                {
-                    block.thinking_signature = Some(signature.clone());
-                } else {
-                    self.blocks
-                        .push(AssistantContentBlock::Thinking(ThinkingBlock {
-                            thinking: String::new(),
-                            thinking_signature: Some(signature.clone()),
-                            redacted: false,
-                        }));
-                }
-            }
-            ModelStreamEvent::ToolCallStart { id, name } => {
-                self.blocks.push(AssistantContentBlock::tool_call(
-                    id.clone(),
-                    name.clone(),
-                    JsonObject::new(),
-                ));
-            }
-            ModelStreamEvent::ToolCallDelta {
-                id,
-                arguments_delta,
-            } => {
-                let entry = self.pending_tool_args.entry(id.clone()).or_default();
-                entry.push_str(arguments_delta);
-                if let Ok(parsed) = serde_json::from_str::<JsonObject>(entry)
-                    && let Some(AssistantContentBlock::ToolCall(call)) =
-                        self.blocks.iter_mut().rev().find(|block| {
-                            matches!(
-                                block,
-                                AssistantContentBlock::ToolCall(call) if call.id == *id
-                            )
-                        })
-                {
-                    call.arguments = parsed;
-                }
-            }
-            _ => {}
-        }
+        let _ops = crate::typed_delta::apply_stream_event_to_message(self, event);
     }
 
     #[must_use]
@@ -156,10 +147,12 @@ impl LiveGenerationMessage {
             if let AssistantContentBlock::ToolCall(call) = block
                 && let Some(raw_args) = self.pending_tool_args.remove(&call.id)
                 && !raw_args.trim().is_empty()
-                && call.arguments.is_empty()
             {
                 match serde_json::from_str::<JsonObject>(&raw_args) {
-                    Ok(parsed) => call.arguments = parsed,
+                    Ok(parsed) => {
+                        call.arguments = parsed;
+                        call.arguments_error = None;
+                    }
                     Err(err) => {
                         call.arguments_error = Some(format!("incomplete tool arguments: {err}"));
                     }

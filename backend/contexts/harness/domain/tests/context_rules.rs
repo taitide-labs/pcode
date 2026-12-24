@@ -1,8 +1,12 @@
+use pcode_delta::JsonObject;
 use pcode_durable_core::{
     ContextEdit, ConversationId, ConversationParent, ConversationRecord, EntryId, EntryRecord,
     ROOT_CONVERSATION_ID, visible_entries,
 };
-use pcode_harness_domain::derive_context;
+use pcode_harness_domain::{
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, MessageRole, ModelMessage,
+    SystemMessage, derive_context,
+};
 use serde_json::json;
 
 fn cid(raw: u64) -> ConversationId {
@@ -13,7 +17,7 @@ fn eid(raw: u64) -> EntryId {
     EntryId::new(raw).unwrap_or_else(|| EntryId::new(1).unwrap_or_else(|| unreachable!()))
 }
 
-fn mk_entry(id: u64, conv: u64, kind: &str, model: Option<Vec<serde_json::Value>>) -> EntryRecord {
+fn mk_entry(id: u64, conv: u64, kind: &str, model: Option<Vec<ModelMessage>>) -> EntryRecord {
     EntryRecord {
         id: eid(id),
         conversation_id: cid(conv),
@@ -26,35 +30,32 @@ fn mk_entry(id: u64, conv: u64, kind: &str, model: Option<Vec<serde_json::Value>
     }
 }
 
-fn user_msg(text: &str) -> serde_json::Value {
-    json!({"role": "user", "content": [{"type": "text", "text": text}]})
+fn user_msg(text: &str) -> ModelMessage {
+    ModelMessage::user_text(text)
 }
 
-fn asst_msg(stop_reason: &str, text: &str) -> serde_json::Value {
-    json!({
-        "role": "assistant",
-        "model": "test-model",
-        "stopReason": stop_reason,
-        "content": [{"type": "text", "text": text}]
+fn asst_msg(stop_reason: AssistantStopReason, text: &str) -> ModelMessage {
+    ModelMessage::Assistant(AssistantMessage {
+        model: "test-model".to_owned(),
+        stop_reason,
+        content: vec![AssistantContentBlock::text(text)],
+        ..AssistantMessage::default()
     })
 }
 
-fn tool_call_block(id: &str, name: &str) -> serde_json::Value {
-    json!({"type": "toolCall", "id": id, "name": name, "arguments": {}})
+fn tool_call_block(id: &str, name: &str) -> AssistantContentBlock {
+    AssistantContentBlock::tool_call(id, name, JsonObject::new())
 }
 
-fn tool_result_msg(
-    call_id: &str,
-    tool_name: &str,
-    text: &str,
-    is_error: bool,
-) -> serde_json::Value {
-    json!({
-        "role": "toolResult",
-        "toolCallId": call_id,
-        "toolName": tool_name,
-        "content": [{"type": "text", "text": text}],
-        "isError": is_error
+fn tool_result_msg(call_id: &str, tool_name: &str, text: &str, is_error: bool) -> ModelMessage {
+    ModelMessage::tool_result_text(call_id, tool_name, text, is_error)
+}
+
+fn sys_section(key: &str, value: &str) -> ModelMessage {
+    ModelMessage::System(SystemMessage {
+        content: String::new(),
+        sections: vec![(key.to_owned(), Some(value.to_owned()))],
+        ..SystemMessage::default()
     })
 }
 
@@ -85,14 +86,19 @@ fn fork_traversal_respects_parent_at_cap_across_generations() {
     ];
     let entries = vec![
         mk_entry(1, 1, "sys.user", Some(vec![user_msg("u1")])),
-        mk_entry(2, 1, "sys.assistant", Some(vec![asst_msg("stop", "a1")])),
+        mk_entry(
+            2,
+            1,
+            "sys.assistant",
+            Some(vec![asst_msg(AssistantStopReason::Stop, "a1")]),
+        ),
         mk_entry(3, 1, "sys.user", Some(vec![user_msg("parent_after_fork")])),
         mk_entry(4, 2, "sys.user", Some(vec![user_msg("c2_u")])),
         mk_entry(
             5,
             2,
             "sys.assistant",
-            Some(vec![asst_msg("stop", "c2_after_fork")]),
+            Some(vec![asst_msg(AssistantStopReason::Stop, "c2_after_fork")]),
         ),
         mk_entry(6, 3, "sys.user", Some(vec![user_msg("c3_u")])),
     ];
@@ -133,29 +139,37 @@ fn assistant_messages_missing_model_identifier_are_filtered_out() {
         2,
         1,
         "sys.assistant",
-        Some(vec![json!({
-            "role": "assistant",
-            "stopReason": "stop",
-            "content": [{"type": "text", "text": "missing model"}]
+        Some(vec![ModelMessage::Assistant(AssistantMessage {
+            stop_reason: AssistantStopReason::Stop,
+            content: vec![AssistantContentBlock::text("missing model")],
+            ..AssistantMessage::default()
         })]),
     );
     let e3 = mk_entry(
         3,
         1,
         "sys.assistant",
-        Some(vec![json!({
-            "role": "assistant",
-            "model": "   ",
-            "stopReason": "stop",
-            "content": [{"type": "text", "text": "blank model"}]
+        Some(vec![ModelMessage::Assistant(AssistantMessage {
+            model: "   ".to_owned(),
+            stop_reason: AssistantStopReason::Stop,
+            content: vec![AssistantContentBlock::text("blank model")],
+            ..AssistantMessage::default()
         })]),
     );
-    let e4 = mk_entry(4, 1, "sys.assistant", Some(vec![asst_msg("stop", "valid")]));
+    let e4 = mk_entry(
+        4,
+        1,
+        "sys.assistant",
+        Some(vec![asst_msg(AssistantStopReason::Stop, "valid")]),
+    );
 
     let ctx = derive_context(&[e1, e2, e3, e4]);
     assert_eq!(
         ctx.messages,
-        vec![user_msg("hello"), asst_msg("stop", "valid")]
+        vec![
+            user_msg("hello"),
+            asst_msg(AssistantStopReason::Stop, "valid")
+        ]
     );
 }
 
@@ -165,11 +179,11 @@ fn tool_results_reordered_missing_synthesized_orphans_dropped_and_errors_filtere
         1,
         1,
         "sys.assistant",
-        Some(vec![json!({
-            "role": "assistant",
-            "model": "test-model",
-            "stopReason": "toolUse",
-            "content": [tool_call_block("c1", "read"), tool_call_block("c2", "edit")]
+        Some(vec![ModelMessage::Assistant(AssistantMessage {
+            model: "test-model".to_owned(),
+            stop_reason: AssistantStopReason::ToolUse,
+            content: vec![tool_call_block("c1", "read"), tool_call_block("c2", "edit")],
+            ..AssistantMessage::default()
         })]),
     );
     let e2 = mk_entry(2, 1, "sys.user", Some(vec![user_msg("steer")]));
@@ -189,66 +203,63 @@ fn tool_results_reordered_missing_synthesized_orphans_dropped_and_errors_filtere
         5,
         1,
         "sys.assistant",
-        Some(vec![asst_msg("aborted", "partial")]),
+        Some(vec![asst_msg(AssistantStopReason::Aborted, "partial")]),
     );
-    let e6 = mk_entry(6, 1, "sys.assistant", Some(vec![asst_msg("stop", "final")]));
+    let e6 = mk_entry(
+        6,
+        1,
+        "sys.assistant",
+        Some(vec![asst_msg(AssistantStopReason::Stop, "final")]),
+    );
 
     let ctx = derive_context(&[e1, e2, e3, e4, e5, e6]);
     assert_eq!(ctx.messages.len(), 5);
     assert_eq!(
-        ctx.messages.first().and_then(|m| m.get("role")),
-        Some(&json!("assistant"))
+        ctx.messages.first().map(ModelMessage::role),
+        Some(MessageRole::Assistant)
     );
     assert_eq!(
-        ctx.messages.get(1).and_then(|m| m.get("toolCallId")),
-        Some(&json!("c1"))
+        match ctx.messages.get(1) {
+            Some(ModelMessage::ToolResult(res)) => Some((res.tool_call_id.as_str(), res.is_error)),
+            _ => None,
+        },
+        Some(("c1", true))
     );
     assert_eq!(
-        ctx.messages.get(1).and_then(|m| m.get("isError")),
-        Some(&json!(true))
-    );
-    assert_eq!(
-        ctx.messages.get(2).and_then(|m| m.get("toolCallId")),
-        Some(&json!("c2"))
+        match ctx.messages.get(2) {
+            Some(ModelMessage::ToolResult(res)) => Some((res.tool_call_id.as_str(), res.is_error)),
+            _ => None,
+        },
+        Some(("c2", false))
     );
     assert_eq!(ctx.messages.get(3), Some(&user_msg("steer")));
-    assert_eq!(ctx.messages.get(4), Some(&asst_msg("stop", "final")));
+    assert_eq!(
+        ctx.messages.get(4),
+        Some(&asst_msg(AssistantStopReason::Stop, "final"))
+    );
 }
 
 #[test]
 fn baseline_system_message_moves_to_front_while_mid_conversation_system_stays_in_place() {
     let e1 = mk_entry(1, 1, "sys.user", Some(vec![user_msg("u1")]));
-    let e2 = mk_entry(
-        2,
+    let e2 = mk_entry(2, 1, "sys.system", Some(vec![sys_section("base", "sys1")]));
+    let e3 = mk_entry(
+        3,
         1,
-        "sys.system",
-        Some(vec![
-            json!({"role": "system", "content": "", "sections": [["base", "sys1"]]}),
-        ]),
+        "sys.assistant",
+        Some(vec![asst_msg(AssistantStopReason::Stop, "a1")]),
     );
-    let e3 = mk_entry(3, 1, "sys.assistant", Some(vec![asst_msg("stop", "a1")]));
-    let e4 = mk_entry(
-        4,
-        1,
-        "sys.system",
-        Some(vec![
-            json!({"role": "system", "content": "", "sections": [["extra", "sys2"]]}),
-        ]),
-    );
+    let e4 = mk_entry(4, 1, "sys.system", Some(vec![sys_section("extra", "sys2")]));
 
     let ctx = derive_context(&[e1, e2, e3, e4]);
-    let roles: Vec<Option<&str>> = ctx
-        .messages
-        .iter()
-        .map(|m| m.get("role").and_then(serde_json::Value::as_str))
-        .collect();
+    let roles: Vec<MessageRole> = ctx.messages.iter().map(ModelMessage::role).collect();
     assert_eq!(
         roles,
         vec![
-            Some("system"),
-            Some("user"),
-            Some("assistant"),
-            Some("system")
+            MessageRole::System,
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::System,
         ]
     );
     assert_eq!(ctx.contributions.len(), 4);
@@ -263,13 +274,13 @@ fn post_head_baseline_system_hoists_while_edited_system_and_older_heads_follow_s
         2,
         1,
         "sys.assistant",
-        Some(vec![asst_msg("stop", "a_before_sys")]),
+        Some(vec![asst_msg(AssistantStopReason::Stop, "a_before_sys")]),
     );
     let e3 = mk_entry(
         3,
         1,
         "sys.system",
-        Some(vec![json!({"role": "system", "content": "post_head_base"})]),
+        Some(vec![ModelMessage::system_text("post_head_base")]),
     );
     let mut new_head = mk_entry(4, 1, "sys.compaction", Some(vec![user_msg("active_head")]));
     new_head.head = Some(eid(1));
@@ -278,24 +289,24 @@ fn post_head_baseline_system_hoists_while_edited_system_and_older_heads_follow_s
     assert_eq!(
         ctx.messages,
         vec![
-            json!({"role": "system", "content": "post_head_base"}),
+            ModelMessage::system_text("post_head_base"),
             user_msg("active_head"),
-            asst_msg("stop", "a_before_sys"),
+            asst_msg(AssistantStopReason::Stop, "a_before_sys"),
         ]
     );
 
     let mut edit_sys = mk_entry(5, 1, "app.edit", None);
     edit_sys.edits = vec![ContextEdit::Replace {
         target: eid(3),
-        messages: vec![json!({"role": "system", "content": "edited_sys"})],
+        messages: vec![ModelMessage::system_text("edited_sys")],
     }];
     let ctx_edited = derive_context(&[old_head, e2, e3, new_head, edit_sys]);
     assert_eq!(
         ctx_edited.messages,
         vec![
             user_msg("active_head"),
-            asst_msg("stop", "a_before_sys"),
-            json!({"role": "system", "content": "edited_sys"}),
+            asst_msg(AssistantStopReason::Stop, "a_before_sys"),
+            ModelMessage::system_text("edited_sys"),
         ]
     );
 }
@@ -309,7 +320,7 @@ fn custom_entry_multi_message_group_hoists_together_only_when_preceded_solely_by
         "app.custom",
         Some(vec![
             user_msg("custom_prefix"),
-            json!({"role": "system", "content": "custom_sys"}),
+            ModelMessage::system_text("custom_sys"),
             user_msg("custom_suffix"),
         ]),
     );
@@ -318,7 +329,7 @@ fn custom_entry_multi_message_group_hoists_together_only_when_preceded_solely_by
         ctx_user_only.messages,
         vec![
             user_msg("custom_prefix"),
-            json!({"role": "system", "content": "custom_sys"}),
+            ModelMessage::system_text("custom_sys"),
             user_msg("custom_suffix"),
             user_msg("u1"),
             user_msg("u2"),
@@ -340,13 +351,18 @@ fn custom_entry_multi_message_group_hoists_together_only_when_preceded_solely_by
         Some((eid(1), 2))
     );
 
-    let e_asst = mk_entry(2, 1, "sys.assistant", Some(vec![asst_msg("stop", "a1")]));
+    let e_asst = mk_entry(
+        2,
+        1,
+        "sys.assistant",
+        Some(vec![asst_msg(AssistantStopReason::Stop, "a1")]),
+    );
     let e_sys = mk_entry(
         3,
         1,
         "app.custom",
         Some(vec![
-            json!({"role": "system", "content": "mid_sys"}),
+            ModelMessage::system_text("mid_sys"),
             user_msg("mid_extra"),
         ]),
     );
@@ -356,8 +372,8 @@ fn custom_entry_multi_message_group_hoists_together_only_when_preceded_solely_by
         vec![
             user_msg("u1"),
             user_msg("u2"),
-            asst_msg("stop", "a1"),
-            json!({"role": "system", "content": "mid_sys"}),
+            asst_msg(AssistantStopReason::Stop, "a1"),
+            ModelMessage::system_text("mid_sys"),
             user_msg("mid_extra"),
         ]
     );
@@ -369,22 +385,22 @@ fn back_to_back_tool_calling_assistants_keep_their_own_results_isolated() {
         1,
         1,
         "sys.assistant",
-        Some(vec![json!({
-            "role": "assistant",
-            "model": "test-model",
-            "stopReason": "toolUse",
-            "content": [tool_call_block("c1", "read")]
+        Some(vec![ModelMessage::Assistant(AssistantMessage {
+            model: "test-model".to_owned(),
+            stop_reason: AssistantStopReason::ToolUse,
+            content: vec![tool_call_block("c1", "read")],
+            ..AssistantMessage::default()
         })]),
     );
     let a2 = mk_entry(
         2,
         1,
         "sys.assistant",
-        Some(vec![json!({
-            "role": "assistant",
-            "model": "test-model",
-            "stopReason": "toolUse",
-            "content": [tool_call_block("c2", "edit")]
+        Some(vec![ModelMessage::Assistant(AssistantMessage {
+            model: "test-model".to_owned(),
+            stop_reason: AssistantStopReason::ToolUse,
+            content: vec![tool_call_block("c2", "edit")],
+            ..AssistantMessage::default()
         })]),
     );
     let r2 = mk_entry(
@@ -396,19 +412,17 @@ fn back_to_back_tool_calling_assistants_keep_their_own_results_isolated() {
     let ctx = derive_context(&[a1, a2, r2]);
     assert_eq!(ctx.messages.len(), 4);
     assert_eq!(
-        ctx.messages.get(1).and_then(|m| m.get("toolCallId")),
-        Some(&json!("c1"))
+        match ctx.messages.get(1) {
+            Some(ModelMessage::ToolResult(res)) => Some((res.tool_call_id.as_str(), res.is_error)),
+            _ => None,
+        },
+        Some(("c1", true))
     );
     assert_eq!(
-        ctx.messages.get(1).and_then(|m| m.get("isError")),
-        Some(&json!(true))
-    );
-    assert_eq!(
-        ctx.messages.get(3).and_then(|m| m.get("toolCallId")),
-        Some(&json!("c2"))
-    );
-    assert_eq!(
-        ctx.messages.get(3).and_then(|m| m.get("isError")),
-        Some(&json!(false))
+        match ctx.messages.get(3) {
+            Some(ModelMessage::ToolResult(res)) => Some((res.tool_call_id.as_str(), res.is_error)),
+            _ => None,
+        },
+        Some(("c2", false))
     );
 }

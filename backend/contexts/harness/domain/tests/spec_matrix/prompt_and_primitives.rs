@@ -9,9 +9,10 @@ use pcode_harness_domain::{
 };
 use pcode_model::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelToolDeclaration,
-    SystemMessage,
+    SystemMessage, ToolResultMessage,
 };
 use serde_json::json;
+use std::sync::Arc;
 
 #[test]
 fn domain_checkpoints_and_primitives_cover_boundaries() {
@@ -88,44 +89,51 @@ fn domain_checkpoints_and_primitives_cover_boundaries() {
 
 #[test]
 fn compaction_token_estimation_and_thresholds_are_exact() {
-    let sys_msg = json!({
-        "role": "system",
-        "content": "aaaaaaaaaaaaaaaaaaaa",
-        "sections": [["sec_key", "bbbbbbbbbbbbbbbbbbbb"], ["del_key", null]],
-        "toolsAdded": [{"name": "t1", "description": "desc", "parametersSchema": {"type": "object"}}],
-        "toolsRemoved": ["old_tool_name"]
+    let sys_msg = ModelMessage::System(SystemMessage {
+        content: "aaaaaaaaaaaaaaaaaaaa".to_owned(),
+        sections: vec![
+            (
+                "sec_key".to_owned(),
+                Some("bbbbbbbbbbbbbbbbbbbb".to_owned()),
+            ),
+            ("del_key".to_owned(), None),
+        ],
+        tools_added: vec![ModelToolDeclaration {
+            name: "t1".to_owned(),
+            description: "desc".to_owned(),
+            parameters_schema: json!({"type": "object"}),
+        }],
+        tools_removed: vec!["old_tool_name".to_owned()],
     });
-    assert!(estimate_message_tokens(&sys_msg) > 20);
-    let sys_bad_sec = json!({
-        "role": "system",
-        "content": "a",
-        "sections": [["only_one"]]
-    });
-    assert!(estimate_message_tokens(&sys_bad_sec) >= 5);
+    assert!(
+        estimate_message_tokens(&sys_msg) > 20,
+        "rich system message must estimate more than 20 tokens"
+    );
 
-    let asst_rich = json!({
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "cccccccccccccccccccc"},
-            {"type": "toolCall", "id": "1", "name": "search", "arguments": {"query": "dddddddddddddddd"}}
-        ]
+    let mut args = JsonObject::new();
+    args.insert("query".to_owned(), json!("dddddddddddddddd"));
+    let asst_rich = ModelMessage::Assistant(AssistantMessage {
+        content: vec![
+            AssistantContentBlock::thinking("cccccccccccccccccccc"),
+            AssistantContentBlock::tool_call("1", "search", args),
+        ],
+        ..AssistantMessage::default()
     });
-    assert!(estimate_message_tokens(&asst_rich) > 10);
-    let asst_bad_args = json!({
-        "role": "assistant",
-        "content": [
-            {"type": "toolCall", "id": "1", "name": "search", "arguments": "not-an-object"}
-        ]
-    });
-    assert!(estimate_message_tokens(&asst_bad_args) > 5);
+    assert!(
+        estimate_message_tokens(&asst_rich) > 10,
+        "assistant thinking and tool call arguments must count toward tokens"
+    );
 
-    let tr_msg = json!({
-        "role": "toolResult",
-        "toolCallId": "c1",
-        "toolName": "read",
-        "content": [{"type": "text", "text": "eeeeeeeeeeeeeeeeeeee"}]
-    });
-    assert!(estimate_message_tokens(&tr_msg) >= 5);
+    let tr_msg = ModelMessage::ToolResult(ToolResultMessage::text(
+        "c1",
+        "read",
+        "eeeeeeeeeeeeeeeeeeee",
+        false,
+    ));
+    assert!(
+        estimate_message_tokens(&tr_msg) >= 5,
+        "tool result text must count toward tokens"
+    );
 }
 
 #[test]
@@ -186,11 +194,7 @@ fn context_window_cache_selection_and_system_replacement_are_exact() {
         head: None,
         edits: vec![ContextEdit::Replace {
             target: eid(9),
-            messages: vec![
-                ModelMessage::system_text("replaced-sys")
-                    .to_json()
-                    .expect("encode"),
-            ],
+            messages: vec![ModelMessage::system_text("replaced-sys")],
         }],
         by_task_id: None,
     };
@@ -277,17 +281,13 @@ fn prompt_replay_and_plan_system_prompt_diff_cover_boundaries() {
             ],
             tools_added: Vec::new(),
             tools_removed: Vec::new(),
-        })
-        .to_json()
-        .expect("s1"),
+        }),
         ModelMessage::System(SystemMessage {
             content: String::new(),
             sections: vec![("drop".to_owned(), None)],
             tools_added: Vec::new(),
             tools_removed: Vec::new(),
-        })
-        .to_json()
-        .expect("s2"),
+        }),
     ]);
     assert_eq!(replayed, vec![("keep".to_owned(), "1".to_owned())]);
 
@@ -319,4 +319,184 @@ fn prompt_replay_and_plan_system_prompt_diff_cover_boundaries() {
     let d_with_post = derive_context(&active_with_post);
     let diff_inc = plan_system_prompt_diff(&d_with_post, &active_with_post, &[], &[], &[], &[]);
     assert!(!diff_inc.is_baseline);
+}
+
+#[test]
+fn context_window_cache_shares_arc_and_preserves_cow_snapshots() {
+    let empty = ContextWindowCache::default();
+    assert_eq!(
+        empty.latest_entry_id(),
+        None,
+        "empty cache has no latest entry"
+    );
+    assert_eq!(
+        empty.baseline_system_omits(),
+        None,
+        "empty cache has no baseline omits"
+    );
+    assert!(
+        Arc::ptr_eq(&empty.derived_shared(), &empty.derived_shared()),
+        "repeated derived_shared must share Arc on empty cache"
+    );
+
+    let pre_sys_1 = mk_model_entry(eid(1), "sys.system", &ModelMessage::system_text("s1"), None);
+    let old_user = mk_model_entry(eid(2), "sys.user", &ModelMessage::user_text("old"), None);
+    let pre_sys_2 = mk_model_entry(eid(3), "sys.system", &ModelMessage::system_text("s2"), None);
+    let kept_user = mk_model_entry(eid(4), "sys.user", &ModelMessage::user_text("kept"), None);
+
+    let mut cache = ContextWindowCache::from_active_entries(vec![
+        pre_sys_1.clone(),
+        old_user.clone(),
+        pre_sys_2.clone(),
+        kept_user.clone(),
+    ]);
+    assert_eq!(
+        cache.latest_entry_id(),
+        Some(eid(4)),
+        "latest_entry_id tracks tail"
+    );
+
+    let first_arc = cache.derived_shared();
+    let second_arc = cache.derived_shared();
+    let tail_arc = cache.derive_at(eid(4)).expect("tail cutoff resolves");
+    assert!(
+        Arc::ptr_eq(&first_arc, &second_arc),
+        "derived_shared must not deep clone"
+    );
+    assert!(
+        Arc::ptr_eq(&first_arc, &tail_arc),
+        "derive_at(tail_id) must share cached Arc"
+    );
+
+    let older_arc = cache
+        .derive_at(eid(3))
+        .expect("older valid cutoff resolves");
+    assert!(
+        !Arc::ptr_eq(&first_arc, &older_arc),
+        "older cutoff computes distinct snapshot"
+    );
+    assert_eq!(
+        older_arc.as_ref(),
+        &derive_context(&[pre_sys_1, old_user, pre_sys_2.clone()]),
+        "older cutoff snapshot must equal stateless derive_context"
+    );
+
+    let fast_user = mk_model_entry(eid(5), "sys.user", &ModelMessage::user_text("after"), None);
+    cache.advance(std::slice::from_ref(&fast_user));
+    let post_append_arc = cache.derived_shared();
+    assert!(
+        !Arc::ptr_eq(&first_arc, &post_append_arc),
+        "copy-on-write advance must preserve previously shared snapshot"
+    );
+    assert_eq!(
+        first_arc.as_ref(),
+        &derive_context(&[
+            mk_model_entry(eid(1), "sys.system", &ModelMessage::system_text("s1"), None),
+            mk_model_entry(eid(2), "sys.user", &ModelMessage::user_text("old"), None),
+            pre_sys_2,
+            kept_user,
+        ]),
+        "previously held Arc snapshot must remain immutable across advance"
+    );
+}
+
+#[test]
+fn context_window_cache_tracks_baseline_system_omits_across_resets() {
+    let pre_sys_1 = mk_model_entry(eid(1), "sys.system", &ModelMessage::system_text("s1"), None);
+    let old_user = mk_model_entry(eid(2), "sys.user", &ModelMessage::user_text("old"), None);
+    let pre_sys_2 = mk_model_entry(eid(3), "sys.system", &ModelMessage::system_text("s2"), None);
+    let kept_user = mk_model_entry(eid(4), "sys.user", &ModelMessage::user_text("kept"), None);
+
+    let mut cache =
+        ContextWindowCache::from_active_entries(vec![pre_sys_1, old_user, pre_sys_2, kept_user]);
+    assert_eq!(
+        cache.baseline_system_omits(),
+        None,
+        "conversation without head must not request baseline omits"
+    );
+
+    let head_1 = mk_model_entry(
+        eid(5),
+        "sys.compaction",
+        &ModelMessage::user_text("<summary>\nh1\n</summary>"),
+        Some(eid(3)),
+    );
+    cache.advance(std::slice::from_ref(&head_1));
+    assert_eq!(
+        cache.latest_entry_id(),
+        Some(eid(5)),
+        "latest_entry_id advances to head"
+    );
+    assert_eq!(
+        cache.baseline_system_omits(),
+        Some(&[eid(3)][..]),
+        "head without post-head system must report pre-head system entries inside range"
+    );
+    assert!(
+        cache.derive_at(eid(2)).is_none(),
+        "cutoff before head_start must return None"
+    );
+    assert!(
+        cache.derive_at(eid(4)).is_none(),
+        "cutoff before active head must return None"
+    );
+
+    let head_1_arc = cache.derived_shared();
+    let head_1_tail = cache.derive_at(eid(5)).expect("head tail resolves");
+    assert!(
+        Arc::ptr_eq(&head_1_arc, &head_1_tail),
+        "derive_at(head tail) must share Arc"
+    );
+
+    let fast_user = mk_model_entry(
+        eid(6),
+        "sys.user",
+        &ModelMessage::user_text("after-h1"),
+        None,
+    );
+    cache.advance(&[fast_user]);
+    assert_eq!(
+        cache.latest_entry_id(),
+        Some(eid(6)),
+        "latest_entry_id advances on fast append"
+    );
+    assert_eq!(
+        cache.baseline_system_omits(),
+        Some(&[eid(3)][..]),
+        "fast append preserves baseline_system_omits"
+    );
+
+    let post_sys = mk_model_entry(eid(7), "sys.system", &ModelMessage::system_text("s3"), None);
+    cache.advance(std::slice::from_ref(&post_sys));
+    assert_eq!(
+        cache.baseline_system_omits(),
+        None,
+        "post-head system entry clears baseline_system_omits"
+    );
+
+    let head_2 = mk_model_entry(
+        eid(8),
+        "sys.compaction",
+        &ModelMessage::user_text("<summary>\nh2\n</summary>"),
+        Some(eid(7)),
+    );
+    cache.advance(std::slice::from_ref(&head_2));
+    assert_eq!(
+        cache.latest_entry_id(),
+        Some(eid(8)),
+        "latest_entry_id tracks second head"
+    );
+    assert_eq!(
+        cache.baseline_system_omits(),
+        Some(&[eid(7)][..]),
+        "second head reset recomputes baseline_system_omits for new range"
+    );
+    let final_a = cache.derived_shared();
+    let final_b = cache.derive_at(eid(8)).expect("final tail resolves");
+    assert!(Arc::ptr_eq(&final_a, &final_b), "final tail shares Arc");
+    assert_eq!(
+        final_a.as_ref(),
+        &derive_context(&[post_sys, head_2]),
+        "final derived context matches stateless derive_context"
+    );
 }

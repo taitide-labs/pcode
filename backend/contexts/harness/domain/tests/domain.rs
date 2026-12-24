@@ -47,7 +47,7 @@ fn make_entry(id: u64, kind: &str, msg: &ModelMessage) -> EntryRecord {
         id: eid(id),
         conversation_id: cid(1),
         kind: kind.to_owned(),
-        model: Some(vec![msg.to_json().expect("serializable message")]),
+        model: Some(vec![msg.clone()]),
         data: None,
         head: None,
         edits: Vec::new(),
@@ -106,41 +106,55 @@ fn checkpoints_and_model_messages_roundtrip_strictly() {
 
 #[test]
 fn live_generation_message_streams_blocks_and_converts_to_aborted_assistant() {
-    let mut live = LiveGenerationMessage {
-        api: "anthropic-messages".to_owned(),
-        provider: "anthropic".to_owned(),
-        model: "claude-sonnet".to_owned(),
-        thinking_level: Some("medium".to_owned()),
-        ..LiveGenerationMessage::default()
-    };
+    let mut live = LiveGenerationMessage::new(
+        "anthropic-messages",
+        "anthropic",
+        "claude-sonnet",
+        Some("medium".to_owned()),
+    );
     live.apply_stream_event(&ModelStreamEvent::ThinkingDelta {
+        content_index: 0,
         delta: "step 1 ".to_owned(),
     });
     live.apply_stream_event(&ModelStreamEvent::ThinkingDelta {
+        content_index: 0,
         delta: "step 2".to_owned(),
     });
     live.apply_stream_event(&ModelStreamEvent::ThinkingSignature {
+        content_index: 0,
         signature: "sig-1".to_owned(),
     });
+    live.apply_stream_event(&ModelStreamEvent::ThinkingEnd { content_index: 0 });
     live.apply_stream_event(&ModelStreamEvent::TextDelta {
+        content_index: 1,
         delta: "hello ".to_owned(),
     });
     live.apply_stream_event(&ModelStreamEvent::TextDelta {
+        content_index: 1,
         delta: "world".to_owned(),
     });
+    live.apply_stream_event(&ModelStreamEvent::TextEnd { content_index: 1 });
     live.apply_stream_event(&ModelStreamEvent::ToolCallStart {
+        content_index: 2,
         id: "c1".to_owned(),
         name: "read".to_owned(),
     });
     live.apply_stream_event(&ModelStreamEvent::ToolCallDelta {
+        content_index: 2,
         id: "c1".to_owned(),
         arguments_delta: "{\"path\":\"a.rs\"}".to_owned(),
     });
+    live.apply_stream_event(&ModelStreamEvent::ToolCallEnd {
+        content_index: 2,
+        id: "c1".to_owned(),
+    });
     live.apply_stream_event(&ModelStreamEvent::ToolCallStart {
+        content_index: 3,
         id: "c2".to_owned(),
         name: "write".to_owned(),
     });
     live.apply_stream_event(&ModelStreamEvent::ToolCallDelta {
+        content_index: 3,
         id: "c2".to_owned(),
         arguments_delta: "{\"path\":".to_owned(),
     });
@@ -368,11 +382,7 @@ fn display_only_write_and_stale_head_checks() {
 
     let model_draft = EntryDraft {
         kind: ENTRY_USER.to_owned(),
-        model: Some(vec![
-            ModelMessage::user_text("hi")
-                .to_json()
-                .expect("encode user"),
-        ]),
+        model: Some(vec![ModelMessage::user_text("hi")]),
         data: None,
         head: None,
         edits: Vec::new(),
@@ -538,9 +548,7 @@ fn compaction_supports_multimodal_estimation_and_policy_thresholds() {
             UserContentBlock::text("caption"),
             UserContentBlock::image("A".repeat(200_000), "image/png"),
         ],
-    })
-    .to_json()
-    .expect("encode image message");
+    });
     assert_eq!(
         estimate_message_tokens(&huge_image),
         (7 + 4_800) / 4,
@@ -555,12 +563,8 @@ fn compaction_supports_multimodal_estimation_and_policy_thresholds() {
         ],
         stop_reason: AssistantStopReason::Stop,
         ..AssistantMessage::default()
-    })
-    .to_json()
-    .expect("encode assistant");
-    let sys_msg = ModelMessage::system_text("system prompt")
-        .to_json()
-        .expect("encode system");
+    });
+    let sys_msg = ModelMessage::system_text("system prompt");
     let summary_src = extract_summary_source_text(&[sys_msg, thinking_asst]);
     assert!(!summary_src.contains("system prompt"));
     assert!(!summary_src.contains("secret chain of thought"));
@@ -642,11 +646,7 @@ fn compaction_supports_multimodal_estimation_and_policy_thresholds() {
 fn entry_draft_encode_decode_roundtrips_heads_edits_and_detects_queued_reset() {
     let self_reset = EntryDraft {
         kind: ENTRY_RESET.to_owned(),
-        model: Some(vec![
-            ModelMessage::user_text("handoff")
-                .to_json()
-                .expect("encode handoff"),
-        ]),
+        model: Some(vec![ModelMessage::user_text("handoff")]),
         data: Some(json!({ "reason": "manual" })),
         head: Some(EntryHead::SelfEntry),
         edits: vec![ContextEdit::Omit { target: eid(2) }],

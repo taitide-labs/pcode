@@ -1,7 +1,9 @@
 use insta::assert_json_snapshot;
+use pcode_delta::JsonObject;
 use pcode_durable_core::{ContextEdit, ConversationId, EntryId, EntryRecord};
 use pcode_harness_domain::{
-    ENTRY_ASSISTANT, ENTRY_COMPACTION, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER,
+    AssistantContentBlock, AssistantMessage, AssistantStopReason, ENTRY_ASSISTANT,
+    ENTRY_COMPACTION, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER, ModelMessage,
     ModelToolDeclaration, compute_system_prompt_diff, derive_context,
 };
 use serde_json::json;
@@ -10,7 +12,7 @@ fn make_entry(
     id: u64,
     conv: ConversationId,
     kind: &str,
-    model: Option<Vec<serde_json::Value>>,
+    model: Option<Vec<ModelMessage>>,
     head: Option<u64>,
     edits: Vec<ContextEdit>,
 ) -> Option<EntryRecord> {
@@ -29,11 +31,14 @@ fn make_entry(
     })
 }
 
+fn json_obj(val: serde_json::Value) -> Option<JsonObject> {
+    serde_json::from_value(val).ok()
+}
+
 fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
     let conv = ConversationId::new(1)?;
     let target_kept = EntryId::new(2)?;
-    let user_msg =
-        |text: &str| json!({ "role": "user", "content": [{ "type": "text", "text": text }] });
+    let user_msg = ModelMessage::user_text;
     Some(vec![
         make_entry(
             1,
@@ -63,7 +68,7 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             4,
             conv,
             ENTRY_SYSTEM,
-            Some(vec![json!({ "role": "system", "content": "baseline sys" })]),
+            Some(vec![ModelMessage::system_text("baseline sys")]),
             None,
             Vec::new(),
         )?,
@@ -71,11 +76,11 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             5,
             conv,
             ENTRY_ASSISTANT,
-            Some(vec![json!({
-                "role": "assistant",
-                "model": "test-model",
-                "stopReason": "aborted",
-                "content": [{ "type": "text", "text": "partial aborted" }]
+            Some(vec![ModelMessage::Assistant(AssistantMessage {
+                model: "test-model".to_owned(),
+                stop_reason: AssistantStopReason::Aborted,
+                content: vec![AssistantContentBlock::text("partial aborted")],
+                ..AssistantMessage::default()
             })]),
             None,
             Vec::new(),
@@ -84,14 +89,22 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             6,
             conv,
             ENTRY_ASSISTANT,
-            Some(vec![json!({
-                "role": "assistant",
-                "model": "test-model",
-                "stopReason": "toolUse",
-                "content": [
-                    { "type": "toolCall", "id": "call-a", "name": "read", "arguments": { "path": "a.rs" } },
-                    { "type": "toolCall", "id": "call-b", "name": "grep", "arguments": { "q": "foo" } }
-                ]
+            Some(vec![ModelMessage::Assistant(AssistantMessage {
+                model: "test-model".to_owned(),
+                stop_reason: AssistantStopReason::ToolUse,
+                content: vec![
+                    AssistantContentBlock::tool_call(
+                        "call-a",
+                        "read",
+                        json_obj(json!({ "path": "a.rs" }))?,
+                    ),
+                    AssistantContentBlock::tool_call(
+                        "call-b",
+                        "grep",
+                        json_obj(json!({ "q": "foo" }))?,
+                    ),
+                ],
+                ..AssistantMessage::default()
             })]),
             None,
             Vec::new(),
@@ -100,13 +113,9 @@ fn build_context_snapshot_entries() -> Option<Vec<EntryRecord>> {
             7,
             conv,
             ENTRY_TOOL_RESULT,
-            Some(vec![json!({
-                "role": "toolResult",
-                "toolCallId": "call-b",
-                "toolName": "grep",
-                "content": [{ "type": "text", "text": "hit" }],
-                "isError": false
-            })]),
+            Some(vec![ModelMessage::tool_result_text(
+                "call-b", "grep", "hit", false,
+            )]),
             None,
             Vec::new(),
         )?,
