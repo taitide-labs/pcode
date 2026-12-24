@@ -25,7 +25,6 @@ permissions: {}
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
-  CARGO_TERM_QUIET: "false"
 
 concurrency:
   group: cache-warmup-main
@@ -63,7 +62,11 @@ jobs:
           cache: ci-checks
       - name: Precompile Clippy targets
         if: ${{ github.event_name != 'schedule' || steps.cargo-cache.outputs.cache-hit != 'true' }}
+        env:
+          CARGO_TERM_QUIET: "false"
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Precompile test binaries
         if: ${{ github.event_name != 'schedule' || steps.cargo-cache.outputs.cache-hit != 'true' }}
+        env:
+          CARGO_TERM_QUIET: "false"
         run: cargo nextest run --workspace --locked --no-run
