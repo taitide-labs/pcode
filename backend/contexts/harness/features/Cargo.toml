@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "integration"
+path = "tests/integration/root.rs"
+
 [dependencies]
 jsonschema.workspace = true
 pcode-contracts-core.workspace = true

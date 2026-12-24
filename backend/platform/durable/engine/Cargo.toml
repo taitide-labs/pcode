@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "integration"
+path = "tests/integration/root.rs"
+
 [dependencies]
 arc-swap = "1.9.5"
 pcode-backend-core.workspace = true

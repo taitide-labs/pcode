@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "integration"
+path = "tests/integration/root.rs"
+
 [dependencies]
 pcode-delta.workspace = true
 pcode-durable-core.workspace = true
