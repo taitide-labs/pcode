@@ -46,17 +46,6 @@ fn mint_provider_session_id(now_ms: u64, conversation_id: ConversationId) -> Str
     format!("{ts_hi:08x}-{ts_lo:04x}-{ver:04x}-{var:04x}-{node:012x}")
 }
 
-pub(crate) fn model_usage_is_non_empty(usage: ModelUsage) -> bool {
-    usage.input_tokens > 0
-        || usage.output_tokens > 0
-        || usage.cache_read_tokens > 0
-        || usage.cache_write_tokens > 0
-        || usage.total_tokens > 0
-        || usage.cache_write_1h_tokens.unwrap_or(0) > 0
-        || usage.reasoning_tokens.unwrap_or(0) > 0
-        || !usage.cost.total.is_zero()
-}
-
 pub(crate) fn convert_partial_stream_in_tx(
     w: &mut WriteTx<'_>,
     conversation_id: ConversationId,
@@ -79,7 +68,7 @@ pub(crate) fn convert_partial_stream_in_tx(
     } else {
         format!("{}/{}", assistant.provider, assistant.model)
     };
-    if !model_key.is_empty() && model_usage_is_non_empty(usage) {
+    if !model_key.is_empty() && !usage.is_empty() {
         record_model_usage_in_tx(w, conversation_id, &model_key, usage)?;
     }
     let msg = ModelMessage::assistant(assistant);

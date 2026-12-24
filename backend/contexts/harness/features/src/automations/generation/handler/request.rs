@@ -15,8 +15,9 @@ use std::sync::Arc;
 use crate::commands::spawn_compaction_in_tx;
 use crate::shared::doc_ops::{conv_doc_addr, mutate_doc_in_tx, read_doc_typed};
 use crate::shared::model_types::{
-    DeferredHandle, DeferredPollOutcome, ModelCallOptions, ModelProviderError, ModelRef,
-    ModelRequest, ModelResponse, ResolvedAgent, ToolContextOptions,
+    DeferredHandle, DeferredPollOutcome, ModelCallOptions, ModelProviderError,
+    ModelProviderErrorKind, ModelRef, ModelRequest, ModelResponse, ResolvedAgent,
+    ToolContextOptions,
 };
 
 use super::GenerationTaskHandler;
@@ -130,16 +131,11 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "non_exhaustive ModelProviderError variants fall back to ModelError"
-        )]
-        match err {
-            ModelProviderError::Cancelled if runtime.is_cancelled() => {
+        match err.kind() {
+            ModelProviderErrorKind::Cancelled if runtime.is_cancelled() => {
                 Err(SessionError::InvocationEnded)
             }
-            ModelProviderError::ProviderNotFound { .. }
-            | ModelProviderError::ModelNotFound { .. } => {
+            ModelProviderErrorKind::MissingModel => {
                 self.fail_run(
                     task,
                     runtime,
@@ -148,7 +144,8 @@ impl GenerationTaskHandler {
                 )
                 .await
             }
-            ModelProviderError::ContextOverflow { detail } if compacted.is_none() => {
+            ModelProviderErrorKind::ContextOverflow if compacted.is_none() => {
+                let detail = err.detail().map_or_else(|| err.to_string(), str::to_owned);
                 runtime
                     .commit(CommitOptions::default(), move |w, _cur| {
                         mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
@@ -179,16 +176,14 @@ impl GenerationTaskHandler {
                     })
                     .await
             }
-            ModelProviderError::Retryable { detail }
-                if attempt < self.settings.retry.max_retries =>
-            {
+            ModelProviderErrorKind::Retryable if attempt < self.settings.retry.max_retries => {
                 let delay = self.settings.retry.delay_ms(attempt);
                 let until = runtime.now_ms().saturating_add(delay);
                 let cp = GenerationCheckpoint::Retry {
                     attempt: attempt.saturating_add(1),
                     compacted,
                     until,
-                    error: detail,
+                    error: err.detail().map_or_else(|| err.to_string(), str::to_owned),
                 }
                 .to_json()?;
                 runtime
@@ -205,12 +200,15 @@ impl GenerationTaskHandler {
                     })
                     .await
             }
-            other => {
+            ModelProviderErrorKind::Cancelled
+            | ModelProviderErrorKind::ContextOverflow
+            | ModelProviderErrorKind::Retryable
+            | ModelProviderErrorKind::Fatal => {
                 self.fail_run(
                     task,
                     runtime,
                     RunFailureReason::ModelError,
-                    Some(other.to_string()),
+                    Some(err.to_string()),
                 )
                 .await
             }

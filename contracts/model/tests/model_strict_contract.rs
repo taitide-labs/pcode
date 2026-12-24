@@ -1,6 +1,7 @@
 use pcode_model::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelCost, ModelMessage,
-    ModelRef, ModelRefError, ModelUsage, PICO_PER_USD, PicoUsd,
+    ModelProviderError, ModelProviderErrorKind, ModelRef, ModelRefError, ModelUsage, PICO_PER_USD,
+    PicoUsd,
 };
 use serde_json::json;
 
@@ -134,7 +135,78 @@ fn pico_usd_from_usd_f64_rejects_nan_infinity_negative_and_overflow() {
             "from_usd_f64 must reject {value}"
         );
     }
-    assert_eq!(PicoUsd::from_usd_f64(0.0), Some(PicoUsd::ZERO));
+    assert_eq!(
+        PicoUsd::from_usd_f64(0.0),
+        Some(PicoUsd::ZERO),
+        "0.0 USD must map to ZERO"
+    );
+}
+
+#[test]
+fn model_provider_error_kind_and_detail_cover_all_variants() {
+    let cases = [
+        (
+            ModelProviderError::Cancelled,
+            ModelProviderErrorKind::Cancelled,
+            None,
+        ),
+        (
+            ModelProviderError::ProviderNotFound {
+                provider: "openai".to_owned(),
+            },
+            ModelProviderErrorKind::MissingModel,
+            None,
+        ),
+        (
+            ModelProviderError::ModelNotFound {
+                provider: "openai".to_owned(),
+                model_id: "gpt-x".to_owned(),
+            },
+            ModelProviderErrorKind::MissingModel,
+            None,
+        ),
+        (
+            ModelProviderError::context_overflow("too long"),
+            ModelProviderErrorKind::ContextOverflow,
+            Some("too long"),
+        ),
+        (
+            ModelProviderError::retryable("429"),
+            ModelProviderErrorKind::Retryable,
+            Some("429"),
+        ),
+        (
+            ModelProviderError::fatal("bad key"),
+            ModelProviderErrorKind::Fatal,
+            Some("bad key"),
+        ),
+        (
+            ModelProviderError::unsupported("no stream"),
+            ModelProviderErrorKind::Fatal,
+            Some("no stream"),
+        ),
+        (
+            ModelProviderError::LockPoisoned {
+                detail: "poisoned".to_owned(),
+            },
+            ModelProviderErrorKind::Fatal,
+            Some("poisoned"),
+        ),
+        (
+            ModelProviderError::InvalidModelRef(ModelRefError::EmptyProvider),
+            ModelProviderErrorKind::Fatal,
+            None,
+        ),
+    ];
+
+    for (err, expected_kind, expected_detail) in cases {
+        assert_eq!(
+            err.kind(),
+            expected_kind,
+            "unexpected ModelProviderErrorKind for {err}"
+        );
+        assert_eq!(err.detail(), expected_detail, "unexpected detail for {err}");
+    }
 }
 
 #[test]

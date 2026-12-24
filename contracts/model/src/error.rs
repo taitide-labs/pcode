@@ -62,7 +62,59 @@ pub enum ModelProviderError {
     InvalidModelRef(#[from] ModelRefError),
 }
 
+/// Exhaustive scheduling disposition derived from [`ModelProviderError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed five-way scheduling disposition for model provider errors"
+)]
+pub enum ModelProviderErrorKind {
+    /// Request was cancelled by the caller's cancel token.
+    Cancelled,
+    /// Target provider or model identifier could not be resolved.
+    MissingModel,
+    /// Prompt exceeded the model's context window and may be recovered via compaction.
+    ContextOverflow,
+    /// Transient failure eligible for backoff retry.
+    Retryable,
+    /// Non-retryable failure that should fail the run immediately.
+    Fatal,
+}
+
 impl ModelProviderError {
+    /// Classifies this error into its exhaustive scheduling disposition.
+    #[must_use]
+    pub const fn kind(&self) -> ModelProviderErrorKind {
+        match self {
+            Self::Cancelled => ModelProviderErrorKind::Cancelled,
+            Self::ProviderNotFound { .. } | Self::ModelNotFound { .. } => {
+                ModelProviderErrorKind::MissingModel
+            }
+            Self::ContextOverflow { .. } => ModelProviderErrorKind::ContextOverflow,
+            Self::Retryable { .. } => ModelProviderErrorKind::Retryable,
+            Self::Fatal { .. }
+            | Self::Unsupported { .. }
+            | Self::LockPoisoned { .. }
+            | Self::InvalidModelRef(_) => ModelProviderErrorKind::Fatal,
+        }
+    }
+
+    /// Returns the raw diagnostic detail carried by detail-bearing variants, or `None` otherwise.
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Retryable { detail }
+            | Self::ContextOverflow { detail }
+            | Self::Fatal { detail }
+            | Self::Unsupported { detail }
+            | Self::LockPoisoned { detail } => Some(detail.as_str()),
+            Self::Cancelled
+            | Self::ProviderNotFound { .. }
+            | Self::ModelNotFound { .. }
+            | Self::InvalidModelRef(_) => None,
+        }
+    }
+
     /// Creates a [`Self::Retryable`] error with diagnostic detail.
     pub fn retryable(detail: impl Into<String>) -> Self {
         Self::Retryable {

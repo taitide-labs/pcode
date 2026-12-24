@@ -9,7 +9,7 @@ mod kani_proofs;
 mod provider;
 mod router;
 
-pub use error::{ModelProviderError, ModelRefError};
+pub use error::{ModelProviderError, ModelProviderErrorKind, ModelRefError};
 pub use pcode_contracts_core::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, BoxFuture, CancelToken,
     DeferredHandle, ImageBlock, MessageRole, ModelCost, ModelMessage, ModelToolDeclaration,
