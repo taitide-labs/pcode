@@ -33,7 +33,7 @@ use serde_json::json;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 async fn read_agent_state(harness: &Harness, cid: ConversationId) -> AgentState {
     let addr = DocumentAddress::try_new(DOC_AGENT, DocumentScopeKey::Conversation(cid), None)
@@ -50,7 +50,7 @@ async fn read_agent_state(harness: &Harness, cid: ConversationId) -> AgentState 
 struct WriteOpsTask {
     root_cid: ConversationId,
     fork_at: EntryId,
-    receipt_slot: Arc<Mutex<Option<ExtensionCommitReceipt>>>,
+    receipt_tx: Arc<Mutex<Option<oneshot::Sender<ExtensionCommitReceipt>>>>,
     neg_rejected: Arc<AtomicBool>,
 }
 
@@ -80,7 +80,7 @@ impl ExtensionTaskHandler for WriteOpsTask {
     ) -> BoxFuture<'a, Result<ExtensionTaskStep, ExtensionError>> {
         let root_cid = self.root_cid;
         let fork_at = self.fork_at;
-        let receipt_slot = Arc::clone(&self.receipt_slot);
+        let receipt_tx = Arc::clone(&self.receipt_tx);
         let neg_rejected = Arc::clone(&self.neg_rejected);
         Box::pin(async move {
             let mut bad_batch: ExtensionCommitBatch = serde_json::from_value(json!({
@@ -190,9 +190,10 @@ impl ExtensionTaskHandler for WriteOpsTask {
                     }),
                 )
                 .await?;
-            if let Ok(mut slot) = receipt_slot.lock() {
-                *slot = Some(receipt);
-            }
+            if let Ok(mut tx_slot) = receipt_tx.lock()
+                && let Some(tx) = tx_slot.take()
+                && tx.send(receipt).is_err()
+            {}
             Ok(ExtensionTaskStep::Terminal {
                 outcome: TaskOutcome::Completed {
                     result: json!({ "ok": true }),
@@ -252,7 +253,7 @@ impl ExtensionTaskHandler for WriteOpsAbortTask {
 struct WriteOpsExt {
     root_cid: ConversationId,
     fork_at: EntryId,
-    receipt_slot: Arc<Mutex<Option<ExtensionCommitReceipt>>>,
+    receipt_tx: Arc<Mutex<Option<oneshot::Sender<ExtensionCommitReceipt>>>>,
     neg_rejected: Arc<AtomicBool>,
     abort_target: ConversationId,
 }
@@ -270,7 +271,7 @@ impl ExtensionBundle for WriteOpsExt {
             Arc::new(WriteOpsTask {
                 root_cid: self.root_cid,
                 fork_at: self.fork_at,
-                receipt_slot: Arc::clone(&self.receipt_slot),
+                receipt_tx: Arc::clone(&self.receipt_tx),
                 neg_rejected: Arc::clone(&self.neg_rejected),
             }),
             Arc::new(WriteOpsAbortTask {
@@ -333,13 +334,14 @@ async fn extension_write_ops_complete_and_reject_invalid_local_conv_ref() {
         .create_conversation(ConversationOwnership::Ownerless, None)
         .await
         .expect("create busy conv");
-    let receipt_slot = Arc::new(Mutex::new(None));
+    let (receipt_tx, receipt_rx) = oneshot::channel();
+    let receipt_tx = Arc::new(Mutex::new(Some(receipt_tx)));
     let neg_rejected = Arc::new(AtomicBool::new(false));
     harness
         .register_extension(Arc::new(WriteOpsExt {
             root_cid,
             fork_at,
-            receipt_slot: Arc::clone(&receipt_slot),
+            receipt_tx: Arc::clone(&receipt_tx),
             neg_rejected: Arc::clone(&neg_rejected),
             abort_target: busy_cid,
         }))
@@ -399,10 +401,9 @@ async fn extension_write_ops_complete_and_reject_invalid_local_conv_ref() {
         "rejected batch must not leave partial UpsertCustomDoc writes"
     );
 
-    let receipt = receipt_slot
-        .lock()
-        .expect("lock receipt")
-        .clone()
+    let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), receipt_rx)
+        .await
+        .expect("receipt channel must resolve promptly")
         .expect("receipt recorded");
     assert_eq!(
         receipt.created_conversations.len(),
