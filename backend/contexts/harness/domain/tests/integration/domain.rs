@@ -695,3 +695,22 @@ fn entry_draft_encode_decode_roundtrips_heads_edits_and_detects_queued_reset() {
         "anchored non-self head write must not be treated as a reset"
     );
 }
+
+#[test]
+fn live_generation_message_equality_ignores_transient_stream_state() {
+    let mut streamed = LiveGenerationMessage::new("messages", "anthropic", "claude", None);
+    streamed.apply_stream_event(&ModelStreamEvent::TextDelta {
+        content_index: 0,
+        delta: "hello".to_owned(),
+    });
+    streamed.apply_stream_event(&ModelStreamEvent::TextEnd { content_index: 0 });
+
+    let roundtripped: LiveGenerationMessage = serde_json::from_value(
+        serde_json::to_value(&streamed).expect("serialize LiveGenerationMessage"),
+    )
+    .expect("deserialize LiveGenerationMessage");
+    assert_eq!(
+        streamed, roundtripped,
+        "LiveGenerationMessage equality must ignore transient stream accumulator state"
+    );
+}

@@ -2,89 +2,17 @@ use pcode_contracts_core::AbortScope;
 use pcode_durable_engine::{
     AbortReason, CommitOptions, ConversationId, ConversationRecord, SessionError, StorageWrite,
     SubmissionStatus, TaskId, TaskRecord, TaskScheduler, TaskStatus, WatchEnd, WriteTx,
-    ordinary_conversation_live_tasks,
+    ordinary_conversation_live_tasks, reached_conversations,
 };
 use pcode_harness_domain::{
     DOC_INBOX, HarnessError, InboxState, UnansweredReason, inbox_doc_spec, withdraw_on_abort,
 };
 use pcode_harness_public::{ConversationAbortResult, InboxItem, WithdrawnInput};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 
 use crate::shared::doc_ops::{
     load_candidate_submissions, read_candidate_doc_typed, settle_submission, write_doc_diff,
 };
-
-fn collect_reached_conversations(
-    root_conversation: ConversationId,
-    scope: AbortScope,
-    all_tasks: &[TaskRecord],
-    all_convs: &[ConversationRecord],
-) -> BTreeSet<ConversationId> {
-    let include_background = matches!(scope, AbortScope::IncludeBackground);
-    let mut top_tasks_by_conv: BTreeMap<ConversationId, Vec<&TaskRecord>> = BTreeMap::new();
-    let mut children_by_task: BTreeMap<TaskId, Vec<&TaskRecord>> = BTreeMap::new();
-    let mut convs_by_owner_task: BTreeMap<TaskId, Vec<ConversationId>> = BTreeMap::new();
-
-    for task in all_tasks {
-        match task.owner_task_id {
-            Some(owner) => children_by_task.entry(owner).or_default().push(task),
-            None => top_tasks_by_conv
-                .entry(task.conversation_id)
-                .or_default()
-                .push(task),
-        }
-    }
-    for conv in all_convs {
-        if let Some(ref owner) = conv.owner {
-            convs_by_owner_task
-                .entry(owner.task_id)
-                .or_default()
-                .push(conv.id);
-        }
-    }
-
-    let mut reached_convs = BTreeSet::new();
-    let mut conv_queue = VecDeque::new();
-    let mut visited_tasks = BTreeSet::new();
-    let mut task_queue = VecDeque::new();
-
-    reached_convs.insert(root_conversation);
-    conv_queue.push_back(root_conversation);
-
-    while let Some(cid) = conv_queue.pop_front() {
-        if let Some(top_tasks) = top_tasks_by_conv.get(&cid) {
-            for task in top_tasks {
-                if !include_background && task.background {
-                    continue;
-                }
-                if task.status() != TaskStatus::Terminal && visited_tasks.insert(task.id) {
-                    task_queue.push_back(task.id);
-                }
-            }
-        }
-        while let Some(tid) = task_queue.pop_front() {
-            if let Some(children) = children_by_task.get(&tid) {
-                for child in children {
-                    if !child.background
-                        && child.status() != TaskStatus::Terminal
-                        && visited_tasks.insert(child.id)
-                    {
-                        task_queue.push_back(child.id);
-                    }
-                }
-            }
-            if let Some(owned_convs) = convs_by_owner_task.get(&tid) {
-                for &owned_cid in owned_convs {
-                    if reached_convs.insert(owned_cid) {
-                        conv_queue.push_back(owned_cid);
-                    }
-                }
-            }
-        }
-    }
-
-    reached_convs
-}
 
 fn withdraw_conversation_inbox_in_tx(
     w: &mut WriteTx<'_>,
@@ -143,8 +71,12 @@ pub async fn abort_conversation(
                     &all_tasks,
                     &all_convs,
                 );
-                let reached_convs =
-                    collect_reached_conversations(conversation_id, scope, &all_tasks, &all_convs);
+                let reached_convs = reached_conversations(
+                    conversation_id,
+                    include_background,
+                    &all_tasks,
+                    &all_convs,
+                );
 
                 let mut withdrawn = Vec::new();
                 for cid in reached_convs {

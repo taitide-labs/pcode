@@ -9,7 +9,12 @@ build_timeout_multiplier = 3.0
 exclude_re = [
   "<impl .*Debug for .*>::fmt",
   "<impl .*Display for .*>::fmt",
+  "<impl .*Visitor<.*> for .*>::expecting",
   "kani_proofs::",
+  # Skip unviable replacement templates for type aliases and custom types without standard constructors;
+  # logic mutations inside these functions remain active.
+  "with (?:Ok\\()?BoxFuture::(new|from|from_iter)\\(",
+  "with (?:Ok\\()?Page::(new|from|from_iter)\\(",
 ]
 exclude_globs = [
   "**/kani_proofs.rs",
@@ -17,4 +22,7 @@ exclude_globs = [
   "e2e/**",
   "**/tests/**",
   "**/tests.rs",
+  # Test-only doubles currently residing under src/; excluded until moved to test-support crates.
+  "backend/platform/durable/sqlite/src/fault.rs",
+  "backend/contexts/harness/adapters/src/fakes.rs",
 ]

@@ -14,8 +14,8 @@ use crate::automations::tool_call::{CompiledJsonSchema, ToolArgumentError};
 
 pub use pcode_model::{
     DeferredHandle, DeferredPollOutcome, ModelCallOptions, ModelCost, ModelInfo,
-    ModelProviderError, ModelRef, ModelRequest, ModelResponse, ModelStreamEvent, ModelStreamSink,
-    ModelToolDeclaration, ModelUsage, PayloadTransformFn,
+    ModelProviderError, ModelProviderErrorKind, ModelRef, ModelRequest, ModelResponse,
+    ModelStreamEvent, ModelStreamSink, ModelToolDeclaration, ModelUsage, PayloadTransformFn,
 };
 
 pub type ReportSinkFn = Arc<dyn Fn(HarnessReport) + Send + Sync>;

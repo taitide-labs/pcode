@@ -30,19 +30,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  mutants:
-    name: Mutants (${{ matrix.shard }}/10)
+  mutants-warmup:
+    name: Mutants Warmup
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'mutants' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_TERM_COLOR: always
       NEXTEST_PROFILE: mutants
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold --cap-lints=allow"
     permissions:
       contents: read
     steps:
@@ -53,6 +51,69 @@ jobs:
         id: rustup
         background: true
         run: rustup -q install --profile minimal
+      - name: Install mold linker
+        background: true
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: false
+          cache_save: false
+      - name: Install test runner
+        run: mise install -q --locked cargo-nextest
+      - name: Wait for setup steps
+        wait-all: true
+      - uses: $/.github/actions/cargo-cache
+        with:
+          cache: mutants
+          save: "true"
+      - name: Precompile mutation dependencies
+        env:
+          INPUT_PACKAGE: ${{ inputs.mutants_package }}
+        run: |
+          set -euo pipefail
+          pkg_args=()
+          if [ -n "$INPUT_PACKAGE" ]; then
+            pkg_args=(-p "$INPUT_PACKAGE")
+          else
+            while IFS= read -r pkg; do
+              pkg_args+=(-p "$pkg")
+            done < <(
+              cargo metadata --no-deps --format-version 1 \
+                | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/platform/durable/(core|engine|sqlite)/|backend/contexts/harness/(domain|features|adapters)/)")) | .name' \
+                | sort
+            )
+          fi
+          cargo nextest run --no-run --locked "${pkg_args[@]}"
+
+  mutants:
+    name: Mutants (${{ matrix.shard }}/10)
+    needs: mutants-warmup
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'mutants' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    env:
+      CARGO_INCREMENTAL: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: mutants
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold --cap-lints=allow"
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        id: rustup
+        background: true
+        run: rustup -q install --profile minimal
+      - name: Install mold linker
+        background: true
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: false
@@ -74,7 +135,7 @@ jobs:
         wait-all: true
       - uses: $/.github/actions/cargo-cache
         with:
-          cache: ci-checks
+          cache: mutants
           save: "false"
       - name: Run mutation tests
         env:
@@ -98,6 +159,7 @@ jobs:
           set +e
           cargo mutants \
             "${pkg_args[@]}" \
+            --cap-lints=false \
             --in-place \
             --sharding round-robin \
             --build-timeout 180 \

@@ -11,7 +11,6 @@ ignores:
   - "**/tests/*.rs"
   - "**/tests/**/*.rs"
   - "**/benches/**/*.rs"
-  - "apps/app/src/tests.rs"
 message: "严禁在业务源码内联编写测试代码：契约与验收测试统一放入 crate 根 tests/ 目录（与 src/ 同级）"
 rule:
   any:

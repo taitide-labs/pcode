@@ -110,13 +110,18 @@ pub struct ModelCost {
 }
 
 impl ModelCost {
-    const fn is_default_zero(&self) -> bool {
+    /// Returns `true` when every cost component is zero (ignoring `total_from_provider`).
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
         self.input.is_zero()
             && self.output.is_zero()
             && self.cache_read.is_zero()
             && self.cache_write.is_zero()
             && self.total.is_zero()
-            && !self.total_from_provider
+    }
+
+    const fn is_default_zero(&self) -> bool {
+        self.is_zero() && !self.total_from_provider
     }
 }
 
@@ -167,6 +172,29 @@ pub struct ModelUsage {
     /// Fixed-point cost breakdown.
     #[serde(default)]
     pub cost: ModelCost,
+}
+
+impl ModelUsage {
+    /// Returns `true` when all token counters and cost components are zero.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        let cache_1h_zero = match self.cache_write_1h_tokens {
+            Some(v) => v == 0,
+            None => true,
+        };
+        let reasoning_zero = match self.reasoning_tokens {
+            Some(v) => v == 0,
+            None => true,
+        };
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_write_tokens == 0
+            && self.total_tokens == 0
+            && cache_1h_zero
+            && reasoning_zero
+            && self.cost.is_zero()
+    }
 }
 
 impl AddAssign for ModelUsage {

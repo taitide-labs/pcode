@@ -1,7 +1,6 @@
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
-
-use crate::App;
+use pcode::App;
 
 #[test]
 fn renders_app_root() -> Result<(), String> {

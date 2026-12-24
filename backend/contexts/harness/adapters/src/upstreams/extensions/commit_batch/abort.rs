@@ -1,9 +1,9 @@
 use pcode_contracts_core::AbortScope;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    AbortReason, ConversationId, ConversationRecord, EntryId, SessionError, SubmissionId,
-    SubmissionNotify, SubmissionRecord, SubmissionStatus, TaskId, TaskRecord, TaskStatus, WriteTx,
-    ordinary_conversation_live_tasks,
+    AbortReason, ConversationId, EntryId, SessionError, SubmissionId, SubmissionNotify,
+    SubmissionRecord, SubmissionStatus, TaskStatus, WriteTx, ordinary_conversation_live_tasks,
+    reached_conversations,
 };
 use pcode_harness_domain::{
     DOC_INBOX, InboxState, UnansweredReason, inbox_doc_spec, submission_settled_signal_spec,
@@ -12,112 +12,7 @@ use pcode_harness_domain::{
 use pcode_harness_features::doc_ops::{mutate_doc_in_tx, read_candidate_doc_typed};
 use pcode_harness_public::InboxItem;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-fn collect_reached_conversations(
-    root_conversation: ConversationId,
-    scope: AbortScope,
-    all_tasks: &[TaskRecord],
-    all_convs: &[ConversationRecord],
-) -> BTreeSet<ConversationId> {
-    let include_background = matches!(scope, AbortScope::IncludeBackground);
-    let mut top_tasks_by_conv: BTreeMap<ConversationId, Vec<&TaskRecord>> = BTreeMap::new();
-    let mut children_by_task: BTreeMap<TaskId, Vec<&TaskRecord>> = BTreeMap::new();
-    let mut convs_by_owner_task: BTreeMap<TaskId, Vec<ConversationId>> = BTreeMap::new();
-
-    for task in all_tasks {
-        match task.owner_task_id {
-            Some(owner) => children_by_task.entry(owner).or_default().push(task),
-            None => top_tasks_by_conv
-                .entry(task.conversation_id)
-                .or_default()
-                .push(task),
-        }
-    }
-    for conv in all_convs {
-        if let Some(ref owner) = conv.owner {
-            convs_by_owner_task
-                .entry(owner.task_id)
-                .or_default()
-                .push(conv.id);
-        }
-    }
-
-    let mut reached_convs = BTreeSet::new();
-    let mut conv_queue = VecDeque::new();
-    let mut visited_tasks = BTreeSet::new();
-    let mut task_queue = VecDeque::new();
-
-    reached_convs.insert(root_conversation);
-    conv_queue.push_back(root_conversation);
-
-    while let Some(cid) = conv_queue.pop_front() {
-        enqueue_top_tasks(
-            top_tasks_by_conv.get(&cid),
-            include_background,
-            &mut visited_tasks,
-            &mut task_queue,
-        );
-        drain_task_frontier(
-            &children_by_task,
-            &convs_by_owner_task,
-            &mut visited_tasks,
-            &mut task_queue,
-            &mut reached_convs,
-            &mut conv_queue,
-        );
-    }
-
-    reached_convs
-}
-
-fn enqueue_top_tasks(
-    top_tasks: Option<&Vec<&TaskRecord>>,
-    include_background: bool,
-    visited_tasks: &mut BTreeSet<TaskId>,
-    task_queue: &mut VecDeque<TaskId>,
-) {
-    let Some(tasks) = top_tasks else {
-        return;
-    };
-    for task in tasks {
-        if !include_background && task.background {
-            continue;
-        }
-        if task.status() != TaskStatus::Terminal && visited_tasks.insert(task.id) {
-            task_queue.push_back(task.id);
-        }
-    }
-}
-
-fn drain_task_frontier(
-    children_by_task: &BTreeMap<TaskId, Vec<&TaskRecord>>,
-    convs_by_owner_task: &BTreeMap<TaskId, Vec<ConversationId>>,
-    visited_tasks: &mut BTreeSet<TaskId>,
-    task_queue: &mut VecDeque<TaskId>,
-    reached_convs: &mut BTreeSet<ConversationId>,
-    conv_queue: &mut VecDeque<ConversationId>,
-) {
-    while let Some(tid) = task_queue.pop_front() {
-        if let Some(children) = children_by_task.get(&tid) {
-            for child in children {
-                if !child.background
-                    && child.status() != TaskStatus::Terminal
-                    && visited_tasks.insert(child.id)
-                {
-                    task_queue.push_back(child.id);
-                }
-            }
-        }
-        if let Some(owned_convs) = convs_by_owner_task.get(&tid) {
-            for &owned_cid in owned_convs {
-                if reached_convs.insert(owned_cid) {
-                    conv_queue.push_back(owned_cid);
-                }
-            }
-        }
-    }
-}
+use std::collections::BTreeMap;
 
 fn load_candidate_submissions(
     w: &WriteTx<'_>,
@@ -214,7 +109,7 @@ pub(super) fn abort_conversation_in_tx(
         &all_convs,
     );
     let reached_convs =
-        collect_reached_conversations(conversation_id, scope, &all_tasks, &all_convs);
+        reached_conversations(conversation_id, include_background, &all_tasks, &all_convs);
 
     for cid in reached_convs {
         withdraw_conversation_inbox_in_tx(w, cid, now_ms)?;

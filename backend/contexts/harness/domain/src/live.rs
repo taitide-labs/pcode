@@ -66,7 +66,15 @@ pub(crate) struct StreamAccumulator {
     pub(crate) active_tools: BTreeMap<usize, ActiveToolStream>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl PartialEq for StreamAccumulator {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for StreamAccumulator {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveGenerationMessage {
     #[serde(default)]
@@ -86,20 +94,6 @@ pub struct LiveGenerationMessage {
     #[serde(skip)]
     pub(crate) stream: StreamAccumulator,
 }
-
-impl PartialEq for LiveGenerationMessage {
-    fn eq(&self, other: &Self) -> bool {
-        self.api == other.api
-            && self.provider == other.provider
-            && self.model == other.model
-            && self.blocks == other.blocks
-            && self.thinking_level == other.thinking_level
-            && self.usage == other.usage
-            && self.pending_tool_args == other.pending_tool_args
-    }
-}
-
-impl Eq for LiveGenerationMessage {}
 
 impl LiveGenerationMessage {
     #[must_use]
