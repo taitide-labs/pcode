@@ -1,239 +1,30 @@
-use pcode_contracts_core::{SelectionFilter, ToolExecutionMode};
-use pcode_durable_engine::{
-    CommitOptions, ConversationId, EntryDraft, EntryHead, EntryId, JoinPolicy, NextTaskState,
-    SessionError, SubmissionStatus, TaskCreateOptions, TaskId, TaskOutcome, TaskOwnership,
-    TaskRecord, TaskRuntime, WriteTx,
-};
-use pcode_extension::{ToolControl, YieldHookDecision};
-use pcode_harness_domain::{
-    AssistantMessage, BoundaryKind, DOC_AGENT, DOC_LIVE, ENTRY_ASSISTANT, ENTRY_RESET,
-    GenerationCheckpoint, InboxState, LiveState, ModelMessage, RunStage, RunState, TASK_TOOL,
-    ToolCallBlock, ToolCheckpoint, ToolSlot, ToolSlotStatus, ToolTaskInput, ToolTaskResult,
-    agent_doc_spec, live_doc_spec,
-};
-use pcode_harness_public::{AgentState, HarnessSettings, RunFailureReason};
+mod controls;
+mod turn_limit;
 
-use crate::commands::{BoundaryParams, apply_boundary_in_tx};
-use crate::shared::cleanup::{
-    ConcludeRunMode, ConcludeRunParams, ConcludedRun, conclude_active_run_in_tx,
-    settle_run_inputs_in_tx, start_successor_if_needed,
+use pcode_durable_engine::{
+    CommitOptions, EntryDraft, EntryId, JoinPolicy, NextTaskState, SessionError, TaskId,
+    TaskRecord, TaskRuntime,
 };
+use pcode_harness_domain::{
+    DOC_AGENT, DOC_LIVE, ENTRY_ASSISTANT, GenerationCheckpoint, LiveState, ModelMessage,
+    ToolCallBlock, ToolSlot, ToolSlotStatus, live_doc_spec,
+};
+use pcode_harness_public::AgentState;
+
 use crate::shared::doc_ops::{
-    append_user_input_entry, encode_model_message, merge_active_head, mutate_doc_in_tx,
-    read_candidate_doc_typed, read_candidate_live_and_inbox, read_doc_typed,
-    record_model_usage_in_tx, spawn_generation_task, write_doc_diff,
+    merge_active_head, mutate_doc_in_tx, read_candidate_doc_typed, read_candidate_live_and_inbox,
+    read_doc_typed, record_model_usage_in_tx, write_doc_diff,
 };
 use crate::shared::model_types::{ModelResponse, ResolvedAgent, ToolContextOptions};
 
 use super::GenerationTaskHandler;
 use super::hooks::{create_hook_child_tasks, has_after_tools_terminate};
-use super::settle::{completed_answer, inbox_allows_continuation};
 
-fn spawn_one_tool_task(
-    w: &mut WriteTx<'_>,
-    cid: ConversationId,
-    parent_tid: TaskId,
-    asst_eid: EntryId,
-    call_id: &str,
-    offered: bool,
-) -> Result<TaskId, SessionError> {
-    let input = serde_json::to_value(ToolTaskInput {
-        assistant: asst_eid,
-        call_id: call_id.to_owned(),
-        offered,
-    })
-    .map_err(|err| SessionError::InvalidTaskState {
-        detail: err.to_string(),
-    })?;
-    let cp = ToolCheckpoint::Call.to_json()?;
-    w.create_task(
-        TASK_TOOL,
-        5,
-        input,
-        cp,
-        &TaskCreateOptions {
-            ownership: TaskOwnership::Task(parent_tid),
-            conversation_id: cid,
-            background: false,
-            abandon_on_restart: false,
-        },
-    )
-}
-
-fn add_to_selection_filter(filter: &mut Option<SelectionFilter>, name: &str) {
-    match filter {
-        Some(SelectionFilter::Exact(list)) => {
-            if !list.iter().any(|item| item == name) {
-                list.push(name.to_owned());
-            }
-        }
-        Some(SelectionFilter::Patch { add, remove }) => {
-            remove.retain(|item| item != name);
-            if !add.iter().any(|item| item == name) {
-                add.push(name.to_owned());
-            }
-        }
-        None => {}
-    }
-}
-
-fn apply_round_controls_in_tx(
-    w: &mut WriteTx<'_>,
-    cid: ConversationId,
-    tid: TaskId,
-    add_tools: Vec<String>,
-    handoff_text: Option<String>,
-    active_start: &mut Option<EntryId>,
-) -> Result<AgentState, SessionError> {
-    let mut agent: AgentState = read_candidate_doc_typed(w, cid, DOC_AGENT)?;
-    if !add_tools.is_empty() {
-        for name in add_tools {
-            if !agent.added_tools.contains(&name) {
-                agent.added_tools.push(name.clone());
-            }
-            add_to_selection_filter(&mut agent.tools, &name);
-            add_to_selection_filter(&mut agent.model_tools, &name);
-        }
-        write_doc_diff(w, cid, &agent_doc_spec(), &agent)?;
-    }
-    if let Some(handoff) = handoff_text {
-        let encoded = encode_model_message(&ModelMessage::user_text(handoff))?;
-        let reset_eid = w.append_entry(
-            cid,
-            EntryDraft {
-                kind: ENTRY_RESET.to_owned(),
-                model: Some(vec![encoded]),
-                data: None,
-                head: Some(EntryHead::SelfEntry),
-                edits: Vec::new(),
-                by_task_id: Some(tid),
-            },
-        )?;
-        *active_start = Some(reset_eid);
-    }
-    Ok(agent)
-}
-
-fn round_requires_sequential(
-    settings_mode: ToolExecutionMode,
-    calls: &[ToolCallBlock],
-    offered_tools: &[String],
-    resolved: &ResolvedAgent,
-) -> bool {
-    if settings_mode == ToolExecutionMode::Sequential {
-        return true;
-    }
-    calls.iter().any(|call| {
-        offered_tools.iter().any(|name| name == &call.name)
-            && resolved.tools.get(&call.name).is_some_and(|t| {
-                t.descriptor().execution_mode == Some(ToolExecutionMode::Sequential)
-            })
-    })
-}
-
-fn enter_terminate_finish_in_tx(
-    w: &mut WriteTx<'_>,
-    live: &mut LiveState,
-    tid: TaskId,
-    asst_eid: EntryId,
-    now_ms: u64,
-) -> Result<NextTaskState, SessionError> {
-    let first_entry = live.run.as_ref().and_then(|r| r.first_entry);
-    settle_run_inputs_in_tx(
-        w,
-        live,
-        SubmissionStatus::Done,
-        Some(asst_eid),
-        None,
-        now_ms,
-    )?;
-    live.run = Some(RunState {
-        task_id: tid,
-        inputs: Vec::new(),
-        turns: 0,
-        first_entry: first_entry.or(Some(asst_eid)),
-        stage: RunStage::AfterRun,
-    });
-    live.tools.clear();
-    live.nested_tools.clear();
-    live.generation_message = None;
-    let finish_cp = GenerationCheckpoint::Finish { answer: asst_eid }.to_json()?;
-    Ok(NextTaskState::Running {
-        checkpoint: finish_cp,
-    })
-}
-
-struct PostToolsContext<'a> {
-    cid: ConversationId,
-    tid: TaskId,
-    asst_eid: EntryId,
-    last_before: Option<EntryId>,
-    settings: &'a HarnessSettings,
-    active_start: &'a mut Option<EntryId>,
-    now_ms: u64,
-}
-
-fn apply_post_tools_continuation_in_tx(
-    w: &mut WriteTx<'_>,
-    live: &mut LiveState,
-    inbox: &mut InboxState,
-    ctx: &mut PostToolsContext<'_>,
-) -> Result<(NextTaskState, Option<ConcludedRun>), SessionError> {
-    live.tools.clear();
-    live.nested_tools.clear();
-    let applied = apply_boundary_in_tx(
-        w,
-        inbox,
-        ctx.active_start,
-        &BoundaryParams {
-            conversation_id: ctx.cid,
-            boundary: BoundaryKind::PostTools,
-            settings: ctx.settings,
-            now_ms: ctx.now_ms,
-            by_task_id: Some(ctx.tid),
-        },
-    )?;
-    if applied.placed_reset {
-        let concluded = conclude_active_run_in_tx(
-            w,
-            ConcludeRunParams {
-                conversation_id: ctx.cid,
-                task_id: ctx.tid,
-                require_matching_task_id: false,
-                settings: ctx.settings,
-                active_start: ctx.active_start,
-                now_ms: ctx.now_ms,
-                mode: ConcludeRunMode::Failed {
-                    reason: RunFailureReason::Reset,
-                    detail: None,
-                    last_hint: ctx.last_before.or(Some(ctx.asst_eid)),
-                    set_run_failure: true,
-                    apply_after_failed_run: false,
-                    convert_partial_stream: false,
-                    unstarted_abort_calls: &[],
-                },
-            },
-        )?;
-        *live = read_candidate_doc_typed(w, ctx.cid, DOC_LIVE)?;
-        start_successor_if_needed(
-            w,
-            ctx.cid,
-            live,
-            applied.placed_user_ids,
-            applied.first_entry_id,
-        )?;
-        write_doc_diff(w, ctx.cid, &live_doc_spec(), live)?;
-        return Ok((completed_answer(ctx.asst_eid), concluded));
-    }
-
-    let next_gen = spawn_generation_task(w, ctx.cid)?;
-    if let Some(ref mut run) = live.run {
-        run.task_id = next_gen;
-        run.inputs.extend(applied.placed_user_ids);
-    }
-    write_doc_diff(w, ctx.cid, &live_doc_spec(), live)?;
-    Ok((completed_answer(ctx.asst_eid), None))
-}
+use self::controls::{
+    PostToolsContext, apply_post_tools_continuation_in_tx, apply_round_controls_in_tx,
+    collect_tool_controls, enter_terminate_finish_in_tx, round_requires_sequential,
+    spawn_one_tool_task,
+};
 
 impl GenerationTaskHandler {
     pub(super) async fn start_tool_round(
@@ -263,13 +54,11 @@ impl GenerationTaskHandler {
 
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
-                let encoded =
-                    encode_model_message(&ModelMessage::assistant(response.message.clone()))?;
                 let asst_eid = w.append_entry(
                     cid,
                     EntryDraft {
                         kind: ENTRY_ASSISTANT.to_owned(),
-                        model: Some(vec![encoded]),
+                        model: Some(vec![ModelMessage::assistant(response.message.clone())]),
                         data: None,
                         head: None,
                         edits: Vec::new(),
@@ -503,216 +292,6 @@ impl GenerationTaskHandler {
             .await
     }
 
-    async fn load_assistant_message(
-        &self,
-        cid: ConversationId,
-        asst_eid: EntryId,
-    ) -> Result<AssistantMessage, SessionError> {
-        if let Some(entry) = self.context_cache.get_entry_cached(cid, asst_eid).await?
-            && let Some(messages) = entry.model
-        {
-            for raw in &messages {
-                if let Ok(ModelMessage::Assistant(asst)) = ModelMessage::from_json(raw) {
-                    return Ok(asst);
-                }
-            }
-        }
-        Ok(AssistantMessage::default())
-    }
-
-    async fn handle_turn_limit_yield(
-        &self,
-        task: &TaskRecord,
-        asst_eid: EntryId,
-        turns: u32,
-        add_tools: Vec<String>,
-        handoff_text: Option<String>,
-        runtime: &TaskRuntime,
-    ) -> Result<(), SessionError> {
-        let cid = task.conversation_id;
-        let tid = task.id;
-        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
-        let assistant_msg = self.load_assistant_message(cid, asst_eid).await?;
-        let hook_ctx = self
-            .extensions
-            .tool_context(runtime, ToolContextOptions::default());
-
-        let mut yield_decision: Option<YieldHookDecision> = None;
-        for hook in &resolved.hooks {
-            match hook.on_yield(&assistant_msg, &*hook_ctx).await {
-                Ok(Some(dec)) => {
-                    yield_decision = Some(dec);
-                    break;
-                }
-                Ok(None) => {}
-                Err(err) => self.reporter.emit_extension_error(
-                    Some(cid),
-                    Some(tid),
-                    None,
-                    format!("on_yield hook failed on turn limit: {err}"),
-                ),
-            }
-        }
-
-        let (mut active_start, _) = self.context_cache.head_and_tail(cid).await?;
-        match yield_decision {
-            Some(YieldHookDecision::Tasks { tasks }) => {
-                if self
-                    .park_turn_limit_yield_tasks(
-                        task,
-                        asst_eid,
-                        tasks,
-                        add_tools,
-                        handoff_text,
-                        active_start,
-                        runtime,
-                    )
-                    .await?
-                {
-                    return Ok(());
-                }
-            }
-            Some(YieldHookDecision::Continue { content }) => {
-                if Self::continue_from_turn_limit(
-                    task,
-                    asst_eid,
-                    content,
-                    add_tools,
-                    handoff_text,
-                    active_start,
-                    runtime,
-                )
-                .await?
-                {
-                    return Ok(());
-                }
-            }
-            None | Some(_) => {
-                if !add_tools.is_empty() || handoff_text.is_some() {
-                    runtime
-                        .commit(CommitOptions::default(), move |w, _cur| {
-                            let _agent = apply_round_controls_in_tx(
-                                w,
-                                cid,
-                                tid,
-                                add_tools,
-                                handoff_text,
-                                &mut active_start,
-                            )?;
-                            Ok(None)
-                        })
-                        .await?;
-                }
-            }
-        }
-
-        self.fail_run(
-            task,
-            runtime,
-            RunFailureReason::TurnLimit,
-            Some(format!("{turns} turns")),
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal turn-limit helper forwarding phase parameters"
-    )]
-    async fn park_turn_limit_yield_tasks(
-        &self,
-        task: &TaskRecord,
-        asst_eid: EntryId,
-        tasks: Vec<pcode_extension::HookTaskRequest>,
-        add_tools: Vec<String>,
-        handoff_text: Option<String>,
-        mut active_start: Option<EntryId>,
-        runtime: &TaskRuntime,
-    ) -> Result<bool, SessionError> {
-        let cid = task.conversation_id;
-        let tid = task.id;
-        let task_reg = self.extensions.task_registry();
-        let reporter = self.reporter.clone();
-        runtime
-            .commit_with_read(
-                CommitOptions::default(),
-                move |_tx, _cur| Ok(()),
-                move |w, _cur, ()| {
-                    let _agent = apply_round_controls_in_tx(
-                        w,
-                        cid,
-                        tid,
-                        add_tools,
-                        handoff_text,
-                        &mut active_start,
-                    )?;
-                    let spawned =
-                        create_hook_child_tasks(w, cid, tid, &tasks, &task_reg, &reporter)?;
-                    if spawned.is_empty() {
-                        return Ok((false, None));
-                    }
-                    let cp = GenerationCheckpoint::Yield {
-                        answer: asst_eid,
-                        tasks: spawned.clone(),
-                    }
-                    .to_json()?;
-                    Ok((
-                        true,
-                        Some(NextTaskState::Waiting {
-                            checkpoint: cp,
-                            on: spawned,
-                            policy: JoinPolicy::AllSettled,
-                        }),
-                    ))
-                },
-            )
-            .await
-    }
-
-    async fn continue_from_turn_limit(
-        task: &TaskRecord,
-        asst_eid: EntryId,
-        content: Vec<pcode_harness_domain::UserContentBlock>,
-        add_tools: Vec<String>,
-        handoff_text: Option<String>,
-        mut active_start: Option<EntryId>,
-        runtime: &TaskRuntime,
-    ) -> Result<bool, SessionError> {
-        let cid = task.conversation_id;
-        let tid = task.id;
-        runtime
-            .commit_with_read(
-                CommitOptions::default(),
-                move |_tx, _cur| Ok(()),
-                move |w, _cur, ()| {
-                    let _agent = apply_round_controls_in_tx(
-                        w,
-                        cid,
-                        tid,
-                        add_tools,
-                        handoff_text,
-                        &mut active_start,
-                    )?;
-                    let (mut live, inbox) = read_candidate_live_and_inbox(w, cid)?;
-                    if !inbox_allows_continuation(&inbox) {
-                        return Ok((false, None));
-                    }
-                    live.tools.clear();
-                    live.nested_tools.clear();
-                    let _ceid = append_user_input_entry(w, cid, content, None, None, Some(tid))?;
-                    let next_gen = spawn_generation_task(w, cid)?;
-                    if let Some(ref mut run) = live.run {
-                        run.task_id = next_gen;
-                        run.turns = 0;
-                    }
-                    write_doc_diff(w, cid, &live_doc_spec(), &live)?;
-                    Ok((true, Some(completed_answer(asst_eid))))
-                },
-            )
-            .await
-    }
-
     async fn complete_tools_round(
         &self,
         task: &TaskRecord,
@@ -793,27 +372,4 @@ impl GenerationTaskHandler {
 
         self.finish_staged_run_end(tid, result).await
     }
-}
-
-fn collect_tool_controls(outcomes: &[TaskOutcome]) -> (bool, Option<String>, Vec<String>) {
-    let mut all_terminate = !outcomes.is_empty();
-    let mut handoff = None;
-    let mut add_tools = Vec::new();
-
-    for outcome in outcomes {
-        let control = if let TaskOutcome::Completed { result } = outcome {
-            serde_json::from_value::<ToolTaskResult>(result.clone()).map_or_default(|r| r.control)
-        } else {
-            all_terminate = false;
-            ToolControl::default()
-        };
-        if !control.terminate {
-            all_terminate = false;
-        }
-        if control.handoff.is_some() {
-            handoff = control.handoff;
-        }
-        add_tools.extend(control.add_tools);
-    }
-    (all_terminate, handoff, add_tools)
 }

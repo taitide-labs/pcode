@@ -56,14 +56,8 @@ impl FaultInjectingStorage {
     pub fn total_commits(&self) -> usize {
         self.commit_count.load(Ordering::SeqCst)
     }
-}
 
-impl Storage for FaultInjectingStorage {
-    fn commit(
-        &self,
-        batches: &[Vec<StorageWrite>],
-        receive: &mut dyn FnMut(usize, Seq),
-    ) -> Result<CommitOutcome, StorageError> {
+    fn intercept_commit(&self) -> Result<Option<CommitOutcome>, StorageError> {
         if self
             .fatal_commits
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
@@ -78,10 +72,10 @@ impl Storage for FaultInjectingStorage {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_ok()
         {
-            return Ok(CommitOutcome::Refused {
+            return Ok(Some(CommitOutcome::Refused {
                 stored: 0,
                 refused: StorageRefusal::EmptyBatch,
-            });
+            }));
         }
         let seq_idx = self.commit_count.fetch_add(1, Ordering::SeqCst);
         if seq_idx >= self.crash_after_commits.load(Ordering::SeqCst) {
@@ -89,7 +83,31 @@ impl Storage for FaultInjectingStorage {
                 detail: format!("simulated process crash at commit #{seq_idx}"),
             });
         }
+        Ok(None)
+    }
+}
+
+impl Storage for FaultInjectingStorage {
+    fn commit(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        if let Some(outcome) = self.intercept_commit()? {
+            return Ok(outcome);
+        }
         self.inner.commit(batches, receive)
+    }
+
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        if let Some(outcome) = self.intercept_commit()? {
+            return Ok(outcome);
+        }
+        self.inner.commit_validated(batches, receive)
     }
 
     fn get_conversation(

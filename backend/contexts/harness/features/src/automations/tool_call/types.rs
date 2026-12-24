@@ -1,6 +1,6 @@
 use crate::shared::model_types::{ResolvedAgent, ToolContextOptions};
 use pcode_durable_engine::TaskRuntime;
-use pcode_extension::ToolExecutionContext;
+use pcode_extension::ToolWrapContext;
 use pcode_harness_public::AgentState;
 
 pub trait ToolExtensionPort: Send + Sync {
@@ -10,5 +10,5 @@ pub trait ToolExtensionPort: Send + Sync {
         &self,
         runtime: &'a TaskRuntime,
         options: ToolContextOptions,
-    ) -> Box<dyn ToolExecutionContext + 'a>;
+    ) -> Box<dyn ToolWrapContext + 'a>;
 }

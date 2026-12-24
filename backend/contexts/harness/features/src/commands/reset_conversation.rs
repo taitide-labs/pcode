@@ -2,8 +2,6 @@ use pcode_durable_engine::{ConversationId, EntryDraft, EntryHead, Session};
 use pcode_harness_domain::{ENTRY_RESET, HarnessError, ModelMessage};
 use pcode_harness_public::{HarnessSettings, SubmitDraft, SubmitOutcome};
 
-use crate::shared::doc_ops::encode_model_message;
-
 use super::submit::submit;
 
 pub async fn reset_conversation(
@@ -12,10 +10,7 @@ pub async fn reset_conversation(
     conversation_id: ConversationId,
     handoff: Option<String>,
 ) -> Result<SubmitOutcome, HarnessError> {
-    let model = match handoff {
-        Some(text) => Some(vec![encode_model_message(&ModelMessage::user_text(text))?]),
-        None => None,
-    };
+    let model = handoff.map(|text| vec![ModelMessage::user_text(text)]);
     submit(
         session,
         settings,

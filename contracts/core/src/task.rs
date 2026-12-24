@@ -1,10 +1,10 @@
 use pcode_delta::JsonValue;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::pin::Pin;
-use std::sync::Arc;
 use thiserror::Error;
 
-use crate::TaskId;
+use crate::{SignalKey, TaskId};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -16,6 +16,9 @@ pub enum ContractError {
 
     #[error("invalid signal payload: {detail}")]
     InvalidSignalPayload { detail: String },
+
+    #[error("invalid document address: {detail}")]
+    InvalidDocumentAddress { detail: String },
 }
 
 /// Six-state lifecycle for durable structured-concurrency tasks.
@@ -164,249 +167,136 @@ pub struct Wake {
     pub at: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct SignalKey {
-    signal: String,
-    key: String,
-}
-
-impl SignalKey {
-    pub fn new(signal: impl Into<String>, key: impl Into<String>) -> Result<Self, ContractError> {
-        let signal_str = signal.into();
-        let key_str = key.into();
-        if signal_str.is_empty() || signal_str.contains('/') {
-            return Err(ContractError::InvalidSignalSpec {
-                detail: "signal name must be non-empty and contain no '/'".to_owned(),
-            });
-        }
-        if key_str.is_empty() {
-            return Err(ContractError::InvalidSignalSpec {
-                detail: "signal key must be non-empty".to_owned(),
-            });
-        }
-        Ok(Self {
-            signal: signal_str,
-            key: key_str,
-        })
-    }
-
-    #[must_use]
-    pub fn signal(&self) -> &str {
-        &self.signal
-    }
-
-    #[must_use]
-    pub fn key(&self) -> &str {
-        &self.key
-    }
-}
-
-impl<'de> Deserialize<'de> for SignalKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct RawSignalKey {
-            signal: String,
-            key: String,
-        }
-        let raw = RawSignalKey::deserialize(deserializer)?;
-        Self::new(raw.signal, raw.key).map_err(serde::de::Error::custom)
-    }
-}
-
-#[must_use]
-pub fn signal_memo_key(signal: &str, key: &str) -> String {
-    format!("sys.signal.{signal}/{key}")
-}
-
-pub type SignalValidateFn = Arc<dyn Fn(&JsonValue) -> bool + Send + Sync>;
-
-pub type SignalMigrateFn =
-    Arc<dyn Fn(JsonValue, u32) -> Result<JsonValue, ContractError> + Send + Sync>;
-
-#[derive(Clone)]
-pub struct SignalSpec {
-    name: String,
-    version: u32,
-    validate: SignalValidateFn,
-    migrate: Option<SignalMigrateFn>,
-}
-
-impl std::fmt::Debug for SignalSpec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SignalSpec")
-            .field("name", &self.name)
-            .field("version", &self.version)
-            .finish_non_exhaustive()
-    }
-}
-
-impl SignalSpec {
-    pub fn new(
-        name: impl Into<String>,
-        version: u32,
-        validate: SignalValidateFn,
-        migrate: Option<SignalMigrateFn>,
-    ) -> Result<Self, ContractError> {
-        let name_str = name.into();
-        if name_str.is_empty() || name_str.contains('/') {
-            return Err(ContractError::InvalidSignalSpec {
-                detail: "signal name must be non-empty and contain no '/'".to_owned(),
-            });
-        }
-        if version == 0 {
-            return Err(ContractError::InvalidSignalSpec {
-                detail: "signal version must be a positive integer".to_owned(),
-            });
-        }
-        Ok(Self {
-            name: name_str,
-            version,
-            validate,
-            migrate,
-        })
-    }
-
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    #[must_use]
-    pub const fn version(&self) -> u32 {
-        self.version
-    }
-
-    pub fn key(&self, key: impl Into<String>) -> Result<SignalKey, ContractError> {
-        SignalKey::new(self.name.clone(), key)
-    }
-
-    #[must_use]
-    pub fn is_valid(&self, value: &JsonValue) -> bool {
-        (self.validate)(value)
-    }
-
-    pub fn migrate_value(
-        &self,
-        value: JsonValue,
-        stored_version: u32,
-    ) -> Result<JsonValue, ContractError> {
-        if stored_version > self.version {
-            return Err(ContractError::InvalidSignalPayload {
-                detail: format!(
-                    "signal `{}` stored version {stored_version} is newer than {}",
-                    self.name, self.version
-                ),
-            });
-        }
-        let upgraded = if stored_version == self.version {
-            value
-        } else {
-            let Some(ref migrator) = self.migrate else {
-                return Err(ContractError::InvalidSignalPayload {
-                    detail: format!(
-                        "signal `{}` missing migrator from version {stored_version} to {}",
-                        self.name, self.version
-                    ),
-                });
-            };
-            migrator(value, stored_version)?
-        };
-        if !self.is_valid(&upgraded) {
-            return Err(ContractError::InvalidSignalPayload {
-                detail: format!(
-                    "migrated signal `{}` value failed schema validation",
-                    self.name
-                ),
-            });
-        }
-        Ok(upgraded)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "closed two-state persisted signal memo"
-)]
-pub enum SignalMemoEntry {
-    Value {
-        version: u32,
-        value: JsonValue,
-        consumed: bool,
-    },
-    Expired,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum WireSignalMemoEntry {
-    Value {
-        version: u32,
-        value: JsonValue,
-        #[serde(default)]
-        consumed: bool,
-    },
-    Expired {
-        expired: bool,
-    },
-}
-
-impl Serialize for SignalMemoEntry {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Value {
-                version,
-                value,
-                consumed,
-            } => WireSignalMemoEntry::Value {
-                version: *version,
-                value: value.clone(),
-                consumed: *consumed,
-            }
-            .serialize(serializer),
-            Self::Expired => WireSignalMemoEntry::Expired { expired: true }.serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for SignalMemoEntry {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match WireSignalMemoEntry::deserialize(deserializer)? {
-            WireSignalMemoEntry::Value {
-                version,
-                value,
-                consumed,
-            } => Ok(Self::Value {
-                version,
-                value,
-                consumed,
-            }),
-            WireSignalMemoEntry::Expired { expired: true } => Ok(Self::Expired),
-            WireSignalMemoEntry::Expired { expired: false } => Err(serde::de::Error::custom(
-                "expired signal memo entry must have `expired: true`",
-            )),
-        }
-    }
-}
-
+/// Strongly typed persisted lifecycle envelope for a durable task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "status", rename_all = "camelCase")]
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed two-state signal read result"
+    reason = "closed six-state durable task lifecycle"
 )]
-pub enum SignalState {
-    Value { value: JsonValue },
-    Expired,
+pub enum TaskEnvelopeState {
+    Pending {
+        checkpoint: JsonValue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<WakeReason>,
+    },
+    Running {
+        checkpoint: JsonValue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<WakeReason>,
+    },
+    Waiting {
+        checkpoint: JsonValue,
+        on: SmallVec<[TaskId; 4]>,
+        policy: JoinPolicy,
+    },
+    Sleeping {
+        checkpoint: JsonValue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        signals: Vec<SignalKey>,
+    },
+    Completing {
+        outcome: TaskOutcome,
+    },
+    Terminal {
+        outcome: TaskOutcome,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum SignalDeliveryResult {
-    Delivered,
-    Duplicate,
-    Invalid,
-    Closed,
-    NotFound,
+impl TaskEnvelopeState {
+    /// Returns the coarse [`TaskStatus`] corresponding to this envelope state.
+    #[must_use]
+    pub const fn status(&self) -> TaskStatus {
+        match self {
+            Self::Pending { .. } => TaskStatus::Pending,
+            Self::Running { .. } => TaskStatus::Running,
+            Self::Waiting { .. } => TaskStatus::Waiting,
+            Self::Sleeping { .. } => TaskStatus::Sleeping,
+            Self::Completing { .. } => TaskStatus::Completing,
+            Self::Terminal { .. } => TaskStatus::Terminal,
+        }
+    }
+
+    /// Returns the checkpoint payload if this task is not yet completing or terminal.
+    #[must_use]
+    pub const fn checkpoint(&self) -> Option<&JsonValue> {
+        match self {
+            Self::Pending { checkpoint, .. }
+            | Self::Running { checkpoint, .. }
+            | Self::Waiting { checkpoint, .. }
+            | Self::Sleeping { checkpoint, .. } => Some(checkpoint),
+            Self::Completing { .. } | Self::Terminal { .. } => None,
+        }
+    }
+
+    /// Returns the terminal outcome once decided (`Completing` or `Terminal`).
+    #[must_use]
+    pub const fn outcome(&self) -> Option<&TaskOutcome> {
+        match self {
+            Self::Completing { outcome } | Self::Terminal { outcome } => Some(outcome),
+            Self::Pending { .. }
+            | Self::Running { .. }
+            | Self::Waiting { .. }
+            | Self::Sleeping { .. } => None,
+        }
+    }
+
+    /// Returns the wake reason carried into a `Pending` or `Running` resumption.
+    #[must_use]
+    pub const fn wake(&self) -> Option<&WakeReason> {
+        match self {
+            Self::Pending { wake, .. } | Self::Running { wake, .. } => wake.as_ref(),
+            Self::Waiting { .. }
+            | Self::Sleeping { .. }
+            | Self::Completing { .. }
+            | Self::Terminal { .. } => None,
+        }
+    }
+
+    /// Compares two task envelope states for structural equality while ignoring transient wake
+    /// metadata on `Pending`/`Running` states.
+    #[must_use]
+    pub fn eq_ignoring_wake(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pending { checkpoint: a, .. }, Self::Pending { checkpoint: b, .. })
+            | (Self::Running { checkpoint: a, .. }, Self::Running { checkpoint: b, .. }) => a == b,
+            (
+                Self::Waiting {
+                    checkpoint: c1,
+                    on: o1,
+                    policy: p1,
+                },
+                Self::Waiting {
+                    checkpoint: c2,
+                    on: o2,
+                    policy: p2,
+                },
+            ) => c1 == c2 && o1 == o2 && p1 == p2,
+            (
+                Self::Sleeping {
+                    checkpoint: c1,
+                    until: u1,
+                    signals: s1,
+                },
+                Self::Sleeping {
+                    checkpoint: c2,
+                    until: u2,
+                    signals: s2,
+                },
+            ) => c1 == c2 && u1 == u2 && s1 == s2,
+            (Self::Completing { outcome: a }, Self::Completing { outcome: b })
+            | (Self::Terminal { outcome: a }, Self::Terminal { outcome: b }) => a == b,
+            (
+                Self::Pending { .. }
+                | Self::Running { .. }
+                | Self::Waiting { .. }
+                | Self::Sleeping { .. }
+                | Self::Completing { .. }
+                | Self::Terminal { .. },
+                _,
+            ) => false,
+        }
+    }
 }

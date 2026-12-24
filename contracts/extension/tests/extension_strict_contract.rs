@@ -117,11 +117,11 @@ impl ExtensionHooks for AsyncRunEndHook {
     ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         let observed_now = Arc::clone(&self.observed_now);
         Box::pin(async move {
-            let addr = DocumentAddress {
-                kind: "app.state".to_owned(),
-                scope: pcode_contracts_core::DocumentScopeKey::Conversation(ctx.conversation_id()),
-                key: None,
-            };
+            let addr = DocumentAddress::try_new(
+                "app.state",
+                pcode_contracts_core::DocumentScopeKey::Conversation(ctx.conversation_id()),
+                None,
+            )?;
             let _snap = ctx.snapshot_doc(&addr).await?;
             observed_now.store(ctx.now_ms() == 42_000, Ordering::SeqCst);
             Ok(())

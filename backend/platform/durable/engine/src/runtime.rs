@@ -4,14 +4,14 @@ use pcode_backend_core::WatchCancelHandle;
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{
     ActiveTaskGraph, CancelToken, ConversationId, DocumentAddress, JoinPolicy, NextTaskState,
-    SessionError, SignalKey, SignalMemoEntry, SignalSpec, SignalState, TaskEnvelopeData,
-    TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, detect_wait_cycle,
+    SessionError, SignalKey, SignalMemoEntry, SignalSpec, SignalState, SmallVec, TaskEnvelopeState,
+    TaskId, TaskOutcome, TaskRecord, TaskStatus, detect_wait_cycle,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::scheduler::drain_completing_ancestors;
+use crate::scheduler::drain_completing_ancestors_with_graph;
 use crate::{CommitOptions, Persistence, ReadTx, Session, TerminalCleanupFn, WriteTx};
 
 pub use self::registry::{TaskHandler, TaskRegistry};
@@ -69,7 +69,7 @@ fn validate_waiting_state(
 }
 
 fn validate_sleeping_state(
-    env: &TaskEnvelopeData,
+    record: &TaskRecord,
     abort_mode: bool,
     until: Option<u64>,
     signals: &[SignalKey],
@@ -85,7 +85,7 @@ fn validate_sleeping_state(
         });
     }
     for sig in signals {
-        match env.get_signal_memo(sig.signal(), sig.key())? {
+        match record.get_signal_memo(sig.signal(), sig.key())? {
             Some(SignalMemoEntry::Value { consumed: true, .. }) => {
                 return Err(SessionError::InvalidTaskState {
                     detail: format!(
@@ -124,21 +124,21 @@ fn apply_next_task_state(
     let Some(mut record) = w.candidate_task(task_id)? else {
         return Err(SessionError::TaskNotFound { id: task_id });
     };
-    let mut env = TaskEnvelopeData::from_record(&record)?;
-    let prev_state = env.state.clone();
-    let prev_wake = prev_state.wake().cloned();
-    let mut reached_terminal = false;
 
     match next {
         NextTaskState::Running { checkpoint } => {
+            let prev_state = record.envelope.clone();
+            let prev_wake = prev_state.wake().cloned();
             let same_checkpoint = prev_state
                 .checkpoint()
                 .is_some_and(|existing| existing == &checkpoint);
             let wake = if same_checkpoint { prev_wake } else { None };
-            env.state = TaskEnvelopeState::Running { checkpoint, wake };
-            if !prev_state.eq_ignoring_wake(&env.state) {
+            let next_env = TaskEnvelopeState::Running { checkpoint, wake };
+            if !prev_state.eq_ignoring_wake(&next_env) {
                 record.restarts = 0;
             }
+            record.envelope = next_env;
+            w.upsert_task(record)?;
         }
         NextTaskState::Waiting {
             checkpoint,
@@ -146,48 +146,48 @@ fn apply_next_task_state(
             policy,
         } => {
             validate_waiting_state(w, task_id, abort_mode, &on, policy)?;
-            env.state = TaskEnvelopeState::Waiting {
+            record.envelope = TaskEnvelopeState::Waiting {
                 checkpoint,
-                on,
+                on: SmallVec::from_vec(on),
                 policy,
             };
             record.restarts = 0;
+            w.upsert_task(record)?;
         }
         NextTaskState::Sleeping {
             checkpoint,
             until,
             signals,
         } => {
-            validate_sleeping_state(&env, abort_mode, until, &signals)?;
-            env.state = TaskEnvelopeState::Sleeping {
+            validate_sleeping_state(&record, abort_mode, until, &signals)?;
+            record.envelope = TaskEnvelopeState::Sleeping {
                 checkpoint,
                 until,
                 signals,
             };
             record.restarts = 0;
+            w.upsert_task(record)?;
         }
         NextTaskState::Terminal { outcome } => {
-            env.memos.clear();
-            record.restarts = 0;
-            let graph = ActiveTaskGraph::from_records(
+            let mut graph = ActiveTaskGraph::from_records(
                 w.collect_candidate_tasks()?,
                 w.collect_candidate_conversations()?,
             );
-            if graph.has_live_ordinary_owned_work(task_id) {
-                env.state = TaskEnvelopeState::Completing { outcome };
-            } else {
-                env.state = TaskEnvelopeState::Terminal { outcome };
-                record.ended_at = Some(now_ms);
+            let Some(mut updated) = graph.apply_task_outcome(task_id, outcome, now_ms) else {
+                return Err(SessionError::TaskNotFound { id: task_id });
+            };
+            updated.restarts = 0;
+            let reached_terminal = updated.status() == TaskStatus::Terminal;
+            if reached_terminal {
                 let _retired = w.retire_task_docs(task_id)?;
-                reached_terminal = true;
+            }
+            w.upsert_task(updated.clone())?;
+            if reached_terminal {
+                let _drained = drain_completing_ancestors_with_graph(
+                    w, &mut graph, &updated, now_ms, on_cleanup,
+                )?;
             }
         }
-    }
-
-    env.write_into(&mut record)?;
-    w.upsert_task(record)?;
-    if reached_terminal {
-        let _drained = drain_completing_ancestors(w, now_ms, on_cleanup)?;
     }
     Ok(())
 }
@@ -297,7 +297,7 @@ impl TaskRuntime {
                     return Err(SessionError::TaskNotFound { id: task_id });
                 };
                 if matches!(
-                    current.status,
+                    current.status(),
                     TaskStatus::Completing | TaskStatus::Terminal
                 ) {
                     return Err(SessionError::InvocationEnded);
@@ -324,11 +324,11 @@ impl TaskRuntime {
                                     });
                                 }
                                 if policy == JoinPolicy::FailFast
-                                    && cold.status == TaskStatus::Terminal
-                                    && TaskEnvelopeData::from_record(&cold)
-                                        .ok()
-                                        .and_then(|e| e.state.outcome().cloned())
-                                        .is_some_and(|o| !o.is_completed())
+                                    && cold.status() == TaskStatus::Terminal
+                                    && cold
+                                        .envelope
+                                        .outcome()
+                                        .is_some_and(|outcome| !outcome.is_completed())
                                 {
                                     writer.record_failed_terminal_wait_target(target_id);
                                 }
@@ -371,8 +371,7 @@ impl TaskRuntime {
         let Some(record) = self.session.get_task_published(self.task_id).await? else {
             return Err(SessionError::TaskNotFound { id: self.task_id });
         };
-        let env = TaskEnvelopeData::from_record(&record)?;
-        Ok(env.memos.get(name).cloned())
+        Ok(record.memos.get(name).cloned())
     }
 
     pub async fn memo_put(
@@ -394,18 +393,18 @@ impl TaskRuntime {
                 let Some(mut record) = tx.task(task_id)? else {
                     return Err(SessionError::TaskNotFound { id: task_id });
                 };
-                if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal)
-                    || (!abort_mode && record.abort_requested)
+                if matches!(
+                    record.status(),
+                    TaskStatus::Completing | TaskStatus::Terminal
+                ) || (!abort_mode && record.abort_requested)
                 {
                     return Err(SessionError::InvocationEnded);
                 }
-                let mut env = TaskEnvelopeData::from_record(&record)?;
-                if let Some(existing) = env.memos.get(&key) {
+                if let Some(existing) = record.memos.get(&key) {
                     return Ok(tx.read_only(existing.clone()));
                 }
-                env.memos.insert(key, candidate.clone());
+                Arc::make_mut(&mut record.memos).insert(key, candidate.clone());
                 tx.write(move |w| {
-                    env.write_into(&mut record)?;
                     w.upsert_task(record)?;
                     Ok(candidate)
                 })
@@ -422,8 +421,7 @@ impl TaskRuntime {
         let Some(record) = self.session.get_task_published(self.task_id).await? else {
             return Err(SessionError::TaskNotFound { id: self.task_id });
         };
-        let env = TaskEnvelopeData::from_record(&record)?;
-        match env.get_signal_memo(spec.name(), key)? {
+        match record.get_signal_memo(spec.name(), key)? {
             None => Ok(None),
             Some(SignalMemoEntry::Expired) => Ok(Some(SignalState::Expired)),
             Some(SignalMemoEntry::Value { version, value, .. }) => {
@@ -472,8 +470,7 @@ impl TaskRuntime {
             let Some(record) = self.session.get_task_published(id).await? else {
                 return Err(SessionError::TaskNotFound { id });
             };
-            let env = TaskEnvelopeData::from_record(&record)?;
-            match env.state {
+            match record.envelope {
                 TaskEnvelopeState::Terminal { outcome } => out.push(outcome),
                 TaskEnvelopeState::Pending { .. }
                 | TaskEnvelopeState::Running { .. }
@@ -492,7 +489,7 @@ impl TaskRuntime {
         let active = self.session.scan_active_tasks().await?;
         Ok(active
             .into_iter()
-            .filter(|t| t.owner_task_id == Some(self.task_id) && t.status != TaskStatus::Terminal)
+            .filter(|t| t.owner_task_id == Some(self.task_id) && t.status() != TaskStatus::Terminal)
             .collect())
     }
 

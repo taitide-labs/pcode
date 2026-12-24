@@ -8,9 +8,8 @@ use pcode_delta::JsonValue;
 use pcode_durable_engine::{
     BoxFuture, CommitOptions, ConversationId, ConversationRecord, EntryDraft, NextTaskState,
     ROOT_CONVERSATION_ID, SchedulerOptions, Session, SessionError, SessionOptions, Storage,
-    StorageWrite, TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState, TaskHandler, TaskId,
-    TaskOutcome, TaskOwnership, TaskRecord, TaskRegistry, TaskRuntime, TaskScheduler, TaskStatus,
-    WakeReason,
+    StorageWrite, TaskCreateOptions, TaskEnvelopeState, TaskHandler, TaskId, TaskOutcome,
+    TaskOwnership, TaskRecord, TaskRegistry, TaskRuntime, TaskScheduler, WakeReason,
 };
 use pcode_durable_sqlite::SqliteStorage;
 use pcode_harness_adapters::{FakeModelProvider, Harness};
@@ -19,7 +18,10 @@ use pcode_harness_domain::{
     ModelMessage, ModelUsage, UserContentBlock,
 };
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle};
-use pcode_model::ModelResponse;
+use pcode_model::{
+    ModelCallOptions, ModelInfo, ModelInputModality, ModelProvider, ModelProviderError,
+    ModelRequest, ModelResponse, ModelStreamEvent, ModelStreamSink,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -141,9 +143,7 @@ fn seed_history_pairs(
     let model = settings.default_model.model_id().to_owned();
     let mut drafts = Vec::with_capacity(pair_count.saturating_mul(2));
     for i in 0..pair_count {
-        let user_msg = ModelMessage::user_text(format!("user turn {i}"))
-            .to_json()
-            .expect("encode user msg");
+        let user_msg = ModelMessage::user_text(format!("user turn {i}"));
         drafts.push(EntryDraft {
             kind: ENTRY_USER.to_owned(),
             model: Some(vec![user_msg]),
@@ -159,9 +159,7 @@ fn seed_history_pairs(
             content: vec![AssistantContentBlock::text(format!("assistant turn {i}"))],
             stop_reason: AssistantStopReason::Stop,
             ..AssistantMessage::default()
-        })
-        .to_json()
-        .expect("encode assistant msg");
+        });
         drafts.push(EntryDraft {
             kind: ENTRY_ASSISTANT.to_owned(),
             model: Some(vec![assistant_msg]),
@@ -216,6 +214,101 @@ fn setup_harness_with_depth(pair_count: usize, warmup: bool) -> (Runtime, Harnes
     }
     provider.push_response(Ok(text_response("bench reply")));
     (rt, harness, cid)
+}
+
+struct DirectBenchProvider;
+
+impl ModelProvider for DirectBenchProvider {
+    fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+        Some(ModelInfo {
+            api: "bench-api".to_owned(),
+            provider: "fake".to_owned(),
+            model_id: model_id.to_owned(),
+            context_window: 10_000_000,
+            max_output_tokens: 4_096,
+            supports_reasoning: true,
+            input_modalities: vec![ModelInputModality::Text],
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _options: &'a ModelCallOptions,
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
+        let count = request.messages.len();
+        let provider = request.model.provider().to_owned();
+        let model = request.model.model_id().to_owned();
+        Box::pin(async move {
+            let mut resp = text_response("bench reply");
+            "bench-api".clone_into(&mut resp.message.api);
+            resp.message.provider = provider;
+            resp.message.model = model;
+            resp.message.usage.input_tokens = u64::try_from(count).unwrap_or(0);
+            Ok(resp)
+        })
+    }
+
+    fn complete_streaming<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _options: &'a ModelCallOptions,
+        sink: ModelStreamSink,
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
+        let count = request.messages.len();
+        let provider = request.model.provider().to_owned();
+        let model = request.model.model_id().to_owned();
+        Box::pin(async move {
+            sink(ModelStreamEvent::TextDelta {
+                content_index: 0,
+                delta: "bench reply".to_owned(),
+            })
+            .await;
+            sink(ModelStreamEvent::TextEnd { content_index: 0 }).await;
+            let mut resp = text_response("bench reply");
+            "bench-api".clone_into(&mut resp.message.api);
+            resp.message.provider = provider;
+            resp.message.model = model;
+            resp.message.usage.input_tokens = u64::try_from(count).unwrap_or(0);
+            Ok(resp)
+        })
+    }
+}
+
+fn setup_harness_direct_with_depth(pair_count: usize) -> (Runtime, Harness, ConversationId) {
+    let rt = build_runtime();
+    let storage: Arc<dyn Storage> =
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let clock = Arc::new(SimClock::new(10_000));
+    let provider: Arc<dyn ModelProvider> = Arc::new(DirectBenchProvider);
+    let settings = HarnessSettings::default();
+    let harness = Harness::open(storage, clock, provider, settings.clone()).expect("open harness");
+    let cid = rt.block_on(harness.root()).expect("ensure root");
+    seed_history_pairs(&rt, &harness, cid, &settings, pair_count);
+    rt.block_on(async {
+        let _outcome = harness
+            .submit(cid, input_draft("warmup prompt"))
+            .await
+            .expect("warmup submit");
+        harness.run_until_idle().await.expect("warmup idle");
+    });
+    (rt, harness, cid)
+}
+
+#[divan::bench(args = [100, 1000, 5000], sample_count = 10, sample_size = 1)]
+fn e2e_harness_turn_at_depth_hot_path(bencher: divan::Bencher<'_, '_>, pair_count: usize) {
+    bencher
+        .with_inputs(|| setup_harness_direct_with_depth(pair_count))
+        .bench_values(|(rt, harness, cid)| {
+            rt.block_on(async {
+                let _outcome = harness
+                    .submit(cid, input_draft("bench prompt"))
+                    .await
+                    .expect("submit");
+                harness.run_until_idle().await.expect("run until idle");
+            });
+            (rt, harness)
+        });
 }
 
 #[divan::bench(args = [100, 1000, 5000], sample_count = 10, sample_size = 1)]
@@ -299,24 +392,21 @@ fn setup_terminal_tasks_session(terminal_count: usize) -> (Runtime, Session, Tas
     });
     for i in 0..terminal_count {
         let tid = TaskId::new(u64::try_from(i.saturating_add(2)).expect("u64")).expect("tid");
-        let env = TaskEnvelopeData {
-            state: TaskEnvelopeState::Terminal {
-                outcome: TaskOutcome::Completed {
-                    result: json!({ "i": i }),
-                },
+        let envelope = TaskEnvelopeState::Terminal {
+            outcome: TaskOutcome::Completed {
+                result: json!({ "i": i }),
             },
-            memos: BTreeMap::new(),
-            abort_reason: None,
-            abandon_on_restart: false,
         };
-        let mut record = TaskRecord {
+        let record = TaskRecord {
             id: tid,
             conversation_id: cid,
             kind: "bench.instant".to_owned(),
             version: 1,
             input: json!({}),
-            status: TaskStatus::Terminal,
-            state_data: JsonValue::Null,
+            envelope,
+            memos: Arc::new(BTreeMap::new()),
+            abort_reason: None,
+            abandon_on_restart: false,
             owner_task_id: None,
             background: false,
             abort_requested: false,
@@ -324,11 +414,10 @@ fn setup_terminal_tasks_session(terminal_count: usize) -> (Runtime, Session, Tas
             started_at: Some(1_000),
             ended_at: Some(1_001),
         };
-        env.write_into(&mut record).expect("encode terminal task");
         writes.push(StorageWrite::Task { value: record });
     }
     let _outcome = sqlite
-        .commit(&[writes], &mut |_, _| {})
+        .commit(&[writes.as_slice()], &mut |_, _| {})
         .expect("seed terminal tasks");
 
     let storage: Arc<dyn Storage> = Arc::new(sqlite);

@@ -368,6 +368,33 @@ pub enum ToolPark {
     },
 }
 
+/// Unforgeable proof token authorizing a [`ToolExecutionOutput::Park`] return.
+///
+/// Only constructible via [`crate::ToolExecutionContext::park`] inside a leaf [`crate::ToolHandler`],
+/// preventing [`crate::ToolWrapper`] layers from synthesizing a park outcome without delegating to
+/// a parked inner tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkTicket(ToolPark);
+
+impl ParkTicket {
+    #[must_use]
+    pub(crate) const fn new(park: ToolPark) -> Self {
+        Self(park)
+    }
+
+    /// Borrows the underlying [`ToolPark`] directive.
+    #[must_use]
+    pub const fn park(&self) -> &ToolPark {
+        &self.0
+    }
+
+    /// Consumes this ticket and returns the underlying [`ToolPark`] directive.
+    #[must_use]
+    pub fn into_park(self) -> ToolPark {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::exhaustive_enums,
@@ -387,7 +414,7 @@ pub enum ToolExecutionOutput {
         is_error: bool,
         control: ToolControl,
     },
-    Park(ToolPark),
+    Park(ParkTicket),
 }
 
 impl ToolExecutionOutput {

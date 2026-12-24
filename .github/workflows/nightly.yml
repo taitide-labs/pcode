@@ -110,8 +110,7 @@ jobs:
             --in-place \
             --sharding round-robin \
             --build-timeout 180 \
-            --shard "${SHARD}/10" \
-            --no-times
+            --shard "${SHARD}/10"
           rc=$?
           set -e
           mkdir -p target/mutants/mutants.out
@@ -380,7 +379,7 @@ jobs:
       - name: Audit dependencies
         env:
           RUSTUP_TOOLCHAIN: stable
-        run: mise run audit
+        run: cargo deny --locked check --hide-inclusion-graph
 
   zizmor:
     name: Workflow Security Audit

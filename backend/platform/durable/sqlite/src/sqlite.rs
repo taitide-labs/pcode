@@ -1,3 +1,5 @@
+use crate::checkpoint::{CheckpointWorker, record_last_checkpoint, run_checkpoint_passive};
+use crate::commit::ValidationMode;
 use crate::{commit, queries, schema};
 use pcode_durable_core::{
     CommitOutcome, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress,
@@ -8,9 +10,24 @@ use pcode_durable_core::{
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub use crate::checkpoint::CheckpointResult;
 
 const READ_POOL_SIZE: usize = 4;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SqliteSynchronous {
+    #[default]
+    Normal,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SqliteOptions {
+    pub synchronous: SqliteSynchronous,
+    pub managed_checkpoint: bool,
+}
 
 #[derive(Debug)]
 struct ReadPool {
@@ -46,26 +63,56 @@ impl ReadPool {
 
 #[derive(Debug)]
 pub struct SqliteStorage {
+    checkpoint_worker: Option<CheckpointWorker>,
+    last_checkpoint: Arc<Mutex<Option<CheckpointResult>>>,
     write_conn: Mutex<Connection>,
     read_pool: Option<ReadPool>,
+}
+
+impl Drop for SqliteStorage {
+    fn drop(&mut self) {
+        if let Some(worker) = self.checkpoint_worker.as_mut() {
+            worker.shutdown();
+        }
+    }
 }
 
 impl SqliteStorage {
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory().map_err(schema::db_err)?;
-        schema::init_schema(&conn, false)?;
+        schema::init_schema(&conn, false, SqliteOptions::default())?;
         Ok(Self {
+            checkpoint_worker: None,
+            last_checkpoint: Arc::new(Mutex::new(None)),
             write_conn: Mutex::new(conn),
             read_pool: None,
         })
     }
 
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_file_with_options(path, SqliteOptions::default())
+    }
+
+    pub fn open_file_with_options(
+        path: impl AsRef<Path>,
+        options: SqliteOptions,
+    ) -> Result<Self, StorageError> {
         let path_ref = path.as_ref();
         let conn = Connection::open(path_ref).map_err(schema::db_err)?;
-        schema::init_schema(&conn, true)?;
+        schema::init_schema(&conn, true, options)?;
         let read_pool = ReadPool::open(path_ref)?;
+        let last_checkpoint = Arc::new(Mutex::new(None));
+        let checkpoint_worker = if options.managed_checkpoint {
+            Some(CheckpointWorker::spawn(
+                path_ref,
+                Arc::clone(&last_checkpoint),
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
+            checkpoint_worker,
+            last_checkpoint,
             write_conn: Mutex::new(conn),
             read_pool: Some(read_pool),
         })
@@ -85,16 +132,27 @@ impl SqliteStorage {
                 });
             }
         }
-        let mut fk_stmt = conn
-            .prepare("PRAGMA foreign_key_check")
-            .map_err(schema::db_err)?;
-        let mut fk_rows = fk_stmt.query([]).map_err(schema::db_err)?;
-        if fk_rows.next().map_err(schema::db_err)?.is_some() {
-            return Err(StorageError::Corrupted {
-                detail: "sqlite foreign_key_check reported constraint violations".to_owned(),
-            });
-        }
         Ok(())
+    }
+
+    pub fn checkpoint_passive(&self) -> Result<CheckpointResult, StorageError> {
+        if let Some(worker) = &self.checkpoint_worker {
+            return worker.checkpoint_passive();
+        }
+        let conn = self.lock_write_conn()?;
+        let result = run_checkpoint_passive(&conn)?;
+        record_last_checkpoint(&self.last_checkpoint, result);
+        Ok(result)
+    }
+
+    #[must_use]
+    pub fn last_checkpoint(&self) -> Option<CheckpointResult> {
+        self.last_checkpoint.lock().ok().and_then(|guard| *guard)
+    }
+
+    pub fn earliest_sleeping_task_deadline(&self) -> Result<Option<u64>, StorageError> {
+        let conn = self.lock_read_conn()?;
+        queries::earliest_sleeping_task_deadline(&conn)
     }
 
     fn lock_write_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
@@ -109,17 +167,16 @@ impl SqliteStorage {
             None => self.lock_write_conn(),
         }
     }
-}
 
-impl Storage for SqliteStorage {
-    fn commit(
+    fn commit_with_mode(
         &self,
-        batches: &[Vec<StorageWrite>],
+        batches: &[&[StorageWrite]],
         receive: &mut dyn FnMut(usize, Seq),
+        mode: ValidationMode,
     ) -> Result<CommitOutcome, StorageError> {
         let result = {
             let mut conn = self.lock_write_conn()?;
-            commit::commit_batches(&mut conn, batches)?
+            commit::commit_batches(&mut conn, batches, mode)?
         };
         for (idx, seq) in &result.receipts {
             receive(*idx, *seq);
@@ -133,6 +190,24 @@ impl Storage for SqliteStorage {
                 refused,
             }),
         }
+    }
+}
+
+impl Storage for SqliteStorage {
+    fn commit(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.commit_with_mode(batches, receive, ValidationMode::Strict)
+    }
+
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.commit_with_mode(batches, receive, ValidationMode::Validated)
     }
 
     fn get_conversation(

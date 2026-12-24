@@ -135,7 +135,7 @@ impl CommitActor {
         actions: Vec<StagedAction>,
         now_ms: u64,
         within_ms: u64,
-    ) {
+    ) -> Result<(), SessionError> {
         let deadline_ms = now_ms.saturating_add(within_ms);
         let mut frames = Vec::new();
         for action in actions {
@@ -193,7 +193,7 @@ impl CommitActor {
             // INVARIANT: DeferredOverlay is updated in PublishedSnapshot before replying so lock-free readers see RYOW immediately.
             self.published_state
                 .deferred_overlay
-                .insert(address.clone(), Arc::clone(&next_arc));
+                .insert_mut(address.clone(), Arc::clone(&next_arc));
             frames.push(DocWatchUpdate {
                 address,
                 frame: WatchFrame {
@@ -204,11 +204,14 @@ impl CommitActor {
             });
         }
 
-        let watched = self
-            .shared
-            .watch_registry
-            .lock()
-            .map_or_else(|_| BTreeSet::new(), |g| g.watched_addresses());
+        let watched = match self.shared.watched_addresses() {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                self.publish_snapshot_now();
+                self.poison_and_notify(err.to_string(), Vec::new(), Vec::new());
+                return Err(SessionError::SessionFailed);
+            }
+        };
         let evicted =
             self.ws
                 .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);
@@ -217,14 +220,19 @@ impl CommitActor {
         }
         self.publish_snapshot_now();
 
-        if let Ok(mut watches) = self.shared.watch_registry.lock() {
+        let notify_res = self.shared.lock_watches().map(|mut watches| {
             for upd in frames {
                 watches.notify(&upd.address, &upd.frame);
             }
+        });
+        if let Err(err) = notify_res {
+            self.poison_and_notify(err.to_string(), Vec::new(), Vec::new());
+            return Err(SessionError::SessionFailed);
         }
         self.sync_deferred_deadline_atomic();
         super::super::ensure_deferred_timer_from_shared(&self.shared, &self.actor_weak);
         self.shared.deferred_timer_notify.notify_one();
+        Ok(())
     }
 
     pub(super) fn flush_touched_deferred_into_batch(

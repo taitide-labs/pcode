@@ -1,4 +1,3 @@
-use pcode_delta::JsonValue;
 use pcode_durable_core::{ContextEdit, EntryId, EntryRecord};
 use pcode_model::{ModelMessage, ModelToolDeclaration};
 use serde::{Deserialize, Serialize};
@@ -106,22 +105,22 @@ fn dedupe_tools(tools: &[ModelToolDeclaration]) -> Vec<ModelToolDeclaration> {
 }
 
 #[must_use]
-pub fn replay_sections(messages: &[JsonValue]) -> Vec<(String, String)> {
+pub fn replay_sections(messages: &[ModelMessage]) -> Vec<(String, String)> {
     let mut ordered: Vec<(String, String)> = Vec::new();
-    for raw in messages {
-        let Ok(ModelMessage::System(system)) = ModelMessage::from_json(raw) else {
+    for message in messages {
+        let ModelMessage::System(system) = message else {
             continue;
         };
-        for (key, value) in system.sections {
+        for (key, value) in &system.sections {
             match value {
                 None => {
-                    ordered.retain(|(existing, _)| existing != &key);
+                    ordered.retain(|(existing, _)| existing != key);
                 }
                 Some(text) => {
-                    if let Some(slot) = ordered.iter_mut().find(|(existing, _)| existing == &key) {
-                        slot.1 = text;
+                    if let Some(slot) = ordered.iter_mut().find(|(existing, _)| existing == key) {
+                        slot.1.clone_from(text);
                     } else {
-                        ordered.push((key, text));
+                        ordered.push((key.clone(), text.clone()));
                     }
                 }
             }
@@ -189,6 +188,27 @@ pub fn compute_system_prompt_diff(
 }
 
 #[must_use]
+pub fn plan_system_prompt_diff_from_baseline(
+    baseline_omits: Option<&[EntryId]>,
+    prev_sections: &[(String, String)],
+    next_sections: &[(String, String)],
+    prev_tools: &[ModelToolDeclaration],
+    next_tools: &[ModelToolDeclaration],
+) -> PromptDiff {
+    if let Some(omit_entries) = baseline_omits {
+        return PromptDiff {
+            set_sections: order_sections(next_sections),
+            removed_sections: Vec::new(),
+            set_tools: dedupe_tools(next_tools),
+            removed_tools: Vec::new(),
+            omit_entries: omit_entries.to_vec(),
+            is_baseline: true,
+        };
+    }
+    compute_system_prompt_diff(prev_sections, next_sections, prev_tools, next_tools)
+}
+
+#[must_use]
 pub fn plan_system_prompt_diff(
     context: &DerivedContext,
     active_entries: &[EntryRecord],
@@ -215,15 +235,20 @@ pub fn plan_system_prompt_diff(
                 })
                 .map(|entry| entry.id)
                 .collect();
-            return PromptDiff {
-                set_sections: order_sections(next_sections),
-                removed_sections: Vec::new(),
-                set_tools: dedupe_tools(next_tools),
-                removed_tools: Vec::new(),
-                omit_entries,
-                is_baseline: true,
-            };
+            return plan_system_prompt_diff_from_baseline(
+                Some(&omit_entries),
+                prev_sections,
+                next_sections,
+                prev_tools,
+                next_tools,
+            );
         }
     }
-    compute_system_prompt_diff(prev_sections, next_sections, prev_tools, next_tools)
+    plan_system_prompt_diff_from_baseline(
+        None,
+        prev_sections,
+        next_sections,
+        prev_tools,
+        next_tools,
+    )
 }

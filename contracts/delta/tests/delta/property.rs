@@ -365,4 +365,126 @@ proptest! {
         prop_assert!(adopted.is_ok());
         prop_assert_eq!(tracker.value(), &after);
     }
+
+    #[test]
+    fn diff_revisions_emits_permute_array_for_nested_json_permutations(
+        (before_items, perm_indices) in arb_permutation_input()
+    ) {
+        let after_items: Vec<JsonValue> = perm_indices
+            .iter()
+            .filter_map(|&idx| before_items.get(idx).cloned())
+            .collect();
+        let before = json!({ "items": before_items });
+        let after = json!({ "items": after_items });
+        let ops = diff_revisions(&before, &after);
+        let replayed = apply_immutable(Some(&before), &ops);
+        prop_assert_eq!(replayed, Ok(after.clone()), "replayed ops must equal permuted array");
+        if before == after {
+            prop_assert!(ops.is_empty(), "identical array must emit no ops, got {ops:?}");
+        } else {
+            prop_assert_eq!(
+                ops.len(),
+                1,
+                "pure array permutation must emit single op, got {:?}",
+                ops
+            );
+            prop_assert!(
+                matches!(ops.first(), Some(Op::PermuteArray { .. })),
+                "pure array permutation must emit Op::PermuteArray, got {ops:?}"
+            );
+        }
+    }
+}
+
+fn arb_perm_element() -> impl Strategy<Value = JsonValue> {
+    let leaf = prop_oneof![
+        Just(JsonValue::Null),
+        any::<bool>().prop_map(JsonValue::Bool),
+        Just(json!(1)),
+        Just(json!(1.0)),
+        Just(json!(0)),
+        Just(json!(0.0)),
+        Just(json!(-0.0)),
+        Just(json!("1")),
+        Just(json!("α中😀")),
+        (-5i64..=5i64).prop_map(|n| json!(n)),
+    ];
+    leaf.prop_recursive(2, 16, 4, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..4).prop_map(JsonValue::Array),
+            prop::collection::btree_map(
+                prop_oneof![
+                    Just("a".to_owned()),
+                    Just("b".to_owned()),
+                    Just("c".to_owned())
+                ],
+                inner,
+                0..3,
+            )
+            .prop_map(|map| {
+                let mut obj = JsonObject::new();
+                for (k, v) in map {
+                    obj.insert(k, v);
+                }
+                JsonValue::Object(obj)
+            }),
+        ]
+    })
+}
+
+fn arb_permutation_input() -> impl Strategy<Value = (Vec<JsonValue>, Vec<usize>)> {
+    prop::collection::vec(arb_perm_element(), 2..12).prop_flat_map(|items| {
+        let len = items.len();
+        let order: Vec<usize> = (0..len).collect();
+        (Just(items), Just(order).prop_shuffle())
+    })
+}
+
+#[test]
+fn diff_revisions_distinguishes_int_float_and_string_in_permutations() {
+    let mut obj_first = JsonObject::new();
+    obj_first.insert("a".to_owned(), json!(1));
+    obj_first.insert("b".to_owned(), json!(1.0));
+    let mut obj_second = JsonObject::new();
+    obj_second.insert("b".to_owned(), json!(1.0));
+    obj_second.insert("a".to_owned(), json!(1));
+
+    let before = json!({
+        "arr": [1, 1.0, "1", true, null, JsonValue::Object(obj_first.clone()), JsonValue::Object(obj_second.clone())]
+    });
+    let after = json!({
+        "arr": ["1", JsonValue::Object(obj_second), 1.0, null, JsonValue::Object(obj_first), 1, true]
+    });
+    let ops = diff_revisions(&before, &after);
+    assert_eq!(ops.len(), 1, "expected single PermuteArray op, got {ops:?}");
+    assert!(
+        matches!(ops.first(), Some(Op::PermuteArray { .. })),
+        "expected PermuteArray for mixed type permutation, got {ops:?}"
+    );
+    assert_eq!(
+        apply_immutable(Some(&before), &ops),
+        Ok(after),
+        "mixed type permutation must roundtrip"
+    );
+
+    let non_perm_cases = [
+        (json!([1, 2]), json!([1.0, 2])),
+        (json!([1, 2]), json!(["1", 2])),
+        (json!([0, 1]), json!([false, true])),
+        (json!([1, 1.0]), json!([1.0, 1.0])),
+    ];
+    for (src, dst) in non_perm_cases {
+        let diff_ops = diff_revisions(&src, &dst);
+        assert!(
+            !diff_ops
+                .iter()
+                .any(|op| matches!(op, Op::PermuteArray { .. })),
+            "non-permutation {src} -> {dst} must not emit PermuteArray, got {diff_ops:?}"
+        );
+        assert_eq!(
+            apply_immutable(Some(&src), &diff_ops),
+            Ok(dst.clone()),
+            "non-permutation {src} -> {dst} must still roundtrip"
+        );
+    }
 }

@@ -18,12 +18,13 @@ pub use document::{
 pub use entries::visible_entries;
 pub use error::{SessionError, StorageError, StorageRefusal};
 pub use pcode_contracts_core::{
-    AbortScope, BoxFuture, CancelSignal, CancelToken, ConversationId, DocumentId, EntryId,
-    EntryPageQuery, ROOT_CONVERSATION_ID, Seq, SubmissionId, SubmissionNotify, TaskId,
+    AbortScope, BoxFuture, CancelSignal, CancelToken, ContractError, ConversationId, DocumentId,
+    EntryId, EntryPageQuery, ROOT_CONVERSATION_ID, Seq, SubmissionId, SubmissionNotify, TaskId,
 };
 pub use records::{
-    ContextEdit, ConversationOwner, ConversationOwnership, ConversationParent, ConversationRecord,
-    EntryDraft, EntryHead, EntryRecord, SubmissionRecord, SubmissionStatus, TaskRecord, TaskStatus,
+    CompactString, ContextEdit, ConversationOwner, ConversationOwnership, ConversationParent,
+    ConversationRecord, EntryDraft, EntryHead, EntryRecord, ModelMessage, SmallVec,
+    SubmissionRecord, SubmissionStatus, TaskRecord, TaskStatus,
 };
 pub use storage::{
     CommitOutcome, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, ScanOrder, Storage,
@@ -32,8 +33,8 @@ pub use storage::{
 pub use task::{
     AbortReason, JoinPolicy, NextTaskState, SignalDeliveryResult, SignalKey, SignalMemoEntry,
     SignalMigrateFn, SignalSpec, SignalState, SignalValidateFn, TaskBlockedReason,
-    TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState, TaskOutcome, TaskOutcomeError,
-    TaskOwnership, Wake, WakeReason, signal_memo_key,
+    TaskCreateOptions, TaskEnvelopeState, TaskOutcome, TaskOutcomeError, TaskOwnership, Wake,
+    WakeReason, signal_memo_key,
 };
 pub use task_graph::{
     SleepWakeup, compute_wake, derive_cascade_marks, derive_fail_fast_marks, detect_wait_cycle,

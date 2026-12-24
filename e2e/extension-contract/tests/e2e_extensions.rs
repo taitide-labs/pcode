@@ -6,8 +6,9 @@
 use pcode_backend_core::{Clock, SimClock};
 use pcode_delta::JsonValue;
 use pcode_durable_core::{
-    AbortScope, ConversationId, ConversationOwnership, DocumentAddress, DocumentScopeKey,
-    EntryQuery, ScanOrder, SignalSpec, Storage, SubmissionStatus, TaskRecord, TaskStatus,
+    AbortScope, CompactString, ConversationId, ConversationOwnership, DocumentAddress,
+    DocumentScopeKey, EntryQuery, ScanOrder, SignalSpec, Storage, SubmissionStatus, TaskRecord,
+    TaskStatus,
 };
 use pcode_durable_sqlite::{FaultInjectingStorage, SqliteStorage};
 use pcode_extension_contract_e2e::{
@@ -149,11 +150,11 @@ fn find_tool_result_message(
         .iter()
         .filter(|entry| entry.kind == "sys.tool-result")
         .find_map(|entry| {
-            entry.model.as_ref()?.iter().find_map(|raw| {
-                if let Ok(ModelMessage::ToolResult(res)) = ModelMessage::from_json(raw)
+            entry.model.as_ref()?.iter().find_map(|msg| {
+                if let ModelMessage::ToolResult(res) = msg
                     && res.tool_call_id == call_id
                 {
-                    Some((res, entry.data.clone()))
+                    Some((res.clone(), entry.data.clone()))
                 } else {
                     None
                 }
@@ -220,7 +221,7 @@ async fn approval_gate_blocks_direct_and_nested_calls_and_resumes_on_signal() {
 
     let write_task = wait_for_task_matching(&harness, |t| {
         t.kind == "sys.tool"
-            && t.status == TaskStatus::Sleeping
+            && t.status() == TaskStatus::Sleeping
             && t.input.get("callId").and_then(JsonValue::as_str) == Some("c-write")
     })
     .await;
@@ -249,7 +250,7 @@ async fn approval_gate_blocks_direct_and_nested_calls_and_resumes_on_signal() {
 
     let nested_sync_task = wait_for_task_matching(&harness, |t| {
         t.kind == "sys.tool"
-            && t.status == TaskStatus::Sleeping
+            && t.status() == TaskStatus::Sleeping
             && t.input.get("callId").and_then(JsonValue::as_str) == Some("c-batch/issue-101")
     })
     .await;
@@ -265,7 +266,7 @@ async fn approval_gate_blocks_direct_and_nested_calls_and_resumes_on_signal() {
 
     let nested_async_task = wait_for_task_matching(&harness, |t| {
         t.kind == "sys.tool"
-            && t.status == TaskStatus::Sleeping
+            && t.status() == TaskStatus::Sleeping
             && t.input.get("callId").and_then(JsonValue::as_str) == Some("c-batch/issue-202")
     })
     .await;
@@ -485,13 +486,13 @@ async fn subagent_supports_in_flight_steer_and_abort_control() {
 
     let child_write = wait_for_task_matching(&harness, |t| {
         t.kind == "sys.tool"
-            && t.status == TaskStatus::Sleeping
+            && t.status() == TaskStatus::Sleeping
             && t.input.get("callId").and_then(JsonValue::as_str) == Some("c-child-write-1")
     })
     .await;
     let subagent_task = wait_for_task_matching(&harness, |t| {
         t.kind == "sys.tool"
-            && t.status == TaskStatus::Sleeping
+            && t.status() == TaskStatus::Sleeping
             && t.input.get("callId").and_then(JsonValue::as_str) == Some("c-sub-steer")
     })
     .await;
@@ -510,8 +511,10 @@ async fn subagent_supports_in_flight_steer_and_abort_control() {
 
     let _subagent_reparked = wait_for_task_matching(&harness, |t| {
         t.id == subagent_task.id
-            && t.status == TaskStatus::Sleeping
-            && t.state_data.to_string().contains("turn-steer")
+            && t.status() == TaskStatus::Sleeping
+            && t.envelope
+                .checkpoint()
+                .is_some_and(|cp| cp.to_string().contains("turn-steer"))
     })
     .await;
 
@@ -590,13 +593,13 @@ async fn subagent_supports_in_flight_steer_and_abort_control() {
 
     let child_write_2 = wait_for_task_matching(&harness, |t| {
         t.kind == "sys.tool"
-            && t.status == TaskStatus::Sleeping
+            && t.status() == TaskStatus::Sleeping
             && t.input.get("callId").and_then(JsonValue::as_str) == Some("c-child-write-2")
     })
     .await;
     let subagent_abort_task = wait_for_task_matching(&harness, |t| {
         t.kind == "sys.tool"
-            && t.status == TaskStatus::Sleeping
+            && t.status() == TaskStatus::Sleeping
             && t.input.get("callId").and_then(JsonValue::as_str) == Some("c-sub-abort")
     })
     .await;
@@ -654,7 +657,7 @@ async fn subagent_supports_in_flight_steer_and_abort_control() {
         .expect("get aborted child task")
         .expect("aborted child task exists");
     assert_eq!(
-        aborted_child_task.status,
+        aborted_child_task.status(),
         TaskStatus::Terminal,
         "child tool task must settle Terminal after subagent abort_conversation + wait_for_idle"
     );
@@ -1044,11 +1047,12 @@ async fn atomic_doc_extension_task_commits_batch_atomically_and_survives_restart
         .expect("submit");
     h1.run_until_idle().await.expect("run phase 1 until sleep");
 
-    let doc_addr = DocumentAddress {
-        kind: AtomicDocExtension::DOC_KIND.to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: Some("release-1".to_owned()),
-    };
+    let doc_addr = DocumentAddress::try_new(
+        AtomicDocExtension::DOC_KIND,
+        DocumentScopeKey::Conversation(cid),
+        Some(CompactString::const_new("release-1")),
+    )
+    .expect("valid atomic doc address");
     let prepared_doc = h1
         .session()
         .snapshot_doc(&doc_addr)
@@ -1069,7 +1073,7 @@ async fn atomic_doc_extension_task_commits_batch_atomically_and_survives_restart
         .find(|t| t.kind == AtomicDocExtension::TASK_KIND)
         .expect("atomic doc task created");
     assert_eq!(
-        atomic_task.status,
+        atomic_task.status(),
         TaskStatus::Sleeping,
         "atomic doc task must sleep awaiting finalize signal"
     );
@@ -1177,7 +1181,7 @@ async fn atomic_doc_extension_task_commits_batch_atomically_and_survives_restart
         .expect("get final task")
         .expect("final task exists");
     assert_eq!(
-        final_task.status,
+        final_task.status(),
         TaskStatus::Terminal,
         "atomic doc task must settle Terminal after replay"
     );
@@ -1405,11 +1409,12 @@ impl pcode_extension::ToolHandler for TypedAgentPatchTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a pcode_delta::JsonObject,
-        ctx: &'a dyn pcode_extension::ToolExecutionContext,
+        ctx: &'a pcode_extension::ToolExecutionContext<'a>,
     ) -> pcode_extension::BoxFuture<
         'a,
         Result<pcode_extension::ToolExecutionOutput, pcode_extension::ExtensionError>,
     > {
+        use pcode_extension::ToolWrapContext as _;
         Box::pin(async move {
             let mut batch = pcode_extension::ExtensionCommitBatch::new();
             let create_patch = AgentPatch {
@@ -1552,11 +1557,10 @@ async fn typed_agent_patch_rejects_standalone_unchanged_and_merges_across_batch_
 
     let doc = harness
         .session()
-        .snapshot_doc(&DocumentAddress {
-            kind: "sys.agent".to_owned(),
-            scope: DocumentScopeKey::Conversation(child_cid),
-            key: None,
-        })
+        .snapshot_doc(
+            &DocumentAddress::try_new("sys.agent", DocumentScopeKey::Conversation(child_cid), None)
+                .expect("valid sys.agent address"),
+        )
         .await
         .expect("snapshot child sys.agent")
         .expect("child sys.agent exists");

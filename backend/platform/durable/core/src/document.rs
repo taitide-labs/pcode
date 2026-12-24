@@ -2,7 +2,7 @@ use pcode_delta::{JsonObject, Op};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{ConversationId, DocumentId, Seq, TaskId};
+use crate::{CompactString, ContractError, ConversationId, DocumentId, Seq, TaskId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,13 +95,12 @@ pub struct DocumentCreate {
 }
 
 impl DocumentCreate {
-    #[must_use]
-    pub fn address(&self) -> DocumentAddress {
-        DocumentAddress {
-            kind: self.kind.clone(),
-            scope: self.scope.key(),
-            key: self.key.clone(),
-        }
+    pub fn address(&self) -> Result<DocumentAddress, ContractError> {
+        DocumentAddress::try_new(
+            self.kind.as_str(),
+            self.scope.key(),
+            self.key.as_deref().map(CompactString::from),
+        )
     }
 }
 
@@ -116,13 +115,12 @@ pub struct DocumentRecord {
 }
 
 impl DocumentRecord {
-    #[must_use]
-    pub fn address(&self) -> DocumentAddress {
-        DocumentAddress {
-            kind: self.kind.clone(),
-            scope: self.scope.key(),
-            key: self.key.clone(),
-        }
+    pub fn address(&self) -> Result<DocumentAddress, ContractError> {
+        DocumentAddress::try_new(
+            self.kind.as_str(),
+            self.scope.key(),
+            self.key.as_deref().map(CompactString::from),
+        )
     }
 }
 

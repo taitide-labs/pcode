@@ -90,10 +90,16 @@ impl FakeModelProvider {
     }
 
     pub fn push_streaming_response(&self, chunks: Vec<String>, response: ModelResponse) {
-        let events = chunks
+        let mut events: Vec<ModelStreamEvent> = chunks
             .into_iter()
-            .map(|delta| ModelStreamEvent::TextDelta { delta })
+            .map(|delta| ModelStreamEvent::TextDelta {
+                content_index: 0,
+                delta,
+            })
             .collect();
+        if !events.is_empty() {
+            events.push(ModelStreamEvent::TextEnd { content_index: 0 });
+        }
         self.push_streaming_events(events, response);
     }
 
@@ -354,7 +360,12 @@ impl ModelProvider for FakeModelProvider {
                 let resp = default_ok_response(request.model.provider(), request.model.model_id());
                 let text = resp.message.text_content();
                 if !text.is_empty() {
-                    sink(ModelStreamEvent::TextDelta { delta: text }).await;
+                    sink(ModelStreamEvent::TextDelta {
+                        content_index: 0,
+                        delta: text,
+                    })
+                    .await;
+                    sink(ModelStreamEvent::TextEnd { content_index: 0 }).await;
                 }
                 Ok(resp)
             }

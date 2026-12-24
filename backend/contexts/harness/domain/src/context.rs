@@ -1,39 +1,34 @@
-use pcode_delta::JsonValue;
 use pcode_durable_core::{ContextEdit, EntryId, EntryRecord};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::docs::ENTRY_SYSTEM;
-use crate::messages::{MessageRole, ModelMessage, ParsedMessage};
+use crate::messages::{MessageRole, ModelMessage, ToolCallRef};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryContribution {
     pub entry_id: EntryId,
-    pub messages: Vec<JsonValue>,
+    pub messages: Vec<ModelMessage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DerivedContext {
     pub head: Option<EntryId>,
-    pub messages: Vec<JsonValue>,
+    pub messages: Vec<ModelMessage>,
     pub contributions: Vec<EntryContribution>,
 }
 
 #[derive(Debug, Clone)]
 struct TaggedMessage {
     entry_id: EntryId,
-    parsed: ParsedMessage,
-    raw: JsonValue,
+    message: ModelMessage,
 }
 
-impl TaggedMessage {
-    fn from_raw(entry_id: EntryId, raw: JsonValue) -> Self {
-        let parsed = ParsedMessage::parse(&raw);
-        Self {
-            entry_id,
-            parsed,
-            raw,
-        }
-    }
+fn is_excluded_assistant(message: &ModelMessage) -> bool {
+    matches!(
+        message,
+        ModelMessage::Assistant(assistant) if assistant.is_excluded_from_context()
+    )
 }
 
 fn synthesize_missing_tool_result(
@@ -41,15 +36,15 @@ fn synthesize_missing_tool_result(
     call_id: &str,
     call_name: &str,
 ) -> TaggedMessage {
-    let raw = ModelMessage::tool_result_text(
-        call_id,
-        call_name,
-        "Tool execution interrupted or missing result",
-        true,
-    )
-    .to_json()
-    .unwrap_or(JsonValue::Null);
-    TaggedMessage::from_raw(entry_id, raw)
+    TaggedMessage {
+        entry_id,
+        message: ModelMessage::tool_result_text(
+            call_id,
+            call_name,
+            "Tool execution interrupted or missing result",
+            true,
+        ),
+    }
 }
 
 fn collect_edits<'a>(range: &[&'a EntryRecord]) -> BTreeMap<EntryId, &'a ContextEdit> {
@@ -71,7 +66,7 @@ fn push_entry_effective_messages(
     edits: &BTreeMap<EntryId, &ContextEdit>,
     out: &mut Vec<TaggedMessage>,
 ) {
-    let raw = match edits.get(&entry.id) {
+    let effective = match edits.get(&entry.id) {
         Some(ContextEdit::Omit { .. }) => return,
         Some(ContextEdit::Replace { messages, .. }) => messages.as_slice(),
         Some(_) | None => match entry.model {
@@ -79,79 +74,60 @@ fn push_entry_effective_messages(
             None => return,
         },
     };
-    for msg in raw {
-        let parsed = ParsedMessage::parse(msg);
-        if !parsed.is_excluded_assistant() {
+    for msg in effective {
+        if !is_excluded_assistant(msg) {
             out.push(TaggedMessage {
                 entry_id: entry.id,
-                parsed,
-                raw: msg.clone(),
+                message: msg.clone(),
             });
         }
     }
+}
+
+fn collect_tool_results_until_next_assistant(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<TaggedMessage>>,
+) -> (BTreeMap<String, TaggedMessage>, Vec<TaggedMessage>) {
+    let mut results_by_call: BTreeMap<String, TaggedMessage> = BTreeMap::new();
+    let mut intervening: Vec<TaggedMessage> = Vec::new();
+    while let Some(next_item) = iter.peek() {
+        if matches!(next_item.message, ModelMessage::Assistant(_)) {
+            break;
+        }
+        let Some(next_item) = iter.next() else {
+            break;
+        };
+        if let ModelMessage::ToolResult(result) = &next_item.message {
+            results_by_call
+                .entry(result.tool_call_id.clone())
+                .or_insert(next_item);
+        } else {
+            intervening.push(next_item);
+        }
+    }
+    (results_by_call, intervening)
 }
 
 fn reorder_tool_results(raw: Vec<TaggedMessage>) -> Vec<TaggedMessage> {
     let mut out = Vec::with_capacity(raw.len());
     let mut iter = raw.into_iter().peekable();
     while let Some(item) = iter.next() {
-        match item.parsed {
-            ParsedMessage::ToolResult { .. } => {}
-            ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {
-                out.push(item);
-            }
-            ParsedMessage::Assistant {
-                stop_reason,
-                has_model,
-                tool_calls,
-            } => {
+        match &item.message {
+            ModelMessage::ToolResult(_) => {}
+            ModelMessage::Assistant(assistant) => {
                 let assistant_entry_id = item.entry_id;
+                let tool_calls: Vec<ToolCallRef> = assistant
+                    .tool_calls()
+                    .map(|call| ToolCallRef {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                    })
+                    .collect();
+                out.push(item);
                 if tool_calls.is_empty() {
-                    out.push(TaggedMessage {
-                        entry_id: assistant_entry_id,
-                        parsed: ParsedMessage::Assistant {
-                            stop_reason,
-                            has_model,
-                            tool_calls,
-                        },
-                        raw: item.raw,
-                    });
                     continue;
                 }
-                out.push(TaggedMessage {
-                    entry_id: assistant_entry_id,
-                    parsed: ParsedMessage::Assistant {
-                        stop_reason,
-                        has_model,
-                        tool_calls: Vec::new(),
-                    },
-                    raw: item.raw,
-                });
-
-                let mut results_by_call: BTreeMap<String, TaggedMessage> = BTreeMap::new();
-                let mut intervening: Vec<TaggedMessage> = Vec::new();
-                while let Some(next_item) = iter.peek() {
-                    if matches!(next_item.parsed, ParsedMessage::Assistant { .. }) {
-                        break;
-                    }
-                    let Some(next_item) = iter.next() else {
-                        break;
-                    };
-                    match &next_item.parsed {
-                        ParsedMessage::ToolResult { call_id } => {
-                            if let Some(cid) = call_id {
-                                results_by_call.entry(cid.clone()).or_insert(next_item);
-                            }
-                        }
-                        ParsedMessage::System
-                        | ParsedMessage::User
-                        | ParsedMessage::Other
-                        | ParsedMessage::Assistant { .. } => {
-                            intervening.push(next_item);
-                        }
-                    }
-                }
-
+                let (mut results_by_call, intervening) =
+                    collect_tool_results_until_next_assistant(&mut iter);
                 for call in tool_calls {
                     match results_by_call.remove(&call.id) {
                         Some(matched) => out.push(matched),
@@ -164,6 +140,9 @@ fn reorder_tool_results(raw: Vec<TaggedMessage>) -> Vec<TaggedMessage> {
                 }
                 out.extend(intervening);
             }
+            ModelMessage::System(_) | ModelMessage::User(_) | _ => {
+                out.push(item);
+            }
         }
     }
     out
@@ -174,9 +153,7 @@ fn collect_system_replacement_targets(all_range: &[&EntryRecord]) -> BTreeSet<En
     for other in all_range {
         for edit in &other.edits {
             if let ContextEdit::Replace { target, messages } = edit
-                && messages
-                    .iter()
-                    .any(|m| ParsedMessage::parse_role(m) == MessageRole::System)
+                && messages.iter().any(ModelMessage::is_system)
             {
                 targets.insert(*target);
             }
@@ -190,10 +167,10 @@ fn entry_ever_carried_system(
     system_replacement_targets: &BTreeSet<EntryId>,
 ) -> bool {
     system_replacement_targets.contains(&entry.id)
-        || entry.model.as_ref().is_some_and(|msgs| {
-            msgs.iter()
-                .any(|m| ParsedMessage::parse_role(m) == MessageRole::System)
-        })
+        || entry
+            .model
+            .as_ref()
+            .is_some_and(|msgs| msgs.iter().any(ModelMessage::is_system))
 }
 
 fn find_baseline_system_entry(
@@ -248,13 +225,13 @@ fn hoist_baseline_system(messages: &mut [TaggedMessage], baseline_entry: Option<
     let target_idx = match baseline_entry {
         Some(base_id) => messages
             .iter()
-            .position(|item| item.entry_id == base_id && item.parsed.role() == MessageRole::System),
+            .position(|item| item.entry_id == base_id && item.message.is_system()),
         None => messages
             .iter()
-            .position(|item| item.parsed.role() == MessageRole::System)
+            .position(|item| item.message.is_system())
             .filter(|&idx| {
                 messages.get(..idx).is_some_and(|prefix| {
-                    prefix.iter().all(|m| m.parsed.role() == MessageRole::User)
+                    prefix.iter().all(|m| m.message.role() == MessageRole::User)
                 })
             }),
     };
@@ -281,11 +258,11 @@ fn build_contributions(messages: &[TaggedMessage]) -> Vec<EntryContribution> {
         if let Some(last) = grouped.last_mut()
             && last.entry_id == item.entry_id
         {
-            last.messages.push(item.raw.clone());
+            last.messages.push(item.message.clone());
         } else {
             grouped.push(EntryContribution {
                 entry_id: item.entry_id,
-                messages: vec![item.raw.clone()],
+                messages: vec![item.message.clone()],
             });
         }
     }
@@ -327,7 +304,7 @@ pub fn derive_context(visible_asc: &[EntryRecord]) -> DerivedContext {
     hoist_baseline_system(&mut ordered, baseline_entry);
 
     let contributions = build_contributions(&ordered);
-    let messages = ordered.into_iter().map(|item| item.raw).collect();
+    let messages = ordered.into_iter().map(|item| item.message).collect();
     DerivedContext {
         head: head_entry.map(|h| h.id),
         messages,
@@ -335,12 +312,52 @@ pub fn derive_context(visible_asc: &[EntryRecord]) -> DerivedContext {
     }
 }
 
+fn compute_system_head_metadata(
+    head: Option<EntryId>,
+    entries: &[EntryRecord],
+) -> (bool, Vec<EntryId>) {
+    let Some(head_id) = head else {
+        return (false, Vec::new());
+    };
+    let has_post_head = entries
+        .iter()
+        .any(|entry| entry.kind == ENTRY_SYSTEM && entry.id > head_id);
+    if has_post_head {
+        return (true, Vec::new());
+    }
+    let range_start = entries
+        .iter()
+        .find(|entry| entry.id == head_id)
+        .and_then(|head_entry| head_entry.head);
+    let pre_head = entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == ENTRY_SYSTEM
+                && entry.id != head_id
+                && range_start.is_none_or(|start| entry.id >= start)
+        })
+        .map(|entry| entry.id)
+        .collect();
+    (false, pre_head)
+}
+
+fn is_fast_appendable_message(message: &ModelMessage) -> bool {
+    matches!(message, ModelMessage::User(_))
+        || matches!(
+            message,
+            ModelMessage::Assistant(assistant)
+                if !assistant.is_excluded_from_context() && !assistant.has_tool_calls()
+        )
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContextWindowCache {
     head_start: Option<EntryId>,
     tail_id: Option<EntryId>,
+    has_system_after_head: bool,
+    pre_head_system_entries: Vec<EntryId>,
     active_entries: Vec<EntryRecord>,
-    derived: DerivedContext,
+    derived: Arc<DerivedContext>,
 }
 
 impl ContextWindowCache {
@@ -356,11 +373,15 @@ impl ContextWindowCache {
         };
         let tail_id = trimmed.last().map(|entry| entry.id);
         let derived = derive_context(&trimmed);
+        let (has_system_after_head, pre_head_system_entries) =
+            compute_system_head_metadata(derived.head, &trimmed);
         Self {
             head_start,
             tail_id,
+            has_system_after_head,
+            pre_head_system_entries,
             active_entries: trimmed,
-            derived,
+            derived: Arc::new(derived),
         }
     }
 
@@ -370,8 +391,39 @@ impl ContextWindowCache {
     }
 
     #[must_use]
+    pub const fn active_start(&self) -> Option<EntryId> {
+        self.head_start
+    }
+
+    #[must_use]
     pub const fn tail_id(&self) -> Option<EntryId> {
         self.tail_id
+    }
+
+    #[must_use]
+    pub const fn latest_entry_id(&self) -> Option<EntryId> {
+        self.tail_id
+    }
+
+    #[must_use]
+    pub fn head_id(&self) -> Option<EntryId> {
+        self.derived.head
+    }
+
+    #[must_use]
+    pub const fn has_system_after_head(&self) -> bool {
+        self.has_system_after_head
+    }
+
+    #[must_use]
+    pub fn pre_head_system_entries(&self) -> &[EntryId] {
+        &self.pre_head_system_entries
+    }
+
+    #[must_use]
+    pub fn baseline_system_omits(&self) -> Option<&[EntryId]> {
+        (self.derived.head.is_some() && !self.has_system_after_head)
+            .then_some(self.pre_head_system_entries.as_slice())
     }
 
     #[must_use]
@@ -380,8 +432,43 @@ impl ContextWindowCache {
     }
 
     #[must_use]
-    pub const fn derived(&self) -> &DerivedContext {
-        &self.derived
+    pub fn derived(&self) -> &DerivedContext {
+        self.derived.as_ref()
+    }
+
+    #[must_use]
+    pub fn derived_shared(&self) -> Arc<DerivedContext> {
+        Arc::clone(&self.derived)
+    }
+
+    #[must_use]
+    pub fn get_entry(&self, entry_id: EntryId) -> Option<&EntryRecord> {
+        self.active_entries
+            .iter()
+            .rev()
+            .find(|entry| entry.id == entry_id)
+    }
+
+    #[must_use]
+    pub fn derive_at(&self, cutoff: EntryId) -> Option<Arc<DerivedContext>> {
+        if self.tail_id == Some(cutoff) {
+            return Some(Arc::clone(&self.derived));
+        }
+        let head_ok = self.head_start.is_none_or(|hs| hs <= cutoff);
+        let no_later_head = !self
+            .active_entries
+            .iter()
+            .any(|entry| entry.id > cutoff && entry.head.is_some());
+        if head_ok && no_later_head {
+            let sliced: Vec<EntryRecord> = self
+                .active_entries
+                .iter()
+                .filter(|entry| entry.id <= cutoff)
+                .cloned()
+                .collect();
+            return Some(Arc::new(derive_context(&sliced)));
+        }
+        None
     }
 
     pub fn advance(&mut self, new_entries_asc: &[EntryRecord]) {
@@ -390,10 +477,12 @@ impl ContextWindowCache {
         }
         let mut needs_full_recompute = false;
         let mut appended = Vec::with_capacity(new_entries_asc.len());
+        let mut last_seen = self.tail_id;
         for entry in new_entries_asc {
-            if self.tail_id.is_some_and(|tail| entry.id <= tail) {
+            if last_seen.is_some_and(|tail| entry.id <= tail) {
                 continue;
             }
+            last_seen = Some(entry.id);
             if entry.head.is_some() || !entry.edits.is_empty() || entry.kind == ENTRY_SYSTEM {
                 needs_full_recompute = true;
             }
@@ -403,50 +492,32 @@ impl ContextWindowCache {
             return;
         }
 
-        let can_fast_append =
-            !needs_full_recompute
-                && !self.active_entries.is_empty()
-                && appended.iter().all(|entry| {
-                    entry.model.as_ref().is_none_or(|msgs| {
-                        msgs.iter().all(|m| {
-                            matches!(
-                                ParsedMessage::parse_role(m),
-                                MessageRole::User | MessageRole::Other
-                            ) || matches!(
-                                ParsedMessage::parse(m),
-                                ParsedMessage::Assistant {
-                                    has_model: true,
-                                    stop_reason: Some(reason),
-                                    ref tool_calls,
-                                } if !reason.is_excluded_from_context() && tool_calls.is_empty()
-                            )
-                        })
-                    })
-                })
-                && self.derived.messages.last().is_none_or(|last| {
-                    match ParsedMessage::parse(last) {
-                        ParsedMessage::Assistant { tool_calls, .. } => tool_calls.is_empty(),
-                        ParsedMessage::System
-                        | ParsedMessage::User
-                        | ParsedMessage::ToolResult { .. }
-                        | ParsedMessage::Other => true,
-                    }
-                });
+        let can_fast_append = !needs_full_recompute
+            && !self.active_entries.is_empty()
+            && appended.iter().all(|entry| {
+                entry
+                    .model
+                    .as_ref()
+                    .is_none_or(|msgs| msgs.iter().all(is_fast_appendable_message))
+            })
+            && self.derived.messages.last().is_none_or(
+                |last| !matches!(last, ModelMessage::Assistant(asst) if asst.has_tool_calls()),
+            );
 
         self.tail_id = appended.last().map(|entry| entry.id);
         if can_fast_append {
+            let derived = Arc::make_mut(&mut self.derived);
             for entry in appended {
                 if let Some(ref msgs) = entry.model {
                     let mut contrib_msgs = Vec::with_capacity(msgs.len());
                     for msg in msgs {
-                        let parsed = ParsedMessage::parse(msg);
-                        if !parsed.is_excluded_assistant() {
-                            self.derived.messages.push(msg.clone());
+                        if !is_excluded_assistant(msg) {
+                            derived.messages.push(msg.clone());
                             contrib_msgs.push(msg.clone());
                         }
                     }
                     if !contrib_msgs.is_empty() {
-                        self.derived.contributions.push(EntryContribution {
+                        derived.contributions.push(EntryContribution {
                             entry_id: entry.id,
                             messages: contrib_msgs,
                         });
@@ -463,6 +534,11 @@ impl ContextWindowCache {
             self.active_entries
                 .retain(|entry| entry.id >= new_head_start);
         }
-        self.derived = derive_context(&self.active_entries);
+        let next_derived = derive_context(&self.active_entries);
+        let (has_system_after_head, pre_head_system_entries) =
+            compute_system_head_metadata(next_derived.head, &self.active_entries);
+        self.has_system_after_head = has_system_after_head;
+        self.pre_head_system_entries = pre_head_system_entries;
+        self.derived = Arc::new(next_derived);
     }
 }

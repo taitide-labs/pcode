@@ -1,8 +1,8 @@
 use pcode_contracts_core::AbortScope;
 use pcode_durable_engine::{
     AbortReason, CommitOptions, ConversationId, ConversationRecord, SessionError, StorageWrite,
-    SubmissionStatus, TaskEnvelopeData, TaskId, TaskRecord, TaskScheduler, TaskStatus, WatchEnd,
-    WriteTx, ordinary_conversation_live_tasks,
+    SubmissionStatus, TaskId, TaskRecord, TaskScheduler, TaskStatus, WatchEnd, WriteTx,
+    ordinary_conversation_live_tasks,
 };
 use pcode_harness_domain::{
     DOC_INBOX, HarnessError, InboxState, UnansweredReason, inbox_doc_spec, withdraw_on_abort,
@@ -57,7 +57,7 @@ fn collect_reached_conversations(
                 if !include_background && task.background {
                     continue;
                 }
-                if task.status != TaskStatus::Terminal && visited_tasks.insert(task.id) {
+                if task.status() != TaskStatus::Terminal && visited_tasks.insert(task.id) {
                     task_queue.push_back(task.id);
                 }
             }
@@ -66,7 +66,7 @@ fn collect_reached_conversations(
             if let Some(children) = children_by_task.get(&tid) {
                 for child in children {
                     if !child.background
-                        && child.status != TaskStatus::Terminal
+                        && child.status() != TaskStatus::Terminal
                         && visited_tasks.insert(child.id)
                     {
                         task_queue.push_back(child.id);
@@ -156,17 +156,15 @@ pub async fn abort_conversation(
                     let Some(mut rec) = w.candidate_task(tid)? else {
                         continue;
                     };
-                    if rec.status == TaskStatus::Terminal {
+                    if rec.status() == TaskStatus::Terminal {
                         continue;
                     }
-                    let mut env = TaskEnvelopeData::from_record(&rec)?;
                     let upgrading =
-                        rec.abort_requested && env.abort_reason == Some(AbortReason::Restart);
+                        rec.abort_requested && rec.abort_reason == Some(AbortReason::Restart);
                     if !rec.abort_requested || upgrading {
                         rec.abort_requested = true;
                         rec.restarts = 0;
-                        env.abort_reason = None;
-                        env.write_into(&mut rec)?;
+                        rec.abort_reason = None;
                         w.upsert_task(rec.clone())?;
                         marked.push(rec.id);
                     }
@@ -198,13 +196,13 @@ fn conversation_is_idle(
 
 fn session_is_idle(scope: AbortScope, tasks_by_id: &BTreeMap<TaskId, TaskRecord>) -> bool {
     let include_background = matches!(scope, AbortScope::IncludeBackground);
-    tasks_by_id
-        .values()
-        .all(|task| task.status == TaskStatus::Terminal || (!include_background && task.background))
+    tasks_by_id.values().all(|task| {
+        task.status() == TaskStatus::Terminal || (!include_background && task.background)
+    })
 }
 
 fn apply_graph_writes(
-    writes: Vec<StorageWrite>,
+    writes: &[StorageWrite],
     tasks_by_id: &mut BTreeMap<TaskId, TaskRecord>,
     convs_by_id: &mut BTreeMap<ConversationId, ConversationRecord>,
 ) -> bool {
@@ -212,11 +210,11 @@ fn apply_graph_writes(
     for write in writes {
         match write {
             StorageWrite::Task { value } => {
-                tasks_by_id.insert(value.id, value);
+                tasks_by_id.insert(value.id, value.clone());
                 relevant = true;
             }
             StorageWrite::Conversation { value } => {
-                convs_by_id.insert(value.id, value);
+                convs_by_id.insert(value.id, value.clone());
                 relevant = true;
             }
             StorageWrite::Entry { .. }
@@ -260,9 +258,27 @@ pub async fn wait_for_conversation_idle(
     loop {
         match commits.next_commit().await {
             Ok(publication) => {
-                if apply_graph_writes(publication.writes, &mut tasks_by_id, &mut convs_by_id)
+                if apply_graph_writes(&publication.writes, &mut tasks_by_id, &mut convs_by_id)
                     && conversation_is_idle(conversation_id, scope, &tasks_by_id, &convs_by_id)
                 {
+                    return Ok(());
+                }
+            }
+            Err(WatchEnd::Lagged) => {
+                commits = session.observe_commits()?;
+                tasks_by_id = session
+                    .scan_active_tasks()
+                    .await?
+                    .into_iter()
+                    .map(|t| (t.id, t))
+                    .collect();
+                convs_by_id = session
+                    .scan_all_conversations()
+                    .await?
+                    .into_iter()
+                    .map(|c| (c.id, c))
+                    .collect();
+                if conversation_is_idle(conversation_id, scope, &tasks_by_id, &convs_by_id) {
                     return Ok(());
                 }
             }
@@ -300,9 +316,21 @@ pub async fn wait_for_session_idle(
     loop {
         match commits.next_commit().await {
             Ok(publication) => {
-                if apply_graph_writes(publication.writes, &mut tasks_by_id, &mut convs_by_id)
+                if apply_graph_writes(&publication.writes, &mut tasks_by_id, &mut convs_by_id)
                     && session_is_idle(scope, &tasks_by_id)
                 {
+                    return Ok(());
+                }
+            }
+            Err(WatchEnd::Lagged) => {
+                commits = session.observe_commits()?;
+                tasks_by_id = session
+                    .scan_active_tasks()
+                    .await?
+                    .into_iter()
+                    .map(|t| (t.id, t))
+                    .collect();
+                if session_is_idle(scope, &tasks_by_id) {
                     return Ok(());
                 }
             }

@@ -13,9 +13,9 @@ use pcode_extension::{
     AfterToolsDecision, AssistantMessage, BatchConversationTarget, BoxFuture, ExtensionBundle,
     ExtensionCommitBatch, ExtensionCommitReceipt, ExtensionError, ExtensionHooks,
     ExtensionMetadata, ExtensionSubmitDraft, ExtensionTaskHandler, ExtensionTaskRuntime,
-    ExtensionTaskStep, ExtensionWriteOp, HookContext, HookTaskRequest, LocalConvRef, ModelMessage,
-    OnAbortPolicy, OutputRetain, ReplayPolicy, RunEnd, RunEndContext, RunSummary, ToolControl,
-    ToolDescriptor, ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolOutputLimits,
+    ExtensionTaskStep, ExtensionWriteOp, HookContext, HookTaskRequest, ModelMessage, OnAbortPolicy,
+    OutputRetain, ReplayPolicy, RunEnd, RunEndContext, RunSummary, ToolControl, ToolDescriptor,
+    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolOutputLimits, ToolWrapContext,
     UserContentBlock, WhenBusy, WhenIdle, YieldHookDecision,
 };
 use pcode_harness_adapters::Harness;
@@ -85,7 +85,7 @@ impl ToolHandler for SpawnBatchTool {
     fn execute<'a>(
         &'a self,
         _args: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let receipt_slot = Arc::clone(&self.receipt_slot);
         Box::pin(async move {
@@ -99,13 +99,10 @@ impl ToolHandler for SpawnBatchTool {
                 background: true,
                 abandon_on_restart: false,
             });
-            let _ = batch.push(ExtensionWriteOp::CreateOwnedConversation {
-                agent_patch: None,
-                initial_submit: None,
-            });
+            let child_ref = batch.create_owned_conversation(None, None);
             let _ = batch.push(ExtensionWriteOp::CreateTask {
                 key: Some("child-key".to_owned()),
-                conversation: BatchConversationTarget::Created(LocalConvRef(0)),
+                conversation: BatchConversationTarget::Created(child_ref),
                 kind: "ext.bg.worker".to_owned(),
                 input: json!({ "mode": "child" }),
                 background: false,
@@ -208,7 +205,7 @@ async fn commit_batch_create_task_allows_background_and_created_child_conversati
         assert!(bg_task.background);
         assert_eq!(bg_task.owner_task_id, None);
         assert_eq!(bg_task.conversation_id, cid);
-        assert_eq!(bg_task.status, TaskStatus::Terminal);
+        assert_eq!(bg_task.status(), TaskStatus::Terminal);
 
         let child_task = env
             .harness
@@ -220,7 +217,7 @@ async fn commit_batch_create_task_allows_background_and_created_child_conversati
         assert!(!child_task.background);
         assert_eq!(child_task.owner_task_id, None);
         assert_eq!(child_task.conversation_id, child_cid);
-        assert_eq!(child_task.status, TaskStatus::Terminal);
+        assert_eq!(child_task.status(), TaskStatus::Terminal);
 
         assert_harness_invariants(&env.harness, child_cid).await;
         (env, cid)
@@ -247,11 +244,10 @@ async fn append_live_text_delta(
     delta: &'static str,
     persistence: Persistence,
 ) -> Result<(), pcode_durable_engine::SessionError> {
-    let addr = DocumentAddress {
-        kind: DOC_LIVE.to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    };
+    let addr = DocumentAddress::try_new(DOC_LIVE, DocumentScopeKey::Conversation(cid), None)
+        .map_err(|err| pcode_durable_engine::SessionError::InvalidTaskState {
+            detail: err.to_string(),
+        })?;
     let spec = live_doc_spec();
     harness
         .session()
@@ -284,11 +280,10 @@ async fn set_live_generation_message(
     value: JsonValue,
     persistence: Persistence,
 ) -> Result<(), pcode_durable_engine::SessionError> {
-    let addr = DocumentAddress {
-        kind: DOC_LIVE.to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    };
+    let addr = DocumentAddress::try_new(DOC_LIVE, DocumentScopeKey::Conversation(cid), None)
+        .map_err(|err| pcode_durable_engine::SessionError::InvalidTaskState {
+            detail: err.to_string(),
+        })?;
     let spec = live_doc_spec();
     harness
         .session()
@@ -618,7 +613,7 @@ impl ToolHandler for QueueResetTool {
     fn execute<'a>(
         &'a self,
         _args: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let harness = self.harness.clone();
         let cid = ctx.conversation_id();
@@ -799,7 +794,7 @@ impl ToolHandler for NoopTool {
     fn execute<'a>(
         &'a self,
         _args: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async { Ok(ToolExecutionOutput::text("ok")) })
     }
@@ -939,7 +934,7 @@ impl ToolHandler for StreamingTruncTool {
     fn execute<'a>(
         &'a self,
         _args: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async move {
             ctx.report_output(
@@ -974,11 +969,12 @@ impl ExtensionHooks for InspectSlotAfterToolsHook {
     ) -> BoxFuture<'a, Result<AfterToolsDecision, ExtensionError>> {
         let observed = Arc::clone(&self.observed_drops);
         Box::pin(async move {
-            let addr = DocumentAddress {
-                kind: DOC_LIVE.to_owned(),
-                scope: DocumentScopeKey::Conversation(ctx.conversation_id()),
-                key: None,
-            };
+            let addr = DocumentAddress::try_new(
+                DOC_LIVE,
+                DocumentScopeKey::Conversation(ctx.conversation_id()),
+                None,
+            )
+            .map_err(|err| ExtensionError::invalid_input(err.to_string()))?;
             if let Some(doc) = ctx.snapshot_doc(&addr).await?
                 && let Ok(live) =
                     serde_json::from_value::<LiveState>(JsonValue::Object((*doc).clone()))
@@ -1098,7 +1094,7 @@ async fn collect_hook_entries(
 }
 
 async fn collect_tool_conv_entries(
-    ctx: &dyn ToolExecutionContext,
+    ctx: &ToolExecutionContext<'_>,
     cid: ConversationId,
     order: ScanOrder,
     limit: usize,
@@ -1184,7 +1180,7 @@ impl ToolHandler for ForkInspectTool {
     fn execute<'a>(
         &'a self,
         _args: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let target_cid = Arc::clone(&self.target_cid);
         let obs = Arc::clone(&self.obs);
@@ -1572,11 +1568,10 @@ fn seed_stale_write_and_apply_boundary(
             entry: encode_entry_draft(&stale_draft),
         }],
     };
-    let addr = DocumentAddress {
-        kind: DOC_INBOX.to_owned(),
-        scope: DocumentScopeKey::Conversation(cid),
-        key: None,
-    };
+    let addr = DocumentAddress::try_new(DOC_INBOX, DocumentScopeKey::Conversation(cid), None)
+        .map_err(|err| pcode_durable_engine::SessionError::InvalidTaskState {
+            detail: err.to_string(),
+        })?;
     if let Some(doc_id) = w.find_doc_id(&addr)?
         && let Ok(inbox_val) = serde_json::to_value(&inbox)
     {

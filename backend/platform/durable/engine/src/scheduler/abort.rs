@@ -1,6 +1,6 @@
 use pcode_durable_core::{
-    AbortReason, AbortScope, ActiveTaskGraph, ConversationId, SessionError, TaskEnvelopeData,
-    TaskId, TaskOutcome, TaskStatus, ordinary_conversation_live_tasks,
+    AbortReason, AbortScope, ActiveTaskGraph, ConversationId, SessionError, TaskId, TaskOutcome,
+    TaskStatus, ordinary_conversation_live_tasks,
 };
 
 use crate::CommitOptions;
@@ -28,7 +28,7 @@ pub(super) async fn abort_task(
             let Some(record) = tx.task(task_id)? else {
                 return Ok(tx.read_only(AbortTaskResult::NotFound));
             };
-            if record.status == TaskStatus::Terminal {
+            if record.status() == TaskStatus::Terminal {
                 return Ok(tx.read_only(AbortTaskResult::AlreadyTerminal));
             }
             tx.write(move |w| {
@@ -38,22 +38,20 @@ pub(super) async fn abort_task(
                 );
                 let has_children = graph.has_live_ordinary_owned_work(task_id);
                 let mut target = record;
-                let mut env = TaskEnvelopeData::from_record(&target)?;
                 let upgrading_from_restart =
-                    target.abort_requested && env.abort_reason == Some(AbortReason::Restart);
+                    target.abort_requested && target.abort_reason == Some(AbortReason::Restart);
                 if !target.abort_requested || upgrading_from_restart {
                     target.abort_requested = true;
                     target.restarts = 0;
-                    env.abort_reason = None;
+                    target.abort_reason = None;
                 }
 
                 if !has_children
                     && !is_in_flight
-                    && target.status != TaskStatus::Completing
+                    && target.status() != TaskStatus::Completing
                     && let ResolvedHandler::Blocked(reason) =
                         resolve_handler_for_task(&registry, &target)
                 {
-                    env.write_into(&mut target)?;
                     w.upsert_task(target.clone())?;
                     let _settled = write_scheduler_outcome(
                         w,
@@ -67,7 +65,6 @@ pub(super) async fn abort_task(
                     return Ok(AbortTaskResult::Orphaned);
                 }
 
-                env.write_into(&mut target)?;
                 w.upsert_task(target)?;
                 Ok(AbortTaskResult::Marked)
             })
@@ -118,17 +115,15 @@ pub(super) async fn abort_conversation(
                     let Some(mut rec) = w.candidate_task(tid)? else {
                         continue;
                     };
-                    if rec.status == TaskStatus::Terminal {
+                    if rec.status() == TaskStatus::Terminal {
                         continue;
                     }
-                    let mut env = TaskEnvelopeData::from_record(&rec)?;
                     let upgrading =
-                        rec.abort_requested && env.abort_reason == Some(AbortReason::Restart);
+                        rec.abort_requested && rec.abort_reason == Some(AbortReason::Restart);
                     if !rec.abort_requested || upgrading {
                         rec.abort_requested = true;
                         rec.restarts = 0;
-                        env.abort_reason = None;
-                        env.write_into(&mut rec)?;
+                        rec.abort_reason = None;
                         w.upsert_task(rec)?;
                         marked.push(tid);
                     }

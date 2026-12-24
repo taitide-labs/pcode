@@ -12,8 +12,8 @@ use pcode_durable_engine::{
 use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_domain::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, DOC_INBOX, DOC_LIVE,
-    DOC_PROVIDER, InboxState, LiveState, ModelMessage, ModelUsage, ParsedMessage, ProviderState,
-    ToolCallBlock, UserContentBlock,
+    DOC_PROVIDER, InboxState, LiveState, ModelMessage, ModelUsage, ProviderState, ToolCallBlock,
+    UserContentBlock,
 };
 use pcode_harness_features::ModelResponse;
 use pcode_harness_public::{
@@ -147,27 +147,23 @@ pub(crate) fn input_draft(
     }
 }
 
-pub(crate) fn message_text(raw: &JsonValue) -> String {
-    match ModelMessage::from_json(raw) {
-        Ok(ModelMessage::User(u)) => u.text_content(),
-        Ok(ModelMessage::Assistant(a)) => a.text_content(),
-        Ok(ModelMessage::ToolResult(t)) => t.text_content(),
-        Ok(ModelMessage::System(s)) => {
+pub(crate) fn message_text(msg: &ModelMessage) -> String {
+    match msg {
+        ModelMessage::User(u) => u.text_content(),
+        ModelMessage::Assistant(a) => a.text_content(),
+        ModelMessage::ToolResult(t) => t.text_content(),
+        ModelMessage::System(s) => {
             if s.content.is_empty() {
                 s.sections
-                    .into_iter()
-                    .filter_map(|(_, val)| val)
+                    .iter()
+                    .filter_map(|(_, val)| val.as_deref())
                     .collect::<Vec<_>>()
                     .join("\n\n")
             } else {
-                s.content
+                s.content.clone()
             }
         }
-        Ok(_) | Err(_) => raw
-            .get("content")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -221,7 +217,7 @@ async fn assert_global_ids_and_acyclic_graph(harness: &Harness, view: &Conversat
             "global record ID collision on task {}",
             task.id.get()
         );
-        if task.status != TaskStatus::Terminal {
+        if task.status() != TaskStatus::Terminal {
             let cycle = detect_wait_cycle(task.id, &[], &all_tasks, &all_convs);
             assert!(
                 cycle.is_none(),
@@ -250,7 +246,7 @@ async fn assert_live_and_inbox_consistency(harness: &Harness, view: &Conversatio
                 .await
                 .expect("oracle: get generation task");
             assert!(
-                task.is_some_and(|t| t.status != TaskStatus::Terminal),
+                task.is_some_and(|t| t.status() != TaskStatus::Terminal),
                 "sys.live.run references a missing or terminal generation task"
             );
         }
@@ -261,7 +257,7 @@ async fn assert_live_and_inbox_consistency(harness: &Harness, view: &Conversatio
                 .await
                 .expect("oracle: get compaction task");
             assert!(
-                task.is_some_and(|t| t.status != TaskStatus::Terminal),
+                task.is_some_and(|t| t.status() != TaskStatus::Terminal),
                 "sys.live.compactions references a missing or terminal task"
             );
         }
@@ -293,35 +289,29 @@ async fn assert_derived_context_integrity(harness: &Harness, cid: ConversationId
         .expect("oracle: derive context");
     let mut seen_call_ids = BTreeSet::new();
     for msg in &ctx.messages {
-        match ParsedMessage::parse(msg) {
-            ParsedMessage::Assistant {
-                has_model,
-                stop_reason,
-                tool_calls,
-            } => {
+        match msg {
+            ModelMessage::Assistant(assistant) => {
                 assert!(
-                    has_model,
+                    assistant.has_model_identity(),
                     "assistant message without model identity leaked into derived context"
                 );
-                if let Some(reason) = stop_reason {
-                    assert!(
-                        !reason.is_excluded_from_context(),
-                        "excluded assistant stopReason {reason:?} leaked into derived context"
-                    );
-                }
-                for call in tool_calls {
-                    let _ = seen_call_ids.insert(call.id);
-                }
-            }
-            ParsedMessage::ToolResult { call_id } => {
-                if let Some(id) = call_id {
-                    assert!(
-                        seen_call_ids.contains(&id),
-                        "orphan toolResult found in derived context without preceding assistant toolCall: {id}"
-                    );
+                assert!(
+                    !assistant.stop_reason.is_excluded_from_context(),
+                    "excluded assistant stopReason {:?} leaked into derived context",
+                    assistant.stop_reason
+                );
+                for call in assistant.tool_calls() {
+                    let _ = seen_call_ids.insert(call.id.clone());
                 }
             }
-            ParsedMessage::System | ParsedMessage::User | ParsedMessage::Other => {}
+            ModelMessage::ToolResult(result) if !result.tool_call_id.is_empty() => {
+                assert!(
+                    seen_call_ids.contains(&result.tool_call_id),
+                    "orphan toolResult found in derived context without preceding assistant toolCall: {}",
+                    result.tool_call_id
+                );
+            }
+            ModelMessage::System(_) | ModelMessage::User(_) | ModelMessage::ToolResult(_) | _ => {}
         }
     }
 }
@@ -374,11 +364,10 @@ pub(crate) async fn all_entries(harness: &Harness, cid: ConversationId) -> Vec<E
 pub(crate) async fn read_provider_state(harness: &Harness, cid: ConversationId) -> ProviderState {
     let doc = harness
         .session()
-        .snapshot_doc(&DocumentAddress {
-            kind: DOC_PROVIDER.to_owned(),
-            scope: DocumentScopeKey::Conversation(cid),
-            key: None,
-        })
+        .snapshot_doc(
+            &DocumentAddress::try_new(DOC_PROVIDER, DocumentScopeKey::Conversation(cid), None)
+                .expect("valid sys.provider address"),
+        )
         .await
         .expect("read provider doc")
         .expect("provider doc exists");

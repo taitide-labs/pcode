@@ -7,6 +7,7 @@ mod error;
 mod op;
 mod path;
 mod pending;
+mod streaming_json;
 mod tracker;
 mod wire;
 
@@ -16,6 +17,9 @@ pub use error::DeltaError;
 pub use op::{Op, Permutation, is_base, is_replace, op_at};
 pub use path::{NonEmptyPath, Path, PathKey, RESERVED_SEGMENTS, Segment};
 pub use pending::{MAX_PENDING_OPS, PendingOps, PendingTake};
+pub use streaming_json::{
+    DEFAULT_MAX_STREAMING_JSON_BYTES, DEFAULT_MAX_STREAMING_JSON_DEPTH, StreamingJsonParser,
+};
 pub use tracker::{Change, Prepared, Tracker, track};
 pub use wire::{Decoder, Encoder, PathRef, WireOp};
 

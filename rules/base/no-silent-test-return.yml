@@ -4,7 +4,8 @@ severity: error
 files:
   - "**/tests.rs"
   - "**/tests/**/*.rs"
-message: "测试中严禁使用 `else { return; }` 静默早退（会导致失败被误判为通过）；请使用 `.expect(...)` 或显式断言使失败直接暴露"
+  - "**/kani_proofs.rs"
+message: "测试与 Kani 证明中严禁使用 `else { return; }` 静默早退（会导致失败或空真被误判为通过）；请使用 `.expect(...)` 或显式断言使失败直接暴露"
 rule:
   kind: let_declaration
   has:

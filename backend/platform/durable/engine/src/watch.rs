@@ -1,13 +1,17 @@
 use pcode_delta::{JsonObject, JsonValue, Op, PendingOps, PendingTake};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc};
 
 use crate::{Seq, StorageWrite};
 
+pub(crate) const OBSERVER_CHANNEL_CAPACITY: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEnd {
     Stopped,
     Ended,
+    Lagged,
     Failed { detail: String },
 }
 
@@ -173,54 +177,139 @@ pub struct CommitPublication {
 }
 
 #[derive(Debug)]
-pub struct CommitObservation {
-    rx: mpsc::UnboundedReceiver<CommitEvent>,
-    ended: Option<WatchEnd>,
+struct ObserverSharedState {
+    lagged: AtomicBool,
+    end: Mutex<Option<WatchEnd>>,
 }
 
 #[derive(Debug)]
 pub(crate) enum CommitEvent {
-    Commit(CommitPublication),
+    Commit(Arc<CommitPublication>),
     End(WatchEnd),
 }
 
-impl CommitObservation {
-    pub(crate) fn new(rx: mpsc::UnboundedReceiver<CommitEvent>) -> Self {
-        Self { rx, ended: None }
+#[derive(Debug)]
+pub(crate) struct ObserverSender {
+    tx: mpsc::Sender<CommitEvent>,
+    shared: Arc<ObserverSharedState>,
+}
+
+impl ObserverSender {
+    pub(crate) fn try_send_commit(&self, publication: Arc<CommitPublication>) -> bool {
+        match self.tx.try_send(CommitEvent::Commit(publication)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.shared.lagged.store(true, Ordering::Release);
+                if let Ok(mut guard) = self.shared.end.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(WatchEnd::Lagged);
+                }
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
-    pub async fn next_commit(&mut self) -> Result<CommitPublication, WatchEnd> {
+    pub(crate) fn end(self, end: &WatchEnd) {
+        if let Ok(mut guard) = self.shared.end.lock()
+            && guard.is_none()
+        {
+            *guard = Some(end.clone());
+        }
+        let _sent = self.tx.try_send(CommitEvent::End(end.clone()));
+    }
+}
+
+#[derive(Debug)]
+pub struct CommitObservation {
+    rx: mpsc::Receiver<CommitEvent>,
+    shared: Arc<ObserverSharedState>,
+    ended: Option<WatchEnd>,
+}
+
+impl CommitObservation {
+    pub(crate) fn channel() -> (ObserverSender, Self) {
+        let (tx, rx) = mpsc::channel(OBSERVER_CHANNEL_CAPACITY);
+        let shared = Arc::new(ObserverSharedState {
+            lagged: AtomicBool::new(false),
+            end: Mutex::new(None),
+        });
+        let sender = ObserverSender {
+            tx,
+            shared: Arc::clone(&shared),
+        };
+        let obs = Self {
+            rx,
+            shared,
+            ended: None,
+        };
+        (sender, obs)
+    }
+
+    fn resolve_disconnected(&mut self) -> WatchEnd {
+        let end = self
+            .shared
+            .end
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or(WatchEnd::Ended);
+        self.ended = Some(end.clone());
+        end
+    }
+
+    fn check_lagged(&mut self) -> Option<WatchEnd> {
+        if self.shared.lagged.load(Ordering::Acquire) {
+            self.rx.close();
+            self.ended = Some(WatchEnd::Lagged);
+            return Some(WatchEnd::Lagged);
+        }
+        None
+    }
+
+    pub async fn next_commit(&mut self) -> Result<Arc<CommitPublication>, WatchEnd> {
         if let Some(end) = &self.ended {
             return Err(end.clone());
         }
+        if let Some(lag) = self.check_lagged() {
+            return Err(lag);
+        }
         match self.rx.recv().await {
-            Some(CommitEvent::Commit(pub_item)) => Ok(pub_item),
+            Some(CommitEvent::Commit(pub_item)) => {
+                if let Some(lag) = self.check_lagged() {
+                    return Err(lag);
+                }
+                Ok(pub_item)
+            }
             Some(CommitEvent::End(end)) => {
                 self.ended = Some(end.clone());
                 Err(end)
             }
-            None => {
-                self.ended = Some(WatchEnd::Ended);
-                Err(WatchEnd::Ended)
-            }
+            None => Err(self.resolve_disconnected()),
         }
     }
 
-    pub fn try_next_commit(&mut self) -> Option<Result<CommitPublication, WatchEnd>> {
+    pub fn try_next_commit(&mut self) -> Option<Result<Arc<CommitPublication>, WatchEnd>> {
         if let Some(end) = &self.ended {
             return Some(Err(end.clone()));
         }
+        if let Some(lag) = self.check_lagged() {
+            return Some(Err(lag));
+        }
         match self.rx.try_recv() {
-            Ok(CommitEvent::Commit(pub_item)) => Some(Ok(pub_item)),
+            Ok(CommitEvent::Commit(pub_item)) => {
+                if let Some(lag) = self.check_lagged() {
+                    return Some(Err(lag));
+                }
+                Some(Ok(pub_item))
+            }
             Ok(CommitEvent::End(end)) => {
                 self.ended = Some(end.clone());
                 Some(Err(end))
             }
             Err(mpsc::error::TryRecvError::Empty) => None,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                self.ended = Some(WatchEnd::Ended);
-                Some(Err(WatchEnd::Ended))
-            }
+            Err(mpsc::error::TryRecvError::Disconnected) => Some(Err(self.resolve_disconnected())),
         }
     }
 

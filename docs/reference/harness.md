@@ -29,7 +29,7 @@ flowchart TB
     Sqlite --> DurableCore
 ```
 
-- **正交协议层**：模型供应商抽象与动态热注册 `ModelRouter` 位于独立零 I/O 包 `contracts/model`（[ADR-0006](/docs/adr/0006-orthogonal-model-protocol-contract.md)）；扩展契约与声明式提交批位于 `contracts/extension`（[ADR-0003](/docs/adr/0003-versioned-extension-contract.md)）；纯值记录 DTO 与零 `tokio` 异步 `CancelToken` 位于 `contracts/core` 并由 `durable/core` 原样重导出。
+- **正交协议层**：模型供应商抽象与动态热注册 `ModelRouter` 位于独立零 I/O 包 `contracts/model`（[ADR-0006](/docs/adr/0006-orthogonal-model-protocol-contract.md)）；扩展契约与声明式提交批位于 `contracts/extension`（[ADR-0003](/docs/adr/0003-versioned-extension-contract.md)）；纯值记录 DTO、标准 LLM 消息与计费值类型（[ADR-0010](/docs/adr/0010-typed-entry-model-and-core-messages.md)）及零 `tokio` 异步 `CancelToken` 位于 `contracts/core` 并由 `contracts/model` 与 `durable/core` 原样重导出。
 - **SQLite 依赖收口**：`pcode-durable-sqlite` 仅在最外层 `backend/runtime` 装配，不进入 `harness/adapters` 常规依赖，保持 `Harness` 编排层与具体存储实现解耦。
 - **保留命名空间**：所有内置条目、文档、任务与信号键统一保留 `sys.` 前缀，外部扩展不得占用。
 - **纯领域隔离**：`harness/domain` 仅依赖纯契约与 `durable/core` 纯记录模型，严禁引入 `tokio`、`Session` 或外部 I/O（见 [ADR-0004](/docs/adr/0004-extract-durable-platform-engine.md)）。
@@ -62,7 +62,7 @@ flowchart TB
 
 ### 4.1 五步确定性派生
 
-可见条目先解析为 `pcode-model` 四块强类型消息模型，再纯函数式投影为模型请求消息，严格按五步执行：
+可见条目在存储边界即强类型化为 `pcode-contracts-core` / `pcode-model` 四块多模态 `ModelMessage`（`EntryRecord.model: Option<Vec<ModelMessage>>`、`DerivedContext.messages: Vec<ModelMessage>`，非标扩展与 UI 数据统一存放于 `EntryRecord.data`），再纯函数式投影为模型请求消息，严格按五步执行：
 
 1. **逻辑头截断**：找到可见序列中最后一个带 `head` 的条目 `H`，仅保留 `H` 及其 `H.head..` 活跃区间，忽略区间内旧 `head`。
 2. **追加式覆写**：按录入顺序叠加 `ContextEdit`（`Omit` / `Replace`），同一目标以最后一条为准。
@@ -77,7 +77,7 @@ flowchart TB
 - **原地重载**：`ExtensionRegistry::register()` 原子校验单扩展内工具与段落键唯一、全局任务名唯一且不占用 `sys.`；通过后原地替换并保持安装顺序、注销旧版已移除的任务处理器并唤醒挂起门禁；卸载重装追加末尾。
 - **`SelectionFilter` 与 `AgentPatch` 子会话继承**：`AgentState` 的 `extensions`、`tools` 与 `model_tools` 使用 `SelectionFilter`（`Exact(Vec<String>) | Patch { add, remove }`）。代理配置持久化于会话文档 `sys.agent`（`Rewindable + AsOf`）。新建 `task-owned` 子会话先复制 owner 所在会话的 `sys.agent`，再通过 `AgentPatch`（每字段采用 `FieldPatch::Unchanged | Set | Clear`）执行字段级合并覆写；无 owner 顶层会话基于默认值应用补丁。
 - **有序段落、保序工具列表与 `ModelToolDeclaration` 前缀缓存隔离**：`SystemMessage.sections` 采用有序 `Vec<(String, Option<String>)>`，严格按扩展注册序渲染，后装同名键原地覆写，`instructions` 恒在末尾。模型可见工具严格按扩展非延迟声明序排列，通过 `AddTools` 解锁的延迟工具按 `AgentState.added_tools` 顺序追加在末尾，严禁按字典序重排破坏前缀缓存。工具声明经 `ToolDescriptor::to_model_declaration()` 剥离应用元数据，仅保留 `name`、`description` 与 `parameters_schema`。只要段落文本与模型工具声明无实质变化，**绝不追加新 `sys.system`**。`Prepare` 阶段先计算待写 `PromptDiff` 再评估压缩阈值；生成的 `sys.system` 条目将 `SystemMessage.content` 置空且不在 `EntryDraft.data` 中重复保存第二份 `PromptDiff`。若活跃上下文存在 `head` 且其后尚无 `sys.system`，`Prepare` 写入完整基线并对活跃区间内更早的旧 `sys.system` 追加 `ContextEdit::Omit`。
-- **增量上下文窗口缓存（`ContextWindowCache`）**：按会话缓存活跃头起点、已定型不可变消息前缀与增量尾窗口，`Prepare`、`Request` 与 `Settle` 共享增量投影，避免每轮重复全表扫描历史条目；冷启动时通过 `idx_entries_active_heads` 部分索引直接定位活跃起点。
+- **增量上下文窗口缓存（`ContextWindowCache`）**：按会话缓存活跃头起点、已定型不可变消息前缀与增量尾窗口，对外返回不可变 `Arc` 共享视图，`Prepare` 阶段仅读取必要元信息不再深拷贝整段历史，`Prepare`、`Request` 与 `Settle` 共享强类型消息增量投影；冷启动时通过 `idx_entries_active_heads` 部分索引直接定位活跃起点。
 - **模型路由与原生载荷改写**：`Harness` 通过线程安全 `ModelRouter` 按 `ModelRef.provider` 动态分发并支持运行时热注册；`before_provider_request` 经 `ModelCallOptions::on_payload` 作用于厂商原生线级请求载荷（含重试重建载荷时重跑）；`ModelInfo.context_window` 支撑窗口自适应的后台与阻塞压缩阈值。
 - **提供商亲和**：每个新会话与分叉会话在 `sys.provider`（`Latest + Initial`）中生成确定性可追踪的 `session_id`，供生成与压缩请求维持上游缓存亲和性。
 
@@ -87,6 +87,7 @@ flowchart TB
 
 | 钩子 | 切点与容错语义 |
 | --- | --- |
+| `on_conversation_created` | 新建或分叉会话的同一笔原子事务内按扩展注册序纯同步收集并合并 `ExtensionCommitBatch`，自动重映射各扩展 `LocalConvRef` |
 | `before_request` / `before_provider_request` | 每次请求尝试前按扩展序链式改写强类型 `Vec<ModelMessage>` 或厂商原生请求载荷，仅作用于当次尝试 |
 | `after_response` | 分类前向全部已选扩展只读观测强类型 `AssistantMessage`，单扩展报错上报并继续 |
 | `on_yield` | 答复落位但输入仍 open（含触达 `max_turns`）时执行，首个非空决策生效；普通报错上报并跳过 |
@@ -126,7 +127,7 @@ stateDiagram-v2
     Drain --> [*]: "Final 边界启继任或清空 live.run"
 ```
 
-- **结构化块增量流式**：模型以 `ModelStreamEvent` 发射文本、思考增量、思考签名与工具调用增量，通过内置文档强类型增量修改器直接更新 `sys.live` 并发射精确 `Op::AppendString` / `Op::Set` / `Op::Delete`（仅当旧字段存在时发射 `Delete`），彻底避免全量 JSON 往返与整树差分。中止或异常终态时，所有清除 `live.run` 的路径（含调度器 `Faulted`/`Orphaned` 兜底清理）统一经单点收尾函数转存部分流、执行 `after_failed_run` 策略并在发布后派发 `on_run_end`。
+- **结构化块增量流式**：模型以携带显式 `content_index` 与 `TextEnd`/`ThinkingEnd`/`ToolCallEnd` 终结事件的 `ModelStreamEvent` 发射流式块，直接丢弃无前置 `ToolCallStart` 的孤立 `ToolCallDelta` 并正确拼接分块 `ThinkingSignature`；工具参数增量通过 `StreamingJsonParser` 直接产出目标路径 `Vec<Op>`（`Op::AppendString` / `Op::Set`），彻底将 `diff_revisions` 移出流式热路径，复杂度由 $O(L^2)$ 降至 $O(L)$。中止或异常终态时，所有清除 `live.run` 的路径（含调度器 `Faulted`/`Orphaned` 兜底清理）统一经单点收尾函数转存部分流、执行 `after_failed_run` 策略并在发布后派发只读 `on_run_end`。
 - **前置检查、压缩与延迟轮询**：解析不到模型报 `no_model`；活跃上下文不以 `user` 或 `tool_result` 结尾失败 `nothing_to_answer`。基于 `ModelInfo.context_window` 触发后台压缩（不阻塞请求）或阻塞压缩（溢出压缩最多一次，`compacted` 跨重启保留）。供应商返回 deferred handle 时进入 `Poll` 休眠轮询，中止时调用 `cancel_deferred`。
 - **`max_turns` 预算与失败原因**：仅计工具轮次；触达上限仍跑 `on_yield`；`Terminate`/`Handoff` 走 `Finish -> after_run -> Drain -> on_run_end` 按 `Done` 结算。`sys.live.run_failure` 精确覆盖 10 种规范枚举（`model_error`、`no_model`、`aborted`、`reset`、`faulted`、`orphaned`、`interrupted`、`restart_limit`、`nothing_to_answer`、`turn_limit`），仅在后续独立新运行启动时清除。
 
@@ -145,7 +146,7 @@ stateDiagram-v2
 ```
 
 - **双 `Safe` 重放守卫**：缺省 `ReplayPolicy::Unsafe`。`Call` 期崩溃安全重跑；进入 `Execute` 后崩溃，仅当落盘意图与当前定义双 `Safe` 时才重跑，否则写 `interrupted` 并以 `Failed` 结束（级联中止子工作）。
-- **预处理、两道校验与输出窗口**：`Call` 期检查 `ToolCallBlock.arguments_error` 并执行 `ToolHandler::prepare_arguments`；`before_tool` 前后各做一次 JSON Schema 校验。默认输出限 `50 KiB` / `2,000 行`（支持每工具 `output_limits` 覆盖与 `retain: Head | Tail`），向流式工具暴露 `OutputWindow` 与 `OutputSkip` 并在 `ToolSlot` 同步更新 `details` 与 `diagnostics`。
+- **预处理、两道 Schema 校验与输出窗口**：`Call` 期检查 `ToolCallBlock.arguments_error` 并执行 `ToolHandler::prepare_arguments`；工具注册期即基于 `jsonschema`（`default-features = false`，禁用 HTTP/File 引用解析）预编译并持有 `Arc<jsonschema::Validator>`，在 `before_tool` 前后各执行一次结构化校验并映射为 `ToolArgumentError`。默认输出限 `50 KiB` / `2,000 行`（支持每工具 `output_limits` 覆盖与 `retain: Head | Tail`），向流式工具暴露 `OutputWindow` 与 `OutputSkip` 并在 `ToolSlot` 同步更新 `details` 与 `diagnostics`。
 - **嵌套工具调用与 `pending` 命名空间**：异步与内联嵌套 `execute_tool` 均走完整 `sys.tool` 管线（`Call -> Gate -> Execute`，ID `<call_id>/<key>`），不写入会话转录，结果按 `key` 原子持久化在 `sys.tool.nested-call` 文档族。目标命名空间处于 `pending` 连接态时按 `Memo` 固定的 60 秒截止时间休眠等待。`subject` 摘要限 `<= 1,024` 字符，非法或抛错时丢弃。
 - **每工具串行覆盖与 `unoffered`**：全局配置或本轮任一已提供工具在 `ToolDescriptor::execution_mode` 声明 `Sequential` 时，整轮切换串行执行。未提供工具标 `unoffered` 直结 `tool_unavailable`；串行中途被中止时，由 `sys.generation` 的 `abort` handler 为尚未启动的调用补写 `aborted`（`unoffered` 写 `tool_unavailable`）。
 

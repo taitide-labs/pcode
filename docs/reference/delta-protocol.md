@@ -27,17 +27,17 @@
 | `Set` | 按非空路径写入值；对象允许新建或覆写键；数组仅允许覆写既有索引或在末尾 `len` 处追加，拒绝跳索引稀疏扩容 |
 | `Delete` | 移除对象键或删除数组元素并左移后续元素；对象键缺失或数组索引越界时一律报错 |
 | `Append` | 要求目标已是字符串，将后缀拼到尾部，避免流式文本整串重写 |
-| `Truncate` | 要求目标已是字符串，按 Unicode 标量值（`char`）计数截去前缀保留尾部（用于滚动日志限流）；当 `count` 超过字符串 Unicode 标量值总数时报错 |
+| `Truncate` | 要求目标已是字符串，按 Unicode 码点（`chars().count()` / 标量值）计数截去前缀保留尾部（用于滚动日志限流）；当 `count` 超过字符串 Unicode 码点总数时报错 |
 | `Splice` | 要求目标为数组，在合法位置移除指定数量元素并插入新元素列表；当 `index > len` 或 `index + remove > len` 时报错 |
 | `Permute` | 要求目标为数组，索引映射必须是严格双射（长度相等、无重复、无越界） |
 
 当子文档的变更需要挂载到父路径 `prefix` 下时，`Replace(v)` 自动提升为 `Set(prefix, v)`，其余操作在原路径前拼接 `prefix`。
 
-### 流式 `Tracker` 与 `O(delta)` 差异计算
+### 流式 `Tracker`、原生 `StreamingJsonParser` 与 `O(delta)` 差异计算
 
-事务写阶段通过 `Tracker` 包装文档基线来收集草稿修改，而不直接暴露可变底层树。对于高频文本流，`Tracker` 提供 `append_text` 快速路径直接产出 `Append`；当调用方基于过期基线提交候选值时，`Tracker` 支持安全接管并保证 `apply(base, prepared_ops) == candidate`。
+事务写阶段通过 `Tracker` 包装文档基线来收集草稿修改，而不直接暴露可变底层树；对模型流式工具参数增量，`contracts/delta` 额外提供纯状态机 `StreamingJsonParser`，直接按块产出目标路径的 `Vec<Op>`（`Op::Set` / `Op::AppendString`）而不每 chunk 重建整棵 JSON 树，并内置嵌套深度与总字节数上限防 DoS，将流式增量复杂度锁定在 $O(L)$。对于高频文本流，`Tracker` 提供 `append_text` 快速路径直接产出 `Append`；当调用方基于过期基线提交候选值时，`Tracker` 支持安全接管并保证 `apply(base, prepared_ops) == candidate`。
 
-通用 `diff` 在比较两个字符串时，优先通过 `overlap` 算法检测两类常见流式模式：
+通用 `diff` 在比较数组置换时使用零分配规范化哈希与等价比较（`HashableJson`）替代临时字符串序列化；在比较两个字符串时，优先通过 `overlap` 算法检测两类常见流式模式：
 
 - 新串以旧串为前缀：生成单条 `Append`。
 - 新串尾部与旧串头部构成滑动窗口重叠（例如日志超过上限后边裁头边追加）：生成 `Truncate` + `Append`，避免退化为整串 `Set`。

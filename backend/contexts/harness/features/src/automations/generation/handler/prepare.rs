@@ -1,20 +1,21 @@
-use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    CommitOptions, ConversationId, EntryDraft, EntryRecord, JoinPolicy, NextTaskState,
-    SessionError, TaskId, TaskOutcome, TaskOwnership, TaskRecord, TaskRuntime,
+    CommitOptions, ConversationId, EntryDraft, EntryId, JoinPolicy, NextTaskState, SessionError,
+    TaskId, TaskOutcome, TaskOwnership, TaskRecord, TaskRuntime,
 };
 use pcode_extension::{HookContext, PromptInput};
 use pcode_harness_domain::{
-    DOC_AGENT, DOC_LIVE, DerivedContext, ENTRY_SYSTEM, GenerationCheckpoint,
-    INSTRUCTIONS_SECTION_KEY, LiveState, ModelMessage, ModelToolDeclaration, PrepareTrigger,
-    PromptDiff, SystemMessage, ThresholdCompactionDecision, estimate_message_tokens,
-    evaluate_threshold_compaction_with_extra_tokens, plan_system_prompt_diff, replay_sections,
+    DOC_AGENT, DOC_LIVE, ENTRY_SYSTEM, GenerationCheckpoint, INSTRUCTIONS_SECTION_KEY, LiveState,
+    ModelMessage, ModelToolDeclaration, PrepareTrigger, PromptDiff, SystemMessage,
+    ThresholdCompactionDecision, estimate_message_tokens,
+    evaluate_threshold_compaction_with_extra_tokens, plan_system_prompt_diff_from_baseline,
+    replay_sections,
 };
 use pcode_harness_public::{AgentState, CompactionReason, CompactionResult, RunFailureReason};
 use std::collections::BTreeMap;
 
 use crate::commands::spawn_compaction_in_tx;
-use crate::shared::doc_ops::{encode_model_message, read_candidate_doc_typed, read_doc_typed};
+use crate::shared::context_cache::PrepareContextSnapshot;
+use crate::shared::doc_ops::{read_candidate_doc_typed, read_doc_typed};
 use crate::shared::model_types::{ModelRef, ResolvedAgent, ToolContextOptions};
 
 use super::GenerationTaskHandler;
@@ -45,20 +46,20 @@ fn compaction_failure_message(outcome: &TaskOutcome) -> String {
     }
 }
 
-fn replay_active_tools(messages: &[JsonValue]) -> Vec<ModelToolDeclaration> {
+fn replay_active_tools(messages: &[ModelMessage]) -> Vec<ModelToolDeclaration> {
     let mut ordered: Vec<ModelToolDeclaration> = Vec::new();
-    for raw in messages {
-        let Ok(ModelMessage::System(system)) = ModelMessage::from_json(raw) else {
+    for message in messages {
+        let ModelMessage::System(system) = message else {
             continue;
         };
-        for removed in system.tools_removed {
-            ordered.retain(|t| t.name != removed);
+        for removed in &system.tools_removed {
+            ordered.retain(|t| t.name != *removed);
         }
-        for added in system.tools_added {
+        for added in &system.tools_added {
             if let Some(slot) = ordered.iter_mut().find(|t| t.name == added.name) {
-                *slot = added;
+                *slot = added.clone();
             } else {
-                ordered.push(added);
+                ordered.push(added.clone());
             }
         }
     }
@@ -75,10 +76,7 @@ fn estimate_prompt_diff_tokens(diff: &PromptDiff) -> usize {
         tools_added: diff.set_tools.clone(),
         tools_removed: diff.removed_tools.clone(),
     });
-    match encode_model_message(&msg) {
-        Ok(encoded) => estimate_message_tokens(&encoded),
-        Err(_) => 0,
-    }
+    estimate_message_tokens(&msg)
 }
 
 async fn build_prompt_diff(
@@ -86,12 +84,11 @@ async fn build_prompt_diff(
     agent: &AgentState,
     model_ref: &ModelRef,
     resolved: &ResolvedAgent,
-    visible: &[EntryRecord],
-    derived: &DerivedContext,
+    snapshot: &PrepareContextSnapshot,
     hook_ctx: &dyn HookContext,
 ) -> PromptDiff {
-    let prev_sections = replay_sections(&derived.messages);
-    let prev_tools = replay_active_tools(&derived.messages);
+    let prev_sections = replay_sections(&snapshot.derived.messages);
+    let prev_tools = replay_active_tools(&snapshot.derived.messages);
     let shown_sections: BTreeMap<String, String> = prev_sections.iter().cloned().collect();
     let agent_snapshot = resolved.to_agent_snapshot(agent, Some(model_ref.clone()));
 
@@ -99,7 +96,7 @@ async fn build_prompt_diff(
         conversation_id: cid,
         agent: agent_snapshot,
         shown_sections,
-        latest_entry_id: visible.last().map(|e| e.id),
+        latest_entry_id: snapshot.latest_entry_id,
     };
 
     let mut next_sections: Vec<(String, String)> = Vec::new();
@@ -124,9 +121,8 @@ async fn build_prompt_diff(
         .map(|tool| tool.descriptor().to_model_declaration())
         .collect();
 
-    plan_system_prompt_diff(
-        derived,
-        visible,
+    plan_system_prompt_diff_from_baseline(
+        snapshot.baseline_system_omits.as_deref(),
         &prev_sections,
         &next_sections,
         &prev_tools,
@@ -212,8 +208,8 @@ impl GenerationTaskHandler {
                 .await;
         }
 
-        let (visible, derived) = self.context_cache.active_context(cid).await?;
-        if !context_has_pending_prompt(&derived.messages) {
+        let snapshot = self.context_cache.prepare_snapshot(cid).await?;
+        if !context_has_pending_prompt(&snapshot.derived.messages) {
             return self
                 .fail_run(task, runtime, RunFailureReason::NothingToAnswer, None)
                 .await;
@@ -223,10 +219,8 @@ impl GenerationTaskHandler {
         let hook_ctx = self
             .extensions
             .tool_context(runtime, ToolContextOptions::default());
-        let diff = build_prompt_diff(
-            cid, &agent, &model_ref, &resolved, &visible, &derived, &*hook_ctx,
-        )
-        .await;
+        let diff =
+            build_prompt_diff(cid, &agent, &model_ref, &resolved, &snapshot, &*hook_ctx).await;
 
         let extra_tokens = estimate_prompt_diff_tokens(&diff);
         let context_window = self
@@ -236,7 +230,7 @@ impl GenerationTaskHandler {
         let comp_policy = self.settings.resolve_compaction(&agent, &model_ref);
         let compaction_decision = if compacted.is_none() {
             evaluate_threshold_compaction_with_extra_tokens(
-                &derived,
+                &snapshot.derived,
                 extra_tokens,
                 comp_policy,
                 context_window,
@@ -270,40 +264,53 @@ impl GenerationTaskHandler {
                 .await;
         }
 
-        let latest_before = visible.last().map(|e| e.id);
+        let latest_before = snapshot.latest_entry_id;
         let model_name = model_ref.qualified_name();
         let spawn_background = compaction_decision == ThresholdCompactionDecision::Background;
 
         commit_prepare_to_request(
             runtime,
-            cid,
-            tid,
-            attempt,
-            compacted,
-            model_name,
-            diff,
-            latest_before,
-            spawn_background,
+            CommitPrepareInput {
+                cid,
+                tid,
+                attempt,
+                compacted,
+                model_name,
+                diff,
+                latest_before,
+                spawn_background,
+            },
         )
         .await
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal commit helper passing prepared phase fields without extra wrapper boilerplate"
-)]
-async fn commit_prepare_to_request(
-    runtime: &TaskRuntime,
+struct CommitPrepareInput {
     cid: ConversationId,
     tid: TaskId,
     attempt: u32,
     compacted: Option<TaskId>,
     model_name: String,
     diff: PromptDiff,
-    latest_before: Option<pcode_durable_engine::EntryId>,
+    latest_before: Option<EntryId>,
     spawn_background: bool,
+}
+
+async fn commit_prepare_to_request(
+    runtime: &TaskRuntime,
+    input: CommitPrepareInput,
 ) -> Result<(), SessionError> {
+    let CommitPrepareInput {
+        cid,
+        tid,
+        attempt,
+        compacted,
+        model_name,
+        diff,
+        latest_before,
+        spawn_background,
+    } = input;
+
     runtime
         .commit(CommitOptions::default(), move |w, _cur| {
             let cutoff = if diff.is_empty() {
@@ -317,12 +324,11 @@ async fn commit_prepare_to_request(
                     tools_added: diff.set_tools,
                     tools_removed: diff.removed_tools,
                 });
-                let encoded = encode_model_message(&msg)?;
                 Some(w.append_entry(
                     cid,
                     EntryDraft {
                         kind: ENTRY_SYSTEM.to_owned(),
-                        model: Some(vec![encoded]),
+                        model: Some(vec![msg]),
                         data: None,
                         head: None,
                         edits,

@@ -6,9 +6,9 @@
 mod agent;
 mod batch;
 mod error;
-mod park_guard;
 mod traits;
 mod types;
+mod wrapper;
 
 pub use agent::{
     AgentPatch, AgentState, CompactionOverride, CompactionSettings, FieldPatch,
@@ -19,13 +19,14 @@ pub use batch::{
     ExtensionWriteOp, LocalConvRef,
 };
 pub use error::ExtensionError;
-pub use park_guard::CompositeParkGuard;
 pub use pcode_contracts_core::{
-    AbortScope, BoxFuture, CancelToken, ContextEdit, ConversationId, Cursor, DocumentAddress,
-    DocumentScopeKey, EntryDraft, EntryHead, EntryId, EntryPageQuery, EntryRecord, JoinPolicy,
-    OnAbortPolicy, Page, ScanOrder, SelectionFilter, SignalKey, SignalSpec, SignalState,
-    SubmissionId, SubmissionNotify, SubmissionStatus, TaskId, TaskOutcome, TaskOutcomeError,
-    TaskRecord, TaskStatus, ToolExecutionMode, WakeReason, WhenBusy, WhenIdle,
+    AbortReason, AbortScope, BoxFuture, CancelToken, CompactString, ContextEdit, ConversationId,
+    ConversationOwner, ConversationOwnership, ConversationParent, ConversationRecord, Cursor,
+    DocumentAddress, DocumentScopeKey, EntryDraft, EntryHead, EntryId, EntryPageQuery, EntryRecord,
+    JoinPolicy, OnAbortPolicy, Page, ScanOrder, SelectionFilter, SignalKey, SignalSpec,
+    SignalState, SmallVec, SubmissionId, SubmissionNotify, SubmissionStatus, TaskEnvelopeState,
+    TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus, ToolExecutionMode, WakeReason,
+    WhenBusy, WhenIdle,
 };
 pub use pcode_model::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelCost, ModelInfo,
@@ -34,15 +35,19 @@ pub use pcode_model::{
 };
 pub use traits::{
     ExtensionBundle, ExtensionHooks, ExtensionTaskHandler, ExtensionTaskRuntime, HookContext,
-    PromptSectionHandler, RunEndContext, ToolExecutionContext, ToolHandler,
+    PromptSectionHandler, RunEndContext, ToolHandler, ToolWrapContext,
 };
 pub use types::{
     AfterToolDecision, AfterToolInput, AfterToolsDecision, AgentSnapshot, BeforeCompactDecision,
     BeforeCompactInput, BeforeToolDecision, DiagnosticSeverity, ExtensionMetadata,
     ExtensionNamespace, ExtensionTaskStep, HarnessReport, HookTaskRequest,
     NestedToolExecutionResult, NestedToolOutcome, NestedToolRequest, OutputRetain, OutputSkip,
-    OutputWindow, ParentCallRef, PromptInput, ReplayPolicy, ReportKind, RetainedOutput,
+    OutputWindow, ParentCallRef, ParkTicket, PromptInput, ReplayPolicy, ReportKind, RetainedOutput,
     RunAnswerReason, RunCut, RunEnd, RunSummary, ToolCaller, ToolControl, ToolDescriptor,
     ToolDiagnostic, ToolExecutionOutput, ToolHookCall, ToolOutputLimits, ToolPark,
     ToolSubjectOutcome, YieldHookDecision,
+};
+pub use wrapper::{
+    NextTool, ToolExecutionContext, ToolWrapper, WrappedToolChain, cancel_tool_chain,
+    execute_tool_chain, prepare_tool_arguments_chain, resolve_tool_descriptor, tool_subject_chain,
 };

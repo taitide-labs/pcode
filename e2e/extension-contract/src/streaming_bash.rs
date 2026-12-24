@@ -1,8 +1,8 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, OutputRetain, OutputSkip,
-    OutputWindow, ReplayPolicy, ToolControl, ToolDescriptor, ToolExecutionContext,
-    ToolExecutionOutput, ToolHandler, ToolOutputLimits,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, HookContext, OutputRetain,
+    OutputSkip, OutputWindow, ReplayPolicy, ToolControl, ToolDescriptor, ToolExecutionContext,
+    ToolExecutionOutput, ToolHandler, ToolOutputLimits, ToolWrapContext,
 };
 use serde_json::json;
 use std::future::poll_fn;
@@ -125,7 +125,7 @@ impl ToolHandler for StreamingBashTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let command = arguments
             .get("command")

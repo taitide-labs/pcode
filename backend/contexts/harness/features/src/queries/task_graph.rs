@@ -1,7 +1,7 @@
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    ConversationId, Session, TaskBlockedReason, TaskEnvelopeData, TaskEnvelopeState, TaskId,
-    TaskOutcome, TaskRecord, TaskRegistry, TaskStatus,
+    ConversationId, Session, TaskBlockedReason, TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord,
+    TaskRegistry, TaskStatus,
 };
 use pcode_harness_domain::HarnessError;
 use pcode_harness_public::{TaskGraph, TaskGraphNode, TaskGraphState};
@@ -26,7 +26,7 @@ fn checkpoint_phase(cp: &JsonValue) -> String {
 }
 
 fn derive_blocked_reason(registry: &TaskRegistry, task: &TaskRecord) -> Option<TaskBlockedReason> {
-    if matches!(task.status, TaskStatus::Completing | TaskStatus::Terminal) {
+    if matches!(task.status(), TaskStatus::Completing | TaskStatus::Terminal) {
         return None;
     }
     let Some((_gen, handler)) = registry.resolve(&task.kind) else {
@@ -36,10 +36,7 @@ fn derive_blocked_reason(registry: &TaskRegistry, task: &TaskRecord) -> Option<T
         return Some(TaskBlockedReason::TaskTooOld);
     }
     if handler.version() > task.version {
-        let Ok(env) = TaskEnvelopeData::from_record(task) else {
-            return Some(TaskBlockedReason::MigrationFailed);
-        };
-        let Some(cp) = env.state.checkpoint().cloned() else {
+        let Some(cp) = task.envelope.checkpoint().cloned() else {
             return Some(TaskBlockedReason::MigrationFailed);
         };
         if handler
@@ -68,39 +65,36 @@ pub async fn task_graph(
 
     let mut nodes = BTreeMap::new();
     for task in &tasks {
-        if task.status == TaskStatus::Terminal {
+        if task.status() == TaskStatus::Terminal {
             continue;
         }
-        let Ok(env) = TaskEnvelopeData::from_record(task) else {
-            continue;
-        };
-        let state = match env.state {
+        let state = match &task.envelope {
             TaskEnvelopeState::Pending { checkpoint, .. } => TaskGraphState::Pending {
-                phase: checkpoint_phase(&checkpoint),
+                phase: checkpoint_phase(checkpoint),
             },
             TaskEnvelopeState::Running { checkpoint, .. } => TaskGraphState::Running {
-                phase: checkpoint_phase(&checkpoint),
+                phase: checkpoint_phase(checkpoint),
             },
             TaskEnvelopeState::Waiting {
                 checkpoint,
                 on,
                 policy,
             } => TaskGraphState::Waiting {
-                phase: checkpoint_phase(&checkpoint),
-                on,
-                policy,
+                phase: checkpoint_phase(checkpoint),
+                on: on.to_vec(),
+                policy: *policy,
             },
             TaskEnvelopeState::Sleeping {
                 checkpoint,
                 until,
                 signals,
             } => TaskGraphState::Sleeping {
-                phase: checkpoint_phase(&checkpoint),
-                until,
-                signals,
+                phase: checkpoint_phase(checkpoint),
+                until: *until,
+                signals: signals.clone(),
             },
             TaskEnvelopeState::Completing { outcome } => TaskGraphState::Completing {
-                outcome_status: outcome_status_str(&outcome).to_owned(),
+                outcome_status: outcome_status_str(outcome).to_owned(),
             },
             TaskEnvelopeState::Terminal { .. } => continue,
         };

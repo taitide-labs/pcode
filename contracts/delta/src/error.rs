@@ -26,4 +26,7 @@ pub enum DeltaError {
 
     #[error("invalid tracker adoption: {detail}")]
     InvalidAdoption { detail: &'static str },
+
+    #[error("invalid streaming json input: {detail}")]
+    InvalidStreamingJson { detail: String },
 }

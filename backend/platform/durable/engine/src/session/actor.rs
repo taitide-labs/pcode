@@ -145,7 +145,7 @@ pub(super) trait ReadAndObserveJob: Send + 'static {
         now_ms: u64,
         read_only_session: bool,
         shared: &SessionShared,
-    );
+    ) -> Option<String>;
     fn fail(self: Box<Self>, err: SessionError);
 }
 
@@ -166,16 +166,23 @@ where
         now_ms: u64,
         read_only_session: bool,
         shared: &SessionShared,
-    ) {
+    ) -> Option<String> {
         let Self { callback, reply } = *self;
         let read_tx = ReadTx::new(ws, storage, now_ms, read_only_session);
-        let result = callback(&read_tx).and_then(|baseline| {
-            let mut observers = shared.lock_observers()?;
-            let (tx, rx) = mpsc::unbounded_channel();
-            observers.register(tx);
-            Ok((baseline, crate::CommitObservation::new(rx)))
+        let mut poison_detail = None;
+        let result = callback(&read_tx).and_then(|baseline| match shared.lock_observers() {
+            Ok(mut observers) => {
+                let (sender, obs) = crate::CommitObservation::channel();
+                observers.register(sender);
+                Ok((baseline, obs))
+            }
+            Err(err) => {
+                poison_detail = Some(err.to_string());
+                Err(err)
+            }
         });
         let _sent = reply.send(result);
+        poison_detail
     }
 
     fn fail(self: Box<Self>, err: SessionError) {
@@ -279,7 +286,7 @@ fn fail_msg(msg: ActorMsg, err: SessionError) {
             let _sent = reply.send(Err(err));
         }
         ActorMsg::EvictIdleDocs { reply, .. } => {
-            let _sent = reply.send(Ok(0));
+            let _sent = reply.send(Err(err));
         }
         ActorMsg::Close { reply } => {
             let _sent = reply.send(Ok(()));
@@ -301,17 +308,93 @@ impl CommitActor {
         }
     }
 
-    fn process_pending(&mut self) {
-        let mut group: Vec<PreparedBatch> = Vec::new();
-
-        while let Some(msg) = self.pending.pop_front() {
+    fn drain_deferred_admin(&mut self, deferred_admin: &mut Vec<ActorMsg>) {
+        for msg in deferred_admin.drain(..) {
             if self.shared.is_failed() {
-                self.flush_group(&mut group);
                 self.handle_non_open_msg(msg, SessionError::SessionFailed);
                 continue;
             }
             if self.shared.is_closed() {
-                self.flush_group(&mut group);
+                self.handle_non_open_msg(msg, SessionError::SessionClosed);
+                continue;
+            }
+            match msg {
+                ActorMsg::WatchDoc { address, reply } => {
+                    self.handle_watch_doc(address, reply);
+                }
+                ActorMsg::EvictIdleDocs { now_ms, reply } => {
+                    let res = self.handle_evict_idle_docs(now_ms);
+                    let _sent = reply.send(res);
+                }
+                ActorMsg::Commit(_)
+                | ActorMsg::FlushDeferred { .. }
+                | ActorMsg::ReadAndObserve(_)
+                | ActorMsg::SnapshotActiveAndObserve { .. }
+                | ActorMsg::Close { .. } => {}
+            }
+        }
+    }
+
+    fn flush_group_and_admin(
+        &mut self,
+        group: &mut Vec<PreparedBatch>,
+        deferred_admin: &mut Vec<ActorMsg>,
+    ) {
+        self.flush_group(group);
+        self.drain_deferred_admin(deferred_admin);
+    }
+
+    fn handle_read_and_observe(
+        &mut self,
+        job: Box<dyn ReadAndObserveJob>,
+        group: &mut Vec<PreparedBatch>,
+        deferred_admin: &mut Vec<ActorMsg>,
+    ) {
+        self.flush_group_and_admin(group, deferred_admin);
+        if !self.shared.is_open() {
+            let err = if self.shared.is_failed() {
+                SessionError::SessionFailed
+            } else {
+                SessionError::SessionClosed
+            };
+            job.fail(err);
+            return;
+        }
+        if !self.shared.options.read_only && !self.ws.deferred.is_empty() {
+            let (tx, _rx) = oneshot::channel();
+            if let Some(batch) = self.stage_deferred_flush(None, tx) {
+                group.push(batch);
+                self.flush_group(group);
+            }
+            if !self.shared.is_open() {
+                job.fail(SessionError::SessionFailed);
+                return;
+            }
+        }
+        let now_ms = self.shared.options.clock.now_ms();
+        if let Some(detail) = job.run(
+            &self.ws,
+            self.shared.storage.as_ref(),
+            now_ms,
+            self.shared.options.read_only,
+            &self.shared,
+        ) {
+            self.poison_and_notify(detail, Vec::new(), Vec::new());
+        }
+    }
+
+    fn process_pending(&mut self) {
+        let mut group: Vec<PreparedBatch> = Vec::new();
+        let mut deferred_admin: Vec<ActorMsg> = Vec::new();
+
+        while let Some(msg) = self.pending.pop_front() {
+            if self.shared.is_failed() {
+                self.flush_group_and_admin(&mut group, &mut deferred_admin);
+                self.handle_non_open_msg(msg, SessionError::SessionFailed);
+                continue;
+            }
+            if self.shared.is_closed() {
+                self.flush_group_and_admin(&mut group, &mut deferred_admin);
                 self.handle_non_open_msg(msg, SessionError::SessionClosed);
                 continue;
             }
@@ -330,51 +413,25 @@ impl CommitActor {
                     }
                 }
                 ActorMsg::WatchDoc { address, reply } => {
-                    self.flush_group(&mut group);
-                    if !self.shared.is_open() {
-                        let err = if self.shared.is_failed() {
-                            SessionError::SessionFailed
-                        } else {
-                            SessionError::SessionClosed
-                        };
-                        let _sent = reply.send(Err(err));
-                        continue;
+                    if group.is_empty() && deferred_admin.is_empty() {
+                        self.handle_watch_doc(address, reply);
+                    } else {
+                        deferred_admin.push(ActorMsg::WatchDoc { address, reply });
                     }
-                    self.handle_watch_doc(address, reply);
+                }
+                ActorMsg::EvictIdleDocs { now_ms, reply } => {
+                    if group.is_empty() && deferred_admin.is_empty() {
+                        let res = self.handle_evict_idle_docs(now_ms);
+                        let _sent = reply.send(res);
+                    } else {
+                        deferred_admin.push(ActorMsg::EvictIdleDocs { now_ms, reply });
+                    }
                 }
                 ActorMsg::ReadAndObserve(job) => {
-                    self.flush_group(&mut group);
-                    if !self.shared.is_open() {
-                        let err = if self.shared.is_failed() {
-                            SessionError::SessionFailed
-                        } else {
-                            SessionError::SessionClosed
-                        };
-                        job.fail(err);
-                        continue;
-                    }
-                    if !self.shared.options.read_only && !self.ws.deferred.is_empty() {
-                        let (tx, _rx) = oneshot::channel();
-                        if let Some(batch) = self.stage_deferred_flush(None, tx) {
-                            group.push(batch);
-                            self.flush_group(&mut group);
-                        }
-                        if !self.shared.is_open() {
-                            job.fail(SessionError::SessionFailed);
-                            continue;
-                        }
-                    }
-                    let now_ms = self.shared.options.clock.now_ms();
-                    job.run(
-                        &self.ws,
-                        self.shared.storage.as_ref(),
-                        now_ms,
-                        self.shared.options.read_only,
-                        &self.shared,
-                    );
+                    self.handle_read_and_observe(job, &mut group, &mut deferred_admin);
                 }
                 ActorMsg::SnapshotActiveAndObserve { reply } => {
-                    self.flush_group(&mut group);
+                    self.flush_group_and_admin(&mut group, &mut deferred_admin);
                     if !self.shared.is_open() {
                         let err = if self.shared.is_failed() {
                             SessionError::SessionFailed
@@ -386,26 +443,44 @@ impl CommitActor {
                     }
                     self.handle_snapshot_active_and_observe(reply);
                 }
-                ActorMsg::EvictIdleDocs { now_ms, reply } => {
-                    self.flush_group(&mut group);
-                    let res = self.handle_evict_idle_docs(now_ms);
-                    let _sent = reply.send(res);
-                }
                 ActorMsg::Close { reply } => {
+                    self.flush_group_and_admin(&mut group, &mut deferred_admin);
                     self.handle_close(&mut group, reply);
                 }
             }
         }
 
-        self.flush_group(&mut group);
+        self.flush_group_and_admin(&mut group, &mut deferred_admin);
     }
 
-    fn handle_non_open_msg(&mut self, msg: ActorMsg, err: SessionError) {
+    fn finalize_close_cleanup(&self, end: &WatchEnd) {
+        self.shared.mark_closed();
+        self.shared
+            .deferred_earliest_ms
+            .store(u64::MAX, Ordering::SeqCst);
+        self.shared.deferred_timer_notify.notify_waiters();
+
+        match self.shared.watch_registry.lock() {
+            Ok(mut watches) => watches.end_all(end),
+            Err(_) => self.shared.mark_poisoned(),
+        }
+        match self.shared.observer_registry.lock() {
+            Ok(mut observers) => observers.end_all(end),
+            Err(_) => self.shared.mark_poisoned(),
+        }
+        self.shared.fire_close_listeners();
+    }
+
+    fn handle_non_open_msg(&self, msg: ActorMsg, err: SessionError) {
         if let ActorMsg::Close { reply } = msg {
-            if self.shared.is_failed() {
-                self.shared.mark_closed();
-                self.shared.fire_close_listeners();
-            }
+            let end = if self.shared.is_failed() {
+                WatchEnd::Failed {
+                    detail: "session failed".to_owned(),
+                }
+            } else {
+                WatchEnd::Ended
+            };
+            self.finalize_close_cleanup(&end);
             let _sent = reply.send(Ok(()));
             return;
         }
@@ -418,6 +493,7 @@ impl CommitActor {
         reply: oneshot::Sender<Result<(), SessionError>>,
     ) {
         self.flush_group(group);
+        let mut flush_err: Option<SessionError> = None;
         if !self.shared.options.read_only && self.shared.is_open() && !self.ws.deferred.is_empty() {
             let (flush_tx, mut flush_rx) = oneshot::channel();
             if let Some(batch) = self.stage_deferred_flush(None, flush_tx) {
@@ -425,35 +501,30 @@ impl CommitActor {
                 self.flush_group(group);
             }
             if let Ok(Err(err)) = flush_rx.try_recv() {
-                let _sent = reply.send(Err(err));
-                return;
+                flush_err = Some(err);
             }
         }
 
-        if self.shared.is_failed() {
-            self.shared.mark_closed();
-            self.shared.fire_close_listeners();
-            let _sent = reply.send(Ok(()));
-            return;
-        }
-        if self.shared.is_closed() {
-            let _sent = reply.send(Ok(()));
-            return;
-        }
+        let end = if let Some(ref err) = flush_err {
+            WatchEnd::Failed {
+                detail: err.to_string(),
+            }
+        } else if self.shared.is_failed() {
+            WatchEnd::Failed {
+                detail: "session failed".to_owned(),
+            }
+        } else {
+            WatchEnd::Ended
+        };
+        self.finalize_close_cleanup(&end);
 
-        self.shared.mark_closed();
-        self.shared
-            .deferred_earliest_ms
-            .store(u64::MAX, Ordering::SeqCst);
-        self.shared.deferred_timer_notify.notify_waiters();
-
-        if let Ok(mut watches) = self.shared.watch_registry.lock() {
-            watches.end_all(&WatchEnd::Ended);
+        match flush_err {
+            Some(err) => {
+                let _sent = reply.send(Err(err));
+            }
+            None => {
+                let _sent = reply.send(Ok(()));
+            }
         }
-        if let Ok(mut observers) = self.shared.observer_registry.lock() {
-            observers.end_all(&WatchEnd::Ended);
-        }
-        self.shared.fire_close_listeners();
-        let _sent = reply.send(Ok(()));
     }
 }

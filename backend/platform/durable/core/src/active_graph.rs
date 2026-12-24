@@ -1,9 +1,15 @@
+mod incremental;
+mod prefix;
+mod queries;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    ConversationId, ConversationRecord, JoinPolicy, TaskEnvelopeData, TaskEnvelopeState, TaskId,
-    TaskRecord, TaskStatus, Wake, WakeReason, derive_cascade_marks, evaluate_sleep_wakeup,
+    ConversationId, ConversationRecord, JoinPolicy, TaskEnvelopeState, TaskId, TaskRecord,
+    TaskStatus,
 };
+
+pub use prefix::{PrefixCommitOutcome, PrefixDurabilityState};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveTaskGraph {
@@ -18,20 +24,23 @@ impl ActiveTaskGraph {
     pub fn from_records(tasks: Vec<TaskRecord>, conversations: Vec<ConversationRecord>) -> Self {
         let mut graph = Self::default();
         for conv in conversations {
-            graph.upsert_conversation(conv);
+            graph.conversations.insert(conv.id, conv);
         }
         let mut non_completed_terminals = BTreeSet::new();
         for task in tasks {
-            if task.status == TaskStatus::Terminal
-                && TaskEnvelopeData::from_record(&task)
-                    .ok()
-                    .and_then(|e| e.state.outcome().cloned())
-                    .is_some_and(|o| !o.is_completed())
-            {
-                non_completed_terminals.insert(task.id);
+            if task.status() == TaskStatus::Terminal {
+                if task
+                    .envelope
+                    .outcome()
+                    .is_some_and(|outcome| !outcome.is_completed())
+                {
+                    non_completed_terminals.insert(task.id);
+                }
+            } else {
+                graph.active_tasks.insert(task.id, task);
             }
-            graph.upsert_task(task);
         }
+        graph.recompute_owned_counts();
         for tid in non_completed_terminals {
             graph.mark_terminal_non_completed(tid);
         }
@@ -63,9 +72,22 @@ impl ActiveTaskGraph {
         self.active_tasks.values().cloned().collect()
     }
 
+    pub fn active_tasks_iter(&self) -> impl Iterator<Item = &TaskRecord> {
+        self.active_tasks.values()
+    }
+
     #[must_use]
     pub fn conversations(&self) -> Vec<ConversationRecord> {
         self.conversations.values().cloned().collect()
+    }
+
+    pub fn conversations_iter(&self) -> impl Iterator<Item = &ConversationRecord> {
+        self.conversations.values()
+    }
+
+    #[must_use]
+    pub fn failed_terminal_wait_targets(&self) -> &BTreeSet<TaskId> {
+        &self.failed_terminal_wait_targets
     }
 
     #[must_use]
@@ -94,16 +116,16 @@ impl ActiveTaskGraph {
 
     pub fn upsert_task(&mut self, task: TaskRecord) {
         let task_id = task.id;
-        let is_terminal = task.status == TaskStatus::Terminal;
+        let is_terminal = task.status() == TaskStatus::Terminal;
         let non_completed_terminal = is_terminal
-            && TaskEnvelopeData::from_record(&task)
-                .ok()
-                .and_then(|e| e.state.outcome().cloned())
-                .is_some_and(|o| !o.is_completed());
+            && task
+                .envelope
+                .outcome()
+                .is_some_and(|outcome| !outcome.is_completed());
         let old_counted = self
             .active_tasks
             .get(&task_id)
-            .filter(|t| !t.background && t.status != TaskStatus::Terminal)
+            .filter(|t| !t.background && t.status() != TaskStatus::Terminal)
             .and_then(|t| self.direct_owner_task(t));
 
         let new_counted = if !task.background && !is_terminal {
@@ -137,162 +159,21 @@ impl ActiveTaskGraph {
         self.prune_failed_terminal_wait_targets();
     }
 
-    #[must_use]
-    pub fn evaluate_wait_wakeup(&self, on: &[TaskId], policy: JoinPolicy) -> Option<WakeReason> {
-        let ended: Vec<TaskId> = on
-            .iter()
-            .copied()
-            .filter(|id| !self.active_tasks.contains_key(id))
-            .collect();
-        let ready = match policy {
-            JoinPolicy::Any => on.is_empty() || !ended.is_empty(),
-            JoinPolicy::AllSettled | JoinPolicy::FailFast => ended.len() == on.len(),
-        };
-        if ready {
-            Some(WakeReason::Tasks { ended })
-        } else {
-            None
-        }
-    }
-
-    #[must_use]
-    pub fn derive_fail_fast_marks(&self) -> Vec<TaskId> {
-        let mut to_mark = BTreeSet::new();
-        for task in self.active_tasks.values() {
-            if task.abort_requested {
-                continue;
-            }
-            let Ok(env) = TaskEnvelopeData::from_record(task) else {
-                continue;
-            };
-            let TaskEnvelopeState::Waiting {
-                on,
-                policy: JoinPolicy::FailFast,
-                ..
-            } = env.state
-            else {
-                continue;
-            };
-            let triggered = on.iter().any(|target_id| {
-                self.failed_terminal_wait_targets.contains(target_id)
-                    || self.active_tasks.get(target_id).is_some_and(|target| {
-                        TaskEnvelopeData::from_record(target)
-                            .ok()
-                            .and_then(|e| e.state.outcome().cloned())
-                            .is_some_and(|outcome| !outcome.is_completed())
-                    })
-            });
-            if !triggered {
-                continue;
-            }
-            for target_id in &on {
-                if let Some(target) = self.active_tasks.get(target_id)
-                    && !target.abort_requested
-                    && !matches!(target.status, TaskStatus::Completing | TaskStatus::Terminal)
-                {
-                    to_mark.insert(*target_id);
-                }
-            }
-        }
-        to_mark.into_iter().collect()
-    }
-
-    #[must_use]
-    pub fn drainable_completing_tasks(&self) -> Vec<TaskId> {
-        self.active_tasks
-            .values()
-            .filter(|t| {
-                t.status == TaskStatus::Completing && !self.has_live_ordinary_owned_work(t.id)
-            })
-            .map(|t| t.id)
-            .collect()
-    }
-
-    #[must_use]
-    pub fn needs_reconcile(&self) -> bool {
-        if !self.drainable_completing_tasks().is_empty() {
-            return true;
-        }
-        if !self.derive_fail_fast_marks().is_empty() {
-            return true;
-        }
-        let tasks = self.active_tasks();
-        let convs = self.conversations();
-        !derive_cascade_marks(&tasks, &convs).is_empty()
-    }
-
-    #[must_use]
-    pub fn compute_wake(
-        &self,
-        blocked_tasks: &BTreeSet<TaskId>,
-        now_ms: u64,
-        reconcile_pending: bool,
-    ) -> Wake {
-        let mut active = reconcile_pending;
-        let mut earliest_at: Option<u64> = None;
-
-        for task in self.active_tasks.values() {
-            if task.status == TaskStatus::Completing {
-                if !active && !self.has_live_ordinary_owned_work(task.id) {
-                    active = true;
-                }
-                continue;
-            }
-            if blocked_tasks.contains(&task.id) {
-                continue;
-            }
-            if task.abort_requested {
-                if !active && !self.has_live_ordinary_owned_work(task.id) {
-                    active = true;
-                }
-                continue;
-            }
-            let Ok(env) = TaskEnvelopeData::from_record(task) else {
-                continue;
-            };
-            match &env.state {
-                TaskEnvelopeState::Pending { .. } | TaskEnvelopeState::Running { .. } => {
-                    active = true;
-                }
-                TaskEnvelopeState::Waiting { on, policy, .. } => {
-                    if !active && self.evaluate_wait_wakeup(on, *policy).is_some() {
-                        active = true;
-                    }
-                }
-                TaskEnvelopeState::Sleeping { until, .. } => {
-                    if evaluate_sleep_wakeup(&env, now_ms).is_some() {
-                        active = true;
-                    } else if let Some(deadline) = until {
-                        earliest_at = Some(earliest_at.map_or(*deadline, |cur| cur.min(*deadline)));
-                    }
-                }
-                TaskEnvelopeState::Completing { .. } | TaskEnvelopeState::Terminal { .. } => {}
-            }
-        }
-
-        Wake {
-            active,
-            at: earliest_at,
-        }
-    }
-
-    fn is_referenced_by_fail_fast_waiter(&self, target_id: TaskId) -> bool {
+    pub(super) fn is_referenced_by_fail_fast_waiter(&self, target_id: TaskId) -> bool {
         self.active_tasks.values().any(|task| {
             !task.abort_requested
-                && TaskEnvelopeData::from_record(task).is_ok_and(|env| {
-                    matches!(
-                        env.state,
-                        TaskEnvelopeState::Waiting {
-                            ref on,
-                            policy: JoinPolicy::FailFast,
-                            ..
-                        } if on.contains(&target_id)
-                    )
-                })
+                && matches!(
+                    task.envelope,
+                    TaskEnvelopeState::Waiting {
+                        ref on,
+                        policy: JoinPolicy::FailFast,
+                        ..
+                    } if on.contains(&target_id)
+                )
         })
     }
 
-    fn prune_failed_terminal_wait_targets(&mut self) {
+    pub(super) fn prune_failed_terminal_wait_targets(&mut self) {
         if self.failed_terminal_wait_targets.is_empty() {
             return;
         }
@@ -301,16 +182,15 @@ impl ActiveTaskGraph {
             if task.abort_requested {
                 continue;
             }
-            if let Ok(env) = TaskEnvelopeData::from_record(task)
-                && let TaskEnvelopeState::Waiting {
-                    on,
-                    policy: JoinPolicy::FailFast,
-                    ..
-                } = env.state
+            if let TaskEnvelopeState::Waiting {
+                on,
+                policy: JoinPolicy::FailFast,
+                ..
+            } = &task.envelope
             {
                 for tid in on {
-                    if self.failed_terminal_wait_targets.contains(&tid) {
-                        needed.insert(tid);
+                    if self.failed_terminal_wait_targets.contains(tid) {
+                        needed.insert(*tid);
                     }
                 }
             }
@@ -323,7 +203,7 @@ impl ActiveTaskGraph {
         if self
             .active_tasks
             .values()
-            .any(|t| t.status == TaskStatus::Terminal)
+            .any(|t| t.status() == TaskStatus::Terminal)
         {
             return false;
         }
@@ -343,14 +223,12 @@ impl ActiveTaskGraph {
                 cur_owner = self
                     .active_tasks
                     .get(&owner_id)
+                    .filter(|owner_rec| !owner_rec.background)
                     .and_then(|owner_rec| self.direct_owner_task(owner_rec));
             }
         }
         for (owner, &count) in &self.live_owned_count {
-            if count == 0 {
-                return false;
-            }
-            if expected.get(owner).copied().unwrap_or(0) != count {
+            if count == 0 || expected.get(owner).copied().unwrap_or(0) != count {
                 return false;
             }
         }
@@ -369,7 +247,7 @@ impl ActiveTaskGraph {
         );
     }
 
-    fn direct_owner_task(&self, task: &TaskRecord) -> Option<TaskId> {
+    pub(super) fn direct_owner_task(&self, task: &TaskRecord) -> Option<TaskId> {
         if let Some(owner_id) = task.owner_task_id {
             return Some(owner_id);
         }
@@ -391,11 +269,12 @@ impl ActiveTaskGraph {
             cur = self
                 .active_tasks
                 .get(&owner_id)
+                .filter(|rec| !rec.background)
                 .and_then(|rec| self.direct_owner_task(rec));
         }
     }
 
-    fn decrement_ancestor_counts(&mut self, start_owner: TaskId) {
+    pub(super) fn decrement_ancestor_counts(&mut self, start_owner: TaskId) {
         let mut visited = BTreeSet::new();
         let mut cur = Some(start_owner);
         while let Some(owner_id) = cur {
@@ -411,65 +290,21 @@ impl ActiveTaskGraph {
             cur = self
                 .active_tasks
                 .get(&owner_id)
+                .filter(|rec| !rec.background)
                 .and_then(|rec| self.direct_owner_task(rec));
         }
     }
 
-    fn recompute_owned_counts(&mut self) {
+    pub(super) fn recompute_owned_counts(&mut self) {
         self.live_owned_count.clear();
         let owners: Vec<TaskId> = self
             .active_tasks
             .values()
-            .filter(|t| !t.background && t.status != TaskStatus::Terminal)
+            .filter(|t| !t.background && t.status() != TaskStatus::Terminal)
             .filter_map(|t| self.direct_owner_task(t))
             .collect();
         for owner in owners {
             self.increment_ancestor_counts(owner);
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PrefixCommitOutcome {
-    AllStored { stored: usize },
-    PrefixStoredAndPoisoned { stored: usize, refused_at: usize },
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct PrefixDurabilityState {
-    pub durable_seq: u64,
-    pub poisoned: bool,
-    pub published_count: usize,
-}
-
-impl PrefixDurabilityState {
-    pub fn apply_group(&mut self, batch_valid: &[bool]) -> PrefixCommitOutcome {
-        if self.poisoned {
-            return PrefixCommitOutcome::PrefixStoredAndPoisoned {
-                stored: 0,
-                refused_at: 0,
-            };
-        }
-        let mut stored = 0usize;
-        for (idx, &is_valid) in batch_valid.iter().enumerate() {
-            if !is_valid {
-                self.poisoned = true;
-                return PrefixCommitOutcome::PrefixStoredAndPoisoned {
-                    stored,
-                    refused_at: idx,
-                };
-            }
-            let Some(next_seq) = self.durable_seq.checked_add(1) else {
-                self.poisoned = true;
-                return PrefixCommitOutcome::PrefixStoredAndPoisoned {
-                    stored,
-                    refused_at: idx,
-                };
-            };
-            self.durable_seq = next_seq;
-            self.published_count = self.published_count.saturating_add(1);
-            stored = stored.saturating_add(1);
-        }
-        PrefixCommitOutcome::AllStored { stored }
     }
 }

@@ -52,7 +52,7 @@ flowchart TB
 
 - 协议契约规格：[pcode-delta](/docs/reference/delta-protocol.md) · [pcode-model](/docs/reference/model-contract.md) · [pcode-extension](/docs/reference/extension-contract.md)
 - 内核与引擎规格：[Durable 平台引擎](/docs/reference/durable-engine.md) · [Harness 编排内核](/docs/reference/harness.md) · [`pi-durable` 基线对照](/docs/reference/pi-durable.md)
-- 架构决策记录（ADR）：[docs/adr](/docs/adr/0001-shared-json-delta-contract.md)（共 0001–0006）
+- 架构决策记录（ADR）：[docs/adr](/docs/adr/0001-shared-json-delta-contract.md)（共 0001–0010）
 
 ### 维护者规范
 

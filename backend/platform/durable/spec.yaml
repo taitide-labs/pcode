@@ -6,7 +6,7 @@ responsibility: 提供业务无关的单写扁平合并原子提交线、无锁�
 glossary:
   Seq: "单调提交序号; 随每次逻辑提交严格递增的边界编号，决定历史版本与分叉切点。"
   WorkingSet: "热控制面工作集; 由提交参与者单线程独占持有的计数器、会话摘要、活跃非终态任务、热文档与地址索引。"
-  PublishedSnapshot: "已发布只读快照; 每次存储提交成功后原子替换的不可变只读视图，叠加未刷盘延迟流图层供零锁直读。"
+  PublishedSnapshot: "已发布只读快照; 基于 ArcSwap 与 rpds::RedBlackTreeMapSync/SetSync 原子替换的不可变只读视图，叠加未刷盘延迟流图层供零锁直读。"
   DeferredOverlay: "延迟流覆盖图层; 保存已采纳但尚未落盘的 Latest+Initial 会话文档增量，确保只读查询与观察器零延迟可见。"
   ActiveTaskGraph: "有界活跃任务图; 仅驻留非终态任务并按所有权边维护普通活跃子工作引用计数的内存调度拓扑。"
   Conversation: "会话记录; 承载不可变条目序列，并固化互不干扰的历史分叉边与运行所有权边。"
@@ -24,11 +24,11 @@ glossary:
 
 invariants:
   - "单次提交跨 Conversation、Entry、Document、Task 与 Submission 全有或全无；回调错误仅丢弃局部暂存层，对 WorkingSet 与存储零落盘、零发布且不毒化实例。"
-  - "所有写提交经有界通道交由单一提交参与者按纯同步 ReadTx -> WriteTx 顺序执行并合并落盘；纯只读查询直连 PublishedSnapshot（含 DeferredOverlay）与只读 WAL 连接池，禁止借道写提交线。"
+  - "所有写提交经有界通道交由单一提交参与者按纯同步 ReadTx（内部 RefCell 缓存）-> WriteTx 顺序执行并合并落盘；纯只读查询直连 PublishedSnapshot（含 DeferredOverlay）与只读 WAL 连接池，禁止借道写提交线；慢观测者通道有界且滞后触发重同步，锁中毒一律 Fail-Closed 毒化。"
   - "常规提交仅在存储确认落盘后按提交线序原子发布至 PublishedSnapshot 与观察器；遇批次拒绝、未知存储错误或回执短缺时，必须先发布已落盘合法前缀再永久毒化实例。"
   - "外部 I/O 绝不在事务回调内执行，纯同步事务签名在编译期禁止写期与读期任何异步挂起，写阶段禁止直读底层存储或泄漏文档草稿。"
   - "仅显式标记且仅修改既有 Latest+Initial 会话文档的提交可经 DeferredOverlay 先于落盘被观察；暂存操作仅在常规提交通过全部校验并逻辑准入后摘除。"
-  - "五类持久记录共享全局单调递增且永不复用的 ID；已提交 Entry 永久不可变且永不物理删改；SQLite 任务与提交状态列统一以无引号小写枚举文本落盘。"
+  - "五类持久记录共享全局单调递增且永不复用的 ID；已提交 Entry 永久不可变且永不物理删改；TaskRecord 以强类型 TaskEnvelopeState（状态派生）与冷数据 Arc<BTreeMap> 承载状态，SQLite 全表启用 STRICT、schema_version = 1 Fail-Closed 校验、标量作用域键与双部分唯一索引。"
   - "ActiveTaskGraph 仅驻留非终态任务，活跃内存规模严格与当前活跃任务数成正比；存在普通活跃子工作的任务必须维持 Completing 直至计数归零并同事务推进 Terminal；等待边与所有权边严禁成环；级联中止继承最近取消祖先原因。"
   - "单步与并发调度共享同一参数化核心；任务处理器发生 Panic 时必须自动结算为 TaskOutcome::Faulted、执行终态清理并上报故障，严禁滞留 Running 态引发等待方死锁。"
   - "正常 close 排空在途调用且不增加重启计数；abandon_on_restart 延迟至首次调度 Pass 标记并允许按策略豁免指定阶段 owner。"

@@ -162,8 +162,8 @@ impl GenerationTaskHandler {
         };
         let mut by_id = Vec::new();
         if let Some(messages) = entry.model {
-            for raw in &messages {
-                if let Ok(ModelMessage::Assistant(assistant)) = ModelMessage::from_json(raw) {
+            for msg in &messages {
+                if let ModelMessage::Assistant(assistant) = msg {
                     for call in assistant.tool_calls() {
                         by_id.push(call.clone());
                     }

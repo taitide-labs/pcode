@@ -218,17 +218,25 @@ fn apply_truncate(
     if count == 0 {
         return Ok(());
     }
-    let char_len = existing.chars().count();
-    if count > char_len {
-        return Err(DeltaError::IndexOutOfBounds {
-            index: count,
-            len: char_len,
-        });
+    let mut char_len = 0usize;
+    let mut cut_offset = None;
+    for (byte_idx, _) in existing.char_indices() {
+        if char_len == count {
+            cut_offset = Some(byte_idx);
+            break;
+        }
+        char_len = char_len.saturating_add(1);
     }
-    let byte_offset = existing
-        .char_indices()
-        .nth(count)
-        .map_or(existing.len(), |(idx, _)| idx);
+    let byte_offset = match cut_offset {
+        Some(offset) => offset,
+        None if char_len == count => existing.len(),
+        None => {
+            return Err(DeltaError::IndexOutOfBounds {
+                index: count,
+                len: char_len,
+            });
+        }
+    };
     existing.drain(..byte_offset);
     Ok(())
 }

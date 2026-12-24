@@ -1,4 +1,7 @@
-use pcode_delta::{Change, JsonValue, Tracker};
+use pcode_delta::{
+    DeltaError, JsonObject, JsonValue, NonEmptyPath, Op, PendingOps, PendingTake, Segment,
+    diff_revisions, op_at,
+};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -10,6 +13,160 @@ use crate::{
 
 use super::super::state::{DocWatchUpdate, HotDoc, StagedAction, StagedDocChange};
 use super::WriteTx;
+
+const MAX_DELTA_OPS: usize = 4_096;
+
+#[derive(Debug)]
+pub struct DocChange<'a> {
+    base: &'a JsonObject,
+    draft: JsonValue,
+    fast_ops: PendingOps,
+    dirty_direct: bool,
+}
+
+impl<'a> DocChange<'a> {
+    fn new(base: &'a JsonObject) -> Self {
+        Self {
+            base,
+            draft: JsonValue::Object(base.clone()),
+            fast_ops: PendingOps::new(),
+            dirty_direct: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> &JsonValue {
+        &self.draft
+    }
+
+    #[must_use]
+    pub fn state_mut(&mut self) -> &mut JsonValue {
+        self.dirty_direct = true;
+        &mut self.draft
+    }
+
+    pub fn append_text(&mut self, path: &NonEmptyPath, chunk: &str) -> Result<(), DeltaError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        apply_append_in_place(&mut self.draft, path, chunk)?;
+        if !self.dirty_direct {
+            self.fast_ops.push_append_text(path, chunk);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, kind: &str) -> Result<(JsonObject, Vec<Op>), SessionError> {
+        let JsonValue::Object(next_obj) = self.draft else {
+            return Err(SessionError::DocumentMismatch {
+                kind: kind.to_owned(),
+            });
+        };
+        let ops = if self.dirty_direct {
+            diff_json_objects(self.base, &next_obj)
+        } else {
+            match self.fast_ops.take() {
+                PendingTake::Ops(ops) => ops,
+                PendingTake::Replace => vec![Op::ReplaceRoot(JsonValue::Object(next_obj.clone()))],
+            }
+        };
+        Ok((next_obj, ops))
+    }
+}
+
+fn apply_append_in_place(
+    root: &mut JsonValue,
+    path: &NonEmptyPath,
+    text: &str,
+) -> Result<(), DeltaError> {
+    let mut current = root;
+    for segment in std::iter::once(path.head()).chain(path.tail().iter()) {
+        current = match (current, segment) {
+            (JsonValue::Object(map), Segment::Key(key)) => {
+                map.get_mut(key.as_str())
+                    .ok_or_else(|| DeltaError::UnresolvablePath {
+                        detail: format!("missing object key `{key}`"),
+                    })?
+            }
+            (JsonValue::Array(arr), Segment::Index(idx)) => {
+                let len = arr.len();
+                arr.get_mut(*idx)
+                    .ok_or(DeltaError::IndexOutOfBounds { index: *idx, len })?
+            }
+            (JsonValue::Object(_), Segment::Index(_)) => {
+                return Err(DeltaError::TypeMismatch { expected: "array" });
+            }
+            (JsonValue::Array(_), Segment::Key(_)) => {
+                return Err(DeltaError::TypeMismatch { expected: "object" });
+            }
+            (_, _) => {
+                return Err(DeltaError::TypeMismatch {
+                    expected: "object or array",
+                });
+            }
+        };
+    }
+    let JsonValue::String(existing) = current else {
+        return Err(DeltaError::TypeMismatch { expected: "string" });
+    };
+    existing.push_str(text);
+    Ok(())
+}
+
+fn diff_json_objects(before: &JsonObject, after: &JsonObject) -> Vec<Op> {
+    if before == after {
+        return Vec::new();
+    }
+    let has_unsafe_key = before
+        .keys()
+        .any(|key| !after.contains_key(key) && Segment::key(key.clone()).is_err())
+        || after
+            .iter()
+            .any(|(key, val)| before.get(key) != Some(val) && Segment::key(key.clone()).is_err());
+    if has_unsafe_key {
+        return vec![Op::ReplaceRoot(JsonValue::Object(after.clone()))];
+    }
+    let mut ops = Vec::new();
+    for key in before.keys() {
+        if !after.contains_key(key)
+            && let Ok(seg) = Segment::key(key.clone())
+        {
+            ops.push(Op::Delete {
+                path: NonEmptyPath::single(seg),
+            });
+            if ops.len() > MAX_DELTA_OPS {
+                return vec![Op::ReplaceRoot(JsonValue::Object(after.clone()))];
+            }
+        }
+    }
+    for (key, a_val) in after {
+        let Ok(seg) = Segment::key(key.clone()) else {
+            continue;
+        };
+        let prefix = NonEmptyPath::single(seg);
+        match before.get(key) {
+            Some(b_val) if b_val == a_val => {}
+            Some(b_val) => {
+                for sub_op in diff_revisions(b_val, a_val) {
+                    ops.push(op_at(&prefix, sub_op));
+                    if ops.len() > MAX_DELTA_OPS {
+                        return vec![Op::ReplaceRoot(JsonValue::Object(after.clone()))];
+                    }
+                }
+            }
+            None => {
+                ops.push(Op::Set {
+                    path: prefix,
+                    value: a_val.clone(),
+                });
+                if ops.len() > MAX_DELTA_OPS {
+                    return vec![Op::ReplaceRoot(JsonValue::Object(after.clone()))];
+                }
+            }
+        }
+    }
+    ops
+}
 
 fn scope_matches_spec(spec: &DocumentSpec, scope: &DocumentScope) -> bool {
     match (spec.scope_kind, scope) {
@@ -64,7 +221,7 @@ impl WriteTx<'_> {
             }
         }
         for (doc_id, cached) in &self.staged_docs {
-            if cached.address.scope == DocumentScopeKey::Task(task_id) {
+            if cached.address.scope() == DocumentScopeKey::Task(task_id) {
                 if cached.retired {
                     let _removed = to_retire.remove(doc_id);
                 } else {
@@ -103,7 +260,7 @@ impl WriteTx<'_> {
     pub fn read_candidate_doc(
         &mut self,
         address: &DocumentAddress,
-    ) -> Result<Option<pcode_delta::JsonObject>, SessionError> {
+    ) -> Result<Option<JsonObject>, SessionError> {
         self.touched_deferred_addrs.insert(address.clone());
         for cached in self.staged_docs.values().rev() {
             if cached.address == *address {
@@ -166,7 +323,7 @@ impl WriteTx<'_> {
             key,
             scope: scope.clone(),
         };
-        let addr = create.address();
+        let addr = create.address()?;
         let initial_arc = Arc::new(spec.initial.clone());
         let cached = HotDoc {
             id,
@@ -206,7 +363,7 @@ impl WriteTx<'_> {
         edit: F,
     ) -> Result<(), SessionError>
     where
-        F: FnOnce(&mut Change<'_>) -> Result<(), SessionError>,
+        F: FnOnce(&mut DocChange<'_>) -> Result<(), SessionError>,
     {
         if self.copied_sources.contains(&id) {
             return Err(SessionError::Refused(StorageRefusal::InvalidReference {
@@ -223,7 +380,7 @@ impl WriteTx<'_> {
                 id,
             }));
         }
-        if doc.address.kind != spec.kind || !scope_matches_spec(spec, &doc.scope) {
+        if doc.address.kind() != spec.kind || !scope_matches_spec(spec, &doc.scope) {
             return Err(SessionError::DocumentMismatch {
                 kind: spec.kind.clone(),
             });
@@ -232,20 +389,13 @@ impl WriteTx<'_> {
         self.touched_deferred_ids.insert(id);
         self.touched_deferred_addrs.insert(doc.address.clone());
 
-        let tracker = Tracker::new(JsonValue::Object((*doc.value).clone()));
-        let mut draft = tracker.begin_change();
+        let mut draft = DocChange::new(doc.value.as_ref());
         edit(&mut draft)?;
-        let prepared = draft.prepare();
-        if prepared.ops().is_empty() && doc.version == spec.version {
+        let (next_obj, ops) = draft.finish(&spec.kind)?;
+        if ops.is_empty() && doc.version == spec.version {
             return Ok(());
         }
 
-        let (next_val, ops) = prepared.into_value_and_ops();
-        let JsonValue::Object(next_obj) = next_val else {
-            return Err(SessionError::DocumentMismatch {
-                kind: spec.kind.clone(),
-            });
-        };
         let next_arc = Arc::new(next_obj);
 
         let mut updated_cache = doc.clone();

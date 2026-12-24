@@ -1,0 +1,95 @@
+---
+source: backend/contexts/harness/domain/tests/snapshots.rs
+assertion_line: 140
+expression: "json!({\n    \"head\": derived.head.map(EntryId::get), \"messages\": derived.messages,\n})"
+---
+{
+  "head": 3,
+  "messages": [
+    {
+      "content": "baseline sys",
+      "role": "system"
+    },
+    {
+      "content": [
+        {
+          "text": "[summary]",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "text": "edited kept prompt",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "api": "",
+      "content": [
+        {
+          "arguments": {
+            "path": "a.rs"
+          },
+          "id": "call-a",
+          "name": "read",
+          "type": "toolCall"
+        },
+        {
+          "arguments": {
+            "q": "foo"
+          },
+          "id": "call-b",
+          "name": "grep",
+          "type": "toolCall"
+        }
+      ],
+      "model": "test-model",
+      "provider": "",
+      "role": "assistant",
+      "stopReason": "toolUse",
+      "usage": {
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "cost": {
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "input": 0,
+          "output": 0,
+          "total": 0
+        },
+        "inputTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 0
+      }
+    },
+    {
+      "content": [
+        {
+          "text": "Tool execution interrupted or missing result",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "role": "toolResult",
+      "toolCallId": "call-a",
+      "toolName": "read"
+    },
+    {
+      "content": [
+        {
+          "text": "hit",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "role": "toolResult",
+      "toolCallId": "call-b",
+      "toolName": "grep"
+    }
+  ]
+}

@@ -42,3 +42,21 @@ cases:
   - id: DURABLE-L4-UNIFIED-SCHEDULER-MODE-CLOSE
     layer: L4
     summary: 统一参数化调度核互斥守卫与四步无死锁优雅关闭排空
+  - id: DURABLE-L1-SCHEMA-VERSION-FAIL-CLOSED
+    layer: L1
+    summary: SQLite 全表 STRICT、schema_version 非 1 Fail-Closed 拒绝与 SqliteOptions WAL checkpoint 治理
+  - id: DURABLE-L1-DOCS-DUAL-UNIQUE-AND-AT-SEQ
+    layer: L1
+    summary: 文档双部分唯一索引拦截空键与非空键重复、At(seq) 下推点查、edits_json NULL 往返与提交幂等唯一索引
+  - id: DURABLE-L1-EXPLAIN-QUERY-PLAN-ZERO-SCAN
+    layer: L1
+    summary: EXPLAIN QUERY PLAN 断言文档点查、定时唤醒 sleep_until 与子会话 owner_conv_id 零全表 SCAN
+  - id: DURABLE-L2-HOT-WRITE-ZERO-REDUNDANT-READ
+    layer: L2
+    summary: ON CONFLICT DO UPDATE 保持不可变列且热路径提交与文档变更满足零冗余底层读预算
+  - id: DURABLE-L2-OBSERVER-LAG-RESYNC-BOUNDED
+    layer: L2
+    summary: 慢观测者有界通道溢出触发 WatchEnd::Lagged 防 OOM 并从 PublishedSnapshot 无损重同步
+  - id: DURABLE-L4-CLOSE-CONVERGENCE-AND-DRIVER-FATAL
+    layer: L4
+    summary: 关闭刷盘失败完整收敛且不重发、失效驱逐返回 Err、调度致命错误上报与拒绝前缀快照可见

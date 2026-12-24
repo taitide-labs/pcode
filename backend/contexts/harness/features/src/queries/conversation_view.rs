@@ -141,7 +141,7 @@ pub(crate) fn load_conversation_view_in_read_tx(
     let mut docs: BTreeMap<String, JsonObject> = BTreeMap::new();
     let mut doc_incarnations: BTreeMap<String, (DocumentId, u32)> = BTreeMap::new();
     for kind in BUILTIN_DOC_KINDS {
-        let addr = conv_doc_addr(conversation_id, kind);
+        let addr = conv_doc_addr(conversation_id, kind)?;
         if let Some(stored) = tx.find_doc(&addr)? {
             doc_incarnations.insert(kind.to_owned(), (stored.record.id, stored.version));
             docs.insert(kind.to_owned(), stored.value);
@@ -278,7 +278,7 @@ pub async fn conversation_view(
 
     let mut docs: BTreeMap<String, JsonObject> = BTreeMap::new();
     for kind in BUILTIN_DOC_KINDS {
-        let addr = conv_doc_addr(conversation_id, kind);
+        let addr = conv_doc_addr(conversation_id, kind)?;
         if let Some(snap) = session.snapshot_doc(&addr).await? {
             docs.insert(kind.to_owned(), (*snap).clone());
         }

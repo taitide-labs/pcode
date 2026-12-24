@@ -16,7 +16,7 @@
 
 ## 协作取消与只读代理快照
 
-- **零 `tokio` 异步 `CancelToken`**：定义于 `contracts/core`，包装 `Arc<dyn CancelSignal>` Trait Object，提供 `is_cancelled()`、`cancelled()` 与静态永不取消的 `CancelToken::never()`。运行时由 `backend/platform/core` 基于 `tokio::sync::watch` 驱动，同时注入 `ToolExecutionContext::cancel_token()`、`ExtensionTaskRuntime::cancel_token()` 与 `ModelCallOptions::cancel`，让子进程、远端 I/O 与流式模型请求在中止或关闭时毫秒级唤醒退出，且不在纯协议层泄漏异步运行时依赖。
+- **零 `tokio` 异步 `CancelToken`**：定义于 `contracts/core`，包装 `Arc<dyn CancelSignal>` Trait Object，提供 `is_cancelled()`、`cancelled()` 与静态永不取消的 `CancelToken::never()`。运行时由 `backend/platform/core` 基于 `tokio::sync::watch` 驱动，统一提升至 `HookContext::cancel_token()`（所有子上下文自然继承）与 `ModelCallOptions::cancel`，让子进程、远端 I/O 与流式模型请求在中止或关闭时毫秒级唤醒退出，且不在纯协议层泄漏异步运行时依赖。
 - **只读代理快照 `AgentSnapshot`**：包含 `model: Option<ModelRef>`、`cwd: Option<String>`、`offered_tools`、`callable_tools`、`deferred_tools` 与 `namespaces: Vec<ExtensionNamespace>`（含 `pending` 连接态标志）。统一经 `HookContext::agent_snapshot()` 与 `PromptInput.agent` 暴露，为动态工具检索、代码执行编排与上下文感知提示段提供一致的只读视图。
 
 ## 扩展可声明的五类元素
@@ -28,8 +28,9 @@
   - `to_model_declaration()` 显式投影为仅含 `name`、`description`、`parameters_schema` 的 `ModelToolDeclaration`，从类型层面隔绝应用元数据污染上游提示前缀缓存。
   - 提供默认透传的 `prepare_arguments(&self, raw: JsonObject) -> JsonObject` 参数规范化钩子、`subject(&self, arguments, outcome: Option<&ToolSubjectOutcome>) -> Option<JsonObject>` 结构化摘要提取函数与 `cancel` 中止清理钩子。
 - **系统提示段（`PromptSectionHandler`）**：单扩展内键唯一；保留键 `instructions` 永远渲染在末尾且不受装饰器作用；`tagged(&self)` 默认返回 `true`；`render(&self, input: &PromptInput, ctx: &dyn HookContext)` 接收 `AgentSnapshot`、`shown_sections` 与 `latest_entry_id`。
-- **装饰器（`wrap_tool` / `wrap_section`）**：纯函数，用于叠加审计、改写等横切逻辑。禁止篡改目标名称；`CompositeParkGuard` 阻止外层包装器伪造底层工具未返回的挂起状态。
+- **装饰器（`wrap_tool` / `wrap_section`）**：纯函数，用于叠加审计、改写等横切逻辑。禁止篡改目标名称；`wrap_tool` 接收不具备停泊签发能力的 `ToolWrapContext` 与 `NextTool`，仅最内层 `ToolHandler` 可通过 `ToolExecutionContext::park(ToolPark) -> ParkTicket`（私有构造器）签发停泊票据，在编译期彻底杜绝外层包装器伪造或篡改挂起状态，零运行期包装守卫。
 - **强类型生命周期钩子（`ExtensionHooks`）**：直接基于 `pcode-model` 四块多模态消息与 `pcode-contracts-core` 记录 DTO 签名（执行顺序与容错语义见 [Harness 编排规格](./harness.md)）：
+  - `on_conversation_created(&self, record: &ConversationRecord) -> Result<ExtensionCommitBatch, ExtensionError>`：纯同步钩子，在新建或分叉会话的同一笔原子事务内（分配 `ConversationId` 后）按扩展注册序收集并合并各扩展提交批，合并时自动对每个扩展的 `LocalConvRef` 执行偏移重映射防止编号碰撞
   - `before_request(Vec<ModelMessage>, &dyn HookContext)`
   - `before_provider_request(&ModelInfo, JsonValue, &dyn HookContext)`（经 `ModelCallOptions::on_payload` 作用于厂商原生线级请求载荷）
   - `after_response(&AssistantMessage, &dyn HookContext)`
@@ -47,20 +48,20 @@
 
 ```mermaid
 flowchart LR
-    HC["HookContext: 只读文档/条目/信号/AgentSnapshot/ModelRouter + now + memo"]
-    REC["RunEndContext: 只读文档/条目/ModelRouter + now（发布后异步观测）"]
-    TEC["ToolExecutionContext: 继承 HookContext + CancelToken + 流式窗口 + commit_batch + 多轮子会话控制 + 嵌套 execute_tool"]
-    ETR["ExtensionTaskRuntime: 继承 HookContext + CancelToken + memo_get + 原子 commit + 子任务控制与上报"]
+    HC["HookContext: 只读文档/条目/信号/AgentSnapshot/ModelRouter + CancelToken + now + memo"]
+    REC["RunEndContext: 只读文档/条目/ModelRouter + now（发布后异步观测，纯只读）"]
+    TEC["ToolExecutionContext: 继承 HookContext + park(ToolPark)->ParkTicket + 流式窗口 + commit_batch + 多轮子会话控制 + 嵌套 execute_tool"]
+    ETR["ExtensionTaskRuntime: 继承 HookContext + memo_get + 原子 commit + 子任务控制与上报"]
 
     HC --> TEC
     HC --> ETR
 ```
 
 - **`HookContext` 历史一致性约束**：刻意不暴露活跃上下文投影 `context()`。活跃窗口会随并发压缩与重置移动，钩子需要历史依据时只能通过 `get_entry(id)`、`list_entries(query)` 与 `snapshot_doc(address)` 读取已提交快照。`models()` 提供可选 `ModelRouter` 供钩子或工具按需路由模型调用。
-- **声明式原子提交批 `ExtensionCommitBatch`**：为杜绝多次独立写入在崩溃后状态撕裂，协议将所有自定义写操作收敛为 `ExtensionWriteOp` 序列，经 `ToolExecutionContext::commit_batch(batch)` 或 `ExtensionTaskRuntime::commit(batch, next_state)` 在单次两阶段事务内原子落盘并返回 `ExtensionCommitReceipt`：
-  - 支持 `UpsertCustomDoc`、`DeleteCustomDoc`、`AppendCustomEntry`、`CreateTask`（含 `key`、`background`、`abandon_on_restart`）、`DeliverSignal`、`AdmitSubmission`（携带强类型多模态 `ExtensionSubmitDraft`）与 `CreateOwnedConversation`（携带强类型 `AgentPatch`、`FieldPatch`、`SelectionFilter` 与 `CompactionSettings`；`FieldPatch::Unchanged` 仅允许作为结构体字段省略，独立序列化显式报错以防止静默退化为 `Clear`）。
-  - 批内 `create_owned_conversation` 返回 `LocalConvRef`，后续操作可通过 `BatchConversationTarget::Created(LocalConvRef)` 在同一事务内引用刚创建的子会话。
-  - 适配器在事务前校验全部非 `sys.` ACL 与引用合法性，在 `ReadTx` 阶段对既有会话的 `AdmitSubmission` 预读准入（杜绝 TOCTOU），在 `WriteTx` 阶段按序落盘并原子推进任务状态。
+- **声明式原子提交批 `ExtensionCommitBatch`**：为杜绝多次独立写入在崩溃后状态撕裂，协议将所有自定义写操作收敛为 12 项完备 `ExtensionWriteOp` 序列，经 `ToolExecutionContext::commit_batch(batch)`、`ExtensionTaskRuntime::commit(batch, next_state)` 或同步 `on_conversation_created` 在单次两阶段事务内原子落盘并返回 `ExtensionCommitReceipt`：
+  - 支持 `UpsertCustomDoc`、`DeleteCustomDoc`、`AppendCustomEntry`、`CreateTask`（含 `key`、`background`、`abandon_on_restart`）、`DeliverSignal`、`AdmitSubmission`（携带强类型多模态 `ExtensionSubmitDraft`）、`CreateOwnedConversation`（携带强类型 `AgentPatch`）、`ForkConversation`（与 `CreateOwnedConversation` 共用同一 `LocalConvRef` 编号空间）、`PatchAgent`、`RecordUsage`（附可选扩展 `source` 标识）、`RequestAbort` 与 `RequestCompaction`；`FieldPatch::Unchanged` 仅允许作为结构体字段省略，独立序列化显式报错以防止静默退化为 `Clear`。
+  - 批内 `create_owned_conversation` / `fork_conversation` 返回内部字段私有化的 `LocalConvRef`（阻止 Rust 字面量伪造），后续操作可通过 `BatchConversationTarget::Created(LocalConvRef)` 在同一事务内引用刚创建的子会话。
+  - 适配器在事务前校验全部非 `sys.` ACL 与引用合法性（含反序列化入站批次的 `LocalConvRef` 越界与前向引用校验），在 `ReadTx` 阶段对既有会话的 `AdmitSubmission` 预读准入（杜绝 TOCTOU），在 `WriteTx` 阶段按序落盘并原子推进任务状态。
 - **`ToolExecutionContext` 流式窗口与多轮 Subagent 控制**：
   - **流式输出与尾窗口**：提供 `output_window() -> Option<OutputWindow>`（`retain: Head` 时返回 `None`）、`report_output(chunk, skipped: Option<OutputSkip>)`、`retained_output() -> RetainedOutput`、`report_details(value)` 与 `record_diagnostic(ToolDiagnostic)`。
   - **多轮 Subagent 控制**：`create_owned_conversation`、`submit(cid, ExtensionSubmitDraft)`（支持 `Input`/`Write`/`Continue`）、`abort_conversation(cid, AbortScope)`、`wait_for_idle(cid)`、`configure_agent(cid, patch)`、`conversation_entries(cid, query)`、`get_task(id)`、`wait_for_task(id)` 与 `task_outcomes(ids)`。
@@ -72,5 +73,5 @@ flowchart LR
 - **业务错误与执行错误分离**：
   - `is_error = true` 表示可预期的业务失败，工具任务以 `Completed` 正常结束，其拥有的子会话继续存活。
   - 返回 `Err(ExtensionError)` 表示实现或执行环境异常，工具任务以 `Failed` 结束并在所有权树上构成取消意图，级联中止其拥有的普通子工作。
-- **挂起（`ToolPark`）**：耗时外部等待通过返回 `ToolPark::Sleep`（截止时间或信号）或 `ToolPark::Wait`（等待目标任务集合满足 `JoinPolicy`）释放运行句柄，重启后携带 `wake` 与保存的 `checkpoint` 重入；并发夹带终态结果、非法信号键或等待环时按 `invalid_park` 结算。
+- **挂起（`ParkTicket` / `ToolPark`）**：耗时外部等待由最内层工具调用 `ctx.park(ToolPark::Sleep { .. } | ToolPark::Wait { .. })` 获取不可伪造的 `ParkTicket` 并返回 `ToolExecutionOutput::Park(ticket)` 释放运行句柄，外层包装器仅可透传不可构造；重启后携带 `wake` 与保存的 `checkpoint` 重入；非法信号键或等待环时按 `invalid_park` 结算。
 - **回合控制（`ToolControl`）**：`add_tools` 激活延迟工具写入模型可见集合，`handoff` 在回合末追加 `sys.reset` 交接上下文，`terminate` 提前结束本轮推理。

@@ -11,6 +11,7 @@ use pcode_extension::{
     BeforeCompactDecision, BeforeCompactInput, ExtensionBundle, ExtensionError, ExtensionHooks,
     ExtensionMetadata, HookContext, NestedToolOutcome, NestedToolRequest, ReplayPolicy, ReportKind,
     ToolDescriptor, ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark,
+    ToolWrapContext,
 };
 use pcode_harness_adapters::{Harness, HarnessHostOptions};
 use pcode_harness_public::{
@@ -158,7 +159,7 @@ impl ToolHandler for UnifiedDstTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let tag = arguments
             .get("t")
@@ -184,7 +185,7 @@ impl ToolHandler for UnifiedDstNested {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let args = arguments.clone();
         Box::pin(async move {
@@ -225,17 +226,20 @@ impl ToolHandler for UnifiedDstPark {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let woke = ctx.wake().is_some();
         let until = ctx.now_ms().saturating_add(100);
+        let ticket = (!woke).then(|| {
+            ctx.park(ToolPark::Sleep {
+                checkpoint: json!({ "p": true }),
+                until: Some(until),
+                signals: Vec::new(),
+            })
+        });
         Box::pin(async move {
-            if !woke {
-                return Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
-                    checkpoint: json!({ "p": true }),
-                    until: Some(until),
-                    signals: Vec::new(),
-                }));
+            if let Some(park_ticket) = ticket {
+                return Ok(ToolExecutionOutput::Park(park_ticket));
             }
             Ok(ToolExecutionOutput::text("parked-done"))
         })

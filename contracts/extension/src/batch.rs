@@ -1,15 +1,25 @@
 use crate::AgentPatch;
 use pcode_contracts_core::{
-    ConversationId, DocumentAddress, EntryDraft, EntryId, OnAbortPolicy, SignalKey, SubmissionId,
-    SubmissionNotify, TaskId, WhenBusy, WhenIdle,
+    AbortScope, ConversationId, DocumentAddress, EntryDraft, EntryId, ModelUsage, OnAbortPolicy,
+    SignalKey, SubmissionId, SubmissionNotify, TaskId, WhenBusy, WhenIdle,
 };
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_model::UserContentBlock;
 use serde::{Deserialize, Serialize};
 
+/// Batch-local reference to a conversation created or forked earlier in the same
+/// [`ExtensionCommitBatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct LocalConvRef(pub usize);
+pub struct LocalConvRef(pub(crate) usize);
+
+impl LocalConvRef {
+    /// Returns the zero-based index within the owning batch's created/forked conversation table.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "target", content = "id", rename_all = "camelCase")]
@@ -128,6 +138,40 @@ pub enum ExtensionWriteOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_submit: Option<ExtensionSubmitDraft>,
     },
+    ForkConversation {
+        from: BatchConversationTarget,
+        at: EntryId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_patch: Option<Box<AgentPatch>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_submit: Option<ExtensionSubmitDraft>,
+    },
+    PatchAgent {
+        conversation: BatchConversationTarget,
+        patch: Box<AgentPatch>,
+    },
+    RecordUsage {
+        conversation: BatchConversationTarget,
+        usage: ModelUsage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    RequestAbort {
+        conversation: BatchConversationTarget,
+        scope: AbortScope,
+    },
+    RequestCompaction {
+        conversation: BatchConversationTarget,
+    },
+}
+
+const fn remap_target(target: &mut BatchConversationTarget, offset: usize) {
+    match target {
+        BatchConversationTarget::Existing(_) => {}
+        BatchConversationTarget::Created(local_ref) => {
+            local_ref.0 = local_ref.0.saturating_add(offset);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +189,51 @@ impl ExtensionCommitBatch {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    /// Returns the number of batch-local conversations allocated by
+    /// [`ExtensionWriteOp::CreateOwnedConversation`] and [`ExtensionWriteOp::ForkConversation`]
+    /// operations in this batch.
+    #[must_use]
+    pub fn created_conversation_count(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    ExtensionWriteOp::CreateOwnedConversation { .. }
+                        | ExtensionWriteOp::ForkConversation { .. }
+                )
+            })
+            .count()
+    }
+
+    /// Shifts every [`BatchConversationTarget::Created`] reference in this batch by `offset`,
+    /// enabling safe composition of multiple batches into a single atomic commit.
+    pub fn remap_local_conv_refs(&mut self, offset: usize) {
+        if offset == 0 {
+            return;
+        }
+        for op in &mut self.ops {
+            match op {
+                ExtensionWriteOp::AppendCustomEntry { conversation, .. }
+                | ExtensionWriteOp::CreateTask { conversation, .. }
+                | ExtensionWriteOp::AdmitSubmission { conversation, .. }
+                | ExtensionWriteOp::PatchAgent { conversation, .. }
+                | ExtensionWriteOp::RecordUsage { conversation, .. }
+                | ExtensionWriteOp::RequestAbort { conversation, .. }
+                | ExtensionWriteOp::RequestCompaction { conversation } => {
+                    remap_target(conversation, offset);
+                }
+                ExtensionWriteOp::ForkConversation { from, .. } => {
+                    remap_target(from, offset);
+                }
+                ExtensionWriteOp::UpsertCustomDoc { .. }
+                | ExtensionWriteOp::DeleteCustomDoc { .. }
+                | ExtensionWriteOp::DeliverSignal { .. }
+                | ExtensionWriteOp::CreateOwnedConversation { .. } => {}
+            }
+        }
     }
 
     pub fn push(&mut self, op: ExtensionWriteOp) -> &mut Self {
@@ -202,16 +291,73 @@ impl ExtensionCommitBatch {
         agent_patch: Option<AgentPatch>,
         initial_submit: Option<ExtensionSubmitDraft>,
     ) -> LocalConvRef {
-        let index = self
-            .ops
-            .iter()
-            .filter(|op| matches!(op, ExtensionWriteOp::CreateOwnedConversation { .. }))
-            .count();
+        let index = self.created_conversation_count();
         self.ops.push(ExtensionWriteOp::CreateOwnedConversation {
             agent_patch: agent_patch.map(Box::new),
             initial_submit,
         });
         LocalConvRef(index)
+    }
+
+    pub fn fork_conversation(
+        &mut self,
+        from: impl Into<BatchConversationTarget>,
+        at: EntryId,
+        agent_patch: Option<AgentPatch>,
+        initial_submit: Option<ExtensionSubmitDraft>,
+    ) -> LocalConvRef {
+        let index = self.created_conversation_count();
+        self.ops.push(ExtensionWriteOp::ForkConversation {
+            from: from.into(),
+            at,
+            agent_patch: agent_patch.map(Box::new),
+            initial_submit,
+        });
+        LocalConvRef(index)
+    }
+
+    pub fn patch_agent(
+        &mut self,
+        conversation: impl Into<BatchConversationTarget>,
+        patch: AgentPatch,
+    ) -> &mut Self {
+        self.push(ExtensionWriteOp::PatchAgent {
+            conversation: conversation.into(),
+            patch: Box::new(patch),
+        })
+    }
+
+    pub fn record_usage(
+        &mut self,
+        conversation: impl Into<BatchConversationTarget>,
+        usage: ModelUsage,
+        source: Option<String>,
+    ) -> &mut Self {
+        self.push(ExtensionWriteOp::RecordUsage {
+            conversation: conversation.into(),
+            usage,
+            source,
+        })
+    }
+
+    pub fn request_abort(
+        &mut self,
+        conversation: impl Into<BatchConversationTarget>,
+        scope: AbortScope,
+    ) -> &mut Self {
+        self.push(ExtensionWriteOp::RequestAbort {
+            conversation: conversation.into(),
+            scope,
+        })
+    }
+
+    pub fn request_compaction(
+        &mut self,
+        conversation: impl Into<BatchConversationTarget>,
+    ) -> &mut Self {
+        self.push(ExtensionWriteOp::RequestCompaction {
+            conversation: conversation.into(),
+        })
     }
 }
 

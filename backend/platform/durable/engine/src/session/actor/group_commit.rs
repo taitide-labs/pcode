@@ -67,8 +67,8 @@ impl CommitActor {
                 (exec.finish)(Err(SessionError::SessionFailed));
                 return;
             }
-            self.apply_deferred_commit(exec.decision.actions, now_ms, within_ms);
-            (exec.finish)(Ok(()));
+            let res = self.apply_deferred_commit(exec.decision.actions, now_ms, within_ms);
+            (exec.finish)(res);
             return;
         }
 
@@ -377,12 +377,15 @@ impl CommitActor {
             return;
         }
         let batches = std::mem::take(group);
-        let raw_batches: Vec<Vec<StorageWrite>> =
-            batches.iter().map(|item| item.writes.clone()).collect();
-        let mut receipts: Vec<(usize, Seq)> = Vec::with_capacity(raw_batches.len());
-        let storage_res = self.shared.storage.commit(&raw_batches, &mut |idx, seq| {
-            receipts.push((idx, seq));
-        });
+        let batch_slices: Vec<&[StorageWrite]> =
+            batches.iter().map(|item| item.writes.as_slice()).collect();
+        let mut receipts: Vec<(usize, Seq)> = Vec::with_capacity(batch_slices.len());
+        let storage_res = self
+            .shared
+            .storage
+            .commit_validated(&batch_slices, &mut |idx, seq| {
+                receipts.push((idx, seq));
+            });
 
         match storage_res {
             Ok(CommitOutcome::Stored { stored }) => {

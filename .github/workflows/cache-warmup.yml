@@ -60,8 +60,13 @@ jobs:
         id: cargo-cache
         with:
           cache: ci-checks
-      - name: Precompile dependencies and test binaries
+      - name: Precompile Clippy targets
         if: ${{ github.event_name != 'schedule' || steps.cargo-cache.outputs.cache-hit != 'true' }}
-        run: |
-          cargo clippy -q --workspace --all-targets --all-features --locked -- -D warnings
-          cargo nextest run --workspace --locked --no-run --cargo-quiet
+        env:
+          CARGO_TERM_QUIET: "false"
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Precompile test binaries
+        if: ${{ github.event_name != 'schedule' || steps.cargo-cache.outputs.cache-hit != 'true' }}
+        env:
+          CARGO_TERM_QUIET: "false"
+        run: cargo nextest run --workspace --locked --no-run

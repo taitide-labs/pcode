@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use pcode_backend_core::WatchCancelHandle;
 use pcode_durable_core::{
-    SessionError, TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome, TaskOutcomeError,
-    TaskRecord, TaskStatus,
+    SessionError, TaskEnvelopeState, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus,
 };
 use tokio::task::{Id as TokioTaskId, JoinError, JoinSet};
 
@@ -59,7 +58,10 @@ async fn commit_scheduler_outcome(
             let Some(record) = tx.task(task_id)? else {
                 return Ok(tx.read_only(None));
             };
-            if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
+            if matches!(
+                record.status(),
+                TaskStatus::Completing | TaskStatus::Terminal
+            ) {
                 return Ok(tx.read_only(None));
             }
             tx.write(move |w| {
@@ -77,13 +79,9 @@ async fn reset_running_to_pending(session: &Session, task_id: TaskId) -> Result<
             let Some(mut rec) = tx.task(task_id)? else {
                 return Ok(tx.read_only(()));
             };
-            let mut env = TaskEnvelopeData::from_record(&rec)?;
-            if let TaskEnvelopeState::Running { checkpoint, wake } = env.state {
-                env.state = TaskEnvelopeState::Pending { checkpoint, wake };
-                tx.write(move |w| {
-                    env.write_into(&mut rec)?;
-                    w.upsert_task(rec)
-                })
+            if let TaskEnvelopeState::Running { checkpoint, wake } = rec.envelope {
+                rec.envelope = TaskEnvelopeState::Pending { checkpoint, wake };
+                tx.write(move |w| w.upsert_task(rec))
             } else {
                 Ok(tx.read_only(()))
             }
@@ -119,7 +117,11 @@ async fn execute_reserved_abort(
         Ok(None) | Err(SessionError::SessionClosed | SessionError::SessionFailed) => return Ok(()),
         Err(err) => return Err(err),
     };
-    if matches!(after.status, TaskStatus::Completing | TaskStatus::Terminal) || inner.is_closing() {
+    if matches!(
+        after.status(),
+        TaskStatus::Completing | TaskStatus::Terminal
+    ) || inner.is_closing()
+    {
         return Ok(());
     }
     let outcome = match abort_res {
@@ -171,10 +173,8 @@ async fn execute_reserved_normal(
                 return Err(err);
             }
         };
-        let after_env = TaskEnvelopeData::from_record(&after)?;
-
         if matches!(
-            after.status,
+            after.status(),
             TaskStatus::Waiting
                 | TaskStatus::Sleeping
                 | TaskStatus::Completing
@@ -200,7 +200,7 @@ async fn execute_reserved_normal(
             .await?;
             return Ok(());
         }
-        if after_env.state.eq_ignoring_wake(&current_state) {
+        if after.envelope.eq_ignoring_wake(&current_state) {
             runtime.mark_ended();
             let _settled = commit_scheduler_outcome(
                 &inner.session,
@@ -218,8 +218,8 @@ async fn execute_reserved_normal(
             reset_running_to_pending(&inner.session, task_id).await?;
             break;
         }
+        current_state = after.envelope.clone();
         current_rec = after;
-        current_state = after_env.state;
     }
 
     runtime.mark_ended();

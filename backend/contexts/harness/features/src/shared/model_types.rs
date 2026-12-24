@@ -1,13 +1,16 @@
-use pcode_contracts_core::{ConversationId, TaskId, WakeReason};
-use pcode_delta::JsonValue;
+use pcode_contracts_core::{BoxFuture, ConversationId, TaskId, WakeReason};
+use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    AgentSnapshot, ExtensionHooks, ExtensionNamespace, HarnessReport, ParentCallRef,
-    PromptSectionHandler, ReportKind, ToolDescriptor, ToolHandler, ToolOutputLimits,
+    AgentSnapshot, ExtensionError, ExtensionHooks, ExtensionNamespace, HarnessReport,
+    ParentCallRef, PromptSectionHandler, ReportKind, ToolDescriptor, ToolExecutionOutput,
+    ToolHandler, ToolOutputLimits, ToolSubjectOutcome, ToolWrapContext, WrappedToolChain,
 };
 use pcode_harness_public::AgentState;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+
+use crate::automations::tool_call::{CompiledJsonSchema, ToolArgumentError};
 
 pub use pcode_model::{
     DeferredHandle, DeferredPollOutcome, ModelCallOptions, ModelCost, ModelInfo,
@@ -124,9 +127,129 @@ impl fmt::Debug for Reporter {
     }
 }
 
+#[derive(Clone)]
+pub struct ResolvedTool {
+    chain: WrappedToolChain,
+    descriptor: ToolDescriptor,
+    parameters_validator: CompiledJsonSchema,
+    structured_output_validator: Option<CompiledJsonSchema>,
+}
+
+impl ResolvedTool {
+    pub fn try_new(chain: WrappedToolChain) -> Result<Self, ToolArgumentError> {
+        let descriptor = chain.descriptor();
+        let parameters_validator = CompiledJsonSchema::compile(&descriptor.parameters_schema)?;
+        let structured_output_validator = descriptor
+            .structured_output_schema
+            .as_ref()
+            .map(CompiledJsonSchema::compile)
+            .transpose()?;
+        Ok(Self {
+            chain,
+            descriptor,
+            parameters_validator,
+            structured_output_validator,
+        })
+    }
+
+    pub fn from_handler(handler: Arc<dyn ToolHandler>) -> Result<Self, ToolArgumentError> {
+        Self::try_new(WrappedToolChain::new(handler))
+    }
+
+    #[must_use]
+    pub const fn with_precompiled(
+        chain: WrappedToolChain,
+        descriptor: ToolDescriptor,
+        parameters_validator: CompiledJsonSchema,
+        structured_output_validator: Option<CompiledJsonSchema>,
+    ) -> Self {
+        Self {
+            chain,
+            descriptor,
+            parameters_validator,
+            structured_output_validator,
+        }
+    }
+
+    #[must_use]
+    pub const fn chain(&self) -> &WrappedToolChain {
+        &self.chain
+    }
+
+    #[must_use]
+    pub const fn descriptor(&self) -> &ToolDescriptor {
+        &self.descriptor
+    }
+
+    #[must_use]
+    pub const fn parameters_validator(&self) -> &Arc<jsonschema::Validator> {
+        self.parameters_validator.as_arc()
+    }
+
+    #[must_use]
+    pub fn structured_output_validator(&self) -> Option<&Arc<jsonschema::Validator>> {
+        self.structured_output_validator
+            .as_ref()
+            .map(CompiledJsonSchema::as_arc)
+    }
+
+    #[must_use]
+    pub fn prepare_arguments(&self, raw: JsonObject) -> JsonObject {
+        self.chain.prepare_arguments(raw)
+    }
+
+    pub fn validate_arguments(&self, args: &JsonObject) -> Result<(), ToolArgumentError> {
+        self.parameters_validator.validate_arguments(args)
+    }
+
+    pub fn validate_structured_output(&self, value: &JsonValue) -> Result<(), ToolArgumentError> {
+        match self.structured_output_validator {
+            Some(ref validator) => validator.validate_value(value),
+            None => Ok(()),
+        }
+    }
+
+    pub fn execute<'a>(
+        &'a self,
+        arguments: &'a JsonObject,
+        ctx: &'a dyn ToolWrapContext,
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
+        self.chain.execute(arguments, ctx)
+    }
+
+    pub fn cancel<'a>(
+        &'a self,
+        arguments: &'a JsonObject,
+        ctx: &'a dyn ToolWrapContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
+        self.chain.cancel(arguments, ctx)
+    }
+
+    #[must_use]
+    pub fn subject(
+        &self,
+        arguments: &JsonObject,
+        outcome: Option<&ToolSubjectOutcome>,
+    ) -> Option<JsonObject> {
+        self.chain.subject(arguments, outcome)
+    }
+}
+
+impl fmt::Debug for ResolvedTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedTool")
+            .field("name", &self.descriptor.name)
+            .field(
+                "has_structured_output_validator",
+                &self.structured_output_validator.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct OrderedTools {
-    entries: Vec<(String, Arc<dyn ToolHandler>)>,
+    entries: Vec<(String, Arc<ResolvedTool>)>,
 }
 
 impl OrderedTools {
@@ -137,7 +260,7 @@ impl OrderedTools {
         }
     }
 
-    pub fn insert(&mut self, name: String, tool: Arc<dyn ToolHandler>) {
+    pub fn insert(&mut self, name: String, tool: Arc<ResolvedTool>) {
         if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &name) {
             *existing = tool;
         } else {
@@ -146,7 +269,7 @@ impl OrderedTools {
     }
 
     #[must_use]
-    pub fn get(&self, name: &str) -> Option<&Arc<dyn ToolHandler>> {
+    pub fn get(&self, name: &str) -> Option<&Arc<ResolvedTool>> {
         self.entries.iter().find(|(k, _)| k == name).map(|(_, v)| v)
     }
 
@@ -154,11 +277,11 @@ impl OrderedTools {
         self.entries.iter().map(|(k, _)| k)
     }
 
-    pub fn values(&self) -> impl Iterator<Item = &Arc<dyn ToolHandler>> {
+    pub fn values(&self) -> impl Iterator<Item = &Arc<ResolvedTool>> {
         self.entries.iter().map(|(_, v)| v)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<dyn ToolHandler>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<ResolvedTool>)> {
         self.entries.iter().map(|(k, v)| (k, v))
     }
 
@@ -269,8 +392,16 @@ impl ResolvedAgent {
         agent: &AgentState,
         effective_model: Option<ModelRef>,
     ) -> AgentSnapshot {
-        let offered_tools = self.tools.values().map(|t| t.descriptor()).collect();
-        let callable_tools = self.callable.values().map(|t| t.descriptor()).collect();
+        let offered_tools = self
+            .tools
+            .values()
+            .map(|t| t.descriptor().clone())
+            .collect();
+        let callable_tools = self
+            .callable
+            .values()
+            .map(|t| t.descriptor().clone())
+            .collect();
         let deferred_tools = self.deferred.as_slice().to_vec();
         let namespaces = self.namespaces.values().cloned().collect();
         AgentSnapshot {

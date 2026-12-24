@@ -18,7 +18,7 @@ use self::actor::{
 };
 pub use self::state::CloseListenerFn;
 use self::state::{MAX_OUTSTANDING, PublishedSnapshot, SessionInner, SessionShared, WorkingSet};
-pub use self::tx::{CommitDecision, ReadTx, WriteTx};
+pub use self::tx::{CommitDecision, DocChange, ReadTx, WriteTx};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Persistence {
@@ -366,6 +366,7 @@ impl Session {
     }
 
     pub fn evict_idle_docs(&self) -> Result<usize, SessionError> {
+        self.inner.shared.check_open()?;
         let now_ms = self.inner.shared.options.clock.now_ms();
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         let mut msg = ActorMsg::EvictIdleDocs {
@@ -379,10 +380,15 @@ impl Session {
                     msg = returned;
                     std::thread::yield_now();
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(0),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(self.closed_or_failed_error());
+                }
             }
         }
-        reply_rx.recv().unwrap_or(Ok(0))
+        match reply_rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(self.closed_or_failed_error()),
+        }
     }
 
     #[must_use]
@@ -392,11 +398,17 @@ impl Session {
 
     pub fn observe_commits(&self) -> Result<CommitObservation, SessionError> {
         self.inner.shared.check_open()?;
-        let mut guard = self.inner.shared.lock_observers()?;
+        let mut guard = match self.inner.shared.lock_observers() {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.inner.shared.mark_poisoned();
+                return Err(err);
+            }
+        };
         self.inner.shared.check_open()?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        guard.register(tx);
-        Ok(CommitObservation::new(rx))
+        let (sender, obs) = CommitObservation::channel();
+        guard.register(sender);
+        Ok(obs)
     }
 
     pub async fn read_and_observe_commits<R, F>(
@@ -508,6 +520,11 @@ impl Session {
     }
 
     #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.shared.is_closed()
+    }
+
+    #[must_use]
     pub fn clock(&self) -> &dyn Clock {
         self.inner.shared.options.clock.as_ref()
     }
@@ -524,5 +541,4 @@ impl Session {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Session>();
-    assert_send_sync::<ReadTx<'static>>();
 };

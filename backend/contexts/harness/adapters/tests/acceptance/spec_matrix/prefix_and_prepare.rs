@@ -59,11 +59,7 @@ async fn seed_and_measure_turn_reads(pair_count: usize) -> usize {
                         cid,
                         EntryDraft {
                             kind: ENTRY_USER.to_owned(),
-                            model: Some(vec![
-                                ModelMessage::user_text(format!("seed-user-{i}"))
-                                    .to_json()
-                                    .expect("encode user"),
-                            ]),
+                            model: Some(vec![ModelMessage::user_text(format!("seed-user-{i}"))]),
                             data: None,
                             head: None,
                             edits: Vec::new(),
@@ -74,24 +70,20 @@ async fn seed_and_measure_turn_reads(pair_count: usize) -> usize {
                         cid,
                         EntryDraft {
                             kind: "sys.assistant".to_owned(),
-                            model: Some(vec![
-                                ModelMessage::Assistant(AssistantMessage {
-                                    api: "scripted".to_owned(),
-                                    provider: "default".to_owned(),
-                                    model: "model".to_owned(),
-                                    content: vec![AssistantContentBlock::text(format!(
-                                        "seed-asst-{i}"
-                                    ))],
-                                    usage: ModelUsage::default(),
-                                    stop_reason: AssistantStopReason::Stop,
-                                    thinking_level: None,
-                                    deferred: None,
-                                    error_message: None,
-                                    duration_ms: None,
-                                })
-                                .to_json()
-                                .expect("encode assistant"),
-                            ]),
+                            model: Some(vec![ModelMessage::Assistant(AssistantMessage {
+                                api: "scripted".to_owned(),
+                                provider: "default".to_owned(),
+                                model: "model".to_owned(),
+                                content: vec![AssistantContentBlock::text(format!(
+                                    "seed-asst-{i}"
+                                ))],
+                                usage: ModelUsage::default(),
+                                stop_reason: AssistantStopReason::Stop,
+                                thinking_level: None,
+                                deferred: None,
+                                error_message: None,
+                                duration_ms: None,
+                            })]),
                             data: None,
                             head: None,
                             edits: Vec::new(),
@@ -169,7 +161,7 @@ impl ToolHandler for ZzzBaseUnlockTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async {
             Ok(ToolExecutionOutput::Result {
@@ -204,7 +196,7 @@ impl ToolHandler for AaaDeferredTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async { Ok(ToolExecutionOutput::text("deferred-ran")) })
     }
@@ -330,7 +322,7 @@ impl ToolHandler for DeferredNamedTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async { Ok(ToolExecutionOutput::text("ok")) })
     }

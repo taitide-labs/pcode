@@ -1,63 +1,66 @@
-use crate::{ModelCost, PicoUsd};
+use crate::{AssistantStopReason, ModelCost, ModelUsage, PicoUsd};
 
 #[kani::proof]
-fn kani_pico_usd_checked_add_no_overflow() {
-    let a: u64 = kani::any();
-    let b: u64 = kani::any();
-    let pa = PicoUsd::from_pico(a);
-    let pb = PicoUsd::from_pico(b);
-    match pa.checked_add(pb) {
-        Some(sum) => {
-            assert!(
-                sum.as_pico() >= a,
-                "checked_add sum must not wrap below lhs"
-            );
-            assert!(
-                sum.as_pico() >= b,
-                "checked_add sum must not wrap below rhs"
-            );
-            assert!(
-                sum.as_pico() - a == b,
-                "checked_add must be exact inverse of subtraction"
-            );
-        }
-        None => {
-            assert!(
-                a > u64::MAX - b,
-                "checked_add returns None only on true u64 overflow"
-            );
-        }
-    }
+fn kani_assistant_stop_reason_exclusion_decision_table() {
+    let tag: u8 = kani::any();
+    kani::assume(tag < 7);
+    let reason = match tag {
+        0 => AssistantStopReason::Pending,
+        1 => AssistantStopReason::Stop,
+        2 => AssistantStopReason::ToolUse,
+        3 => AssistantStopReason::Length,
+        4 => AssistantStopReason::Aborted,
+        5 => AssistantStopReason::Error,
+        _ => AssistantStopReason::Deferred,
+    };
+    let expected_excluded = matches!(
+        reason,
+        AssistantStopReason::Aborted | AssistantStopReason::Error | AssistantStopReason::Deferred
+    );
+    assert!(
+        reason.is_excluded_from_context() == expected_excluded,
+        "stop reason exclusion table must match Aborted | Error | Deferred"
+    );
 }
 
 #[kani::proof]
-fn kani_model_cost_add_assign_provider_flag_identity() {
-    let provider_a: bool = kani::any();
-    let provider_b: bool = kani::any();
-    let non_zero_a: u64 = kani::any();
-    let non_zero_b: u64 = kani::any();
-    kani::assume(non_zero_a > 0 && non_zero_b > 0);
+fn kani_model_usage_add_assign_monotonic_and_overflow_safe() {
+    let in_a: u64 = kani::any();
+    let in_b: u64 = kani::any();
+    let out_a: u64 = kani::any();
+    let out_b: u64 = kani::any();
+    let cost_a: u64 = kani::any();
+    let cost_b: u64 = kani::any();
 
-    let mut acc = ModelCost::default();
-    let first = ModelCost {
-        total: PicoUsd::from_pico(non_zero_a),
-        total_from_provider: provider_a,
-        ..ModelCost::default()
+    let mut acc = ModelUsage {
+        input_tokens: in_a,
+        output_tokens: out_a,
+        cost: ModelCost {
+            total: PicoUsd::from_pico(cost_a),
+            ..ModelCost::default()
+        },
+        ..ModelUsage::default()
     };
-    acc += first;
+    let rhs = ModelUsage {
+        input_tokens: in_b,
+        output_tokens: out_b,
+        cost: ModelCost {
+            total: PicoUsd::from_pico(cost_b),
+            ..ModelCost::default()
+        },
+        ..ModelUsage::default()
+    };
+    acc += rhs;
     assert!(
-        acc.total_from_provider == provider_a,
-        "adding into default zero preserves rhs total_from_provider"
+        acc.input_tokens >= in_a && acc.input_tokens >= in_b,
+        "input_tokens saturating accumulation must be monotonic"
     );
-
-    let second = ModelCost {
-        total: PicoUsd::from_pico(non_zero_b),
-        total_from_provider: provider_b,
-        ..ModelCost::default()
-    };
-    acc += second;
     assert!(
-        acc.total_from_provider == (provider_a && provider_b),
-        "combining two non-zero costs requires both totals to come from provider"
+        acc.output_tokens >= out_a && acc.output_tokens >= out_b,
+        "output_tokens saturating accumulation must be monotonic"
+    );
+    assert!(
+        acc.cost.total.as_pico() >= cost_a && acc.cost.total.as_pico() >= cost_b,
+        "cost.total saturating accumulation must be monotonic"
     );
 }

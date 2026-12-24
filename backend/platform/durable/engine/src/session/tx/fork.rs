@@ -146,7 +146,7 @@ impl WriteTx<'_> {
             }
         }
         for (id, hot) in &self.ws.hot_docs {
-            if hot.address.scope == target_scope {
+            if hot.address.scope() == target_scope {
                 if hot.retired {
                     let _removed = by_id.remove(id);
                 } else {
@@ -160,7 +160,7 @@ impl WriteTx<'_> {
             }
         }
         for (id, staged) in &self.staged_docs {
-            if staged.address.scope == target_scope {
+            if staged.address.scope() == target_scope {
                 if staged.retired {
                     let _removed = by_id.remove(id);
                 } else {
@@ -184,12 +184,12 @@ impl WriteTx<'_> {
         let target_scope = DocumentScopeKey::Conversation(parent_id);
         let mut by_id: BTreeMap<DocumentId, HotDoc> = BTreeMap::new();
         for (id, hot) in &self.ws.hot_docs {
-            if hot.address.scope == target_scope {
+            if hot.address.scope() == target_scope {
                 by_id.insert(*id, hot.clone());
             }
         }
         for (id, staged) in &self.staged_docs {
-            if staged.address.scope == target_scope {
+            if staged.address.scope() == target_scope {
                 by_id.insert(*id, staged.clone());
             }
         }
@@ -255,7 +255,7 @@ impl WriteTx<'_> {
             key: source.record.key.clone(),
             scope: new_scope.clone(),
         };
-        let addr = create.address();
+        let addr = create.address()?;
         if self.mutated_docs.contains(&source.record.id)
             || self.created_docs.contains(&source.record.id)
         {
@@ -268,7 +268,7 @@ impl WriteTx<'_> {
         }
         self.copied_sources.insert(source.record.id);
         self.touched_deferred_ids.insert(source.record.id);
-        self.touched_deferred_addrs.insert(source.record.address());
+        self.touched_deferred_addrs.insert(source.record.address()?);
         let cache_insert = if cache_value_known {
             let value_arc = Arc::new(source.value.clone());
             let cached = HotDoc {

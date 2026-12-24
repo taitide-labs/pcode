@@ -127,14 +127,10 @@ async fn sqlite_disk_open_close_reopen_preserves_state_and_enforces_read_only() 
         .await
         .expect("derive persisted context");
     assert!(
-        ctx.messages.iter().any(|m| {
-            ModelMessage::from_json(m).is_ok_and(|typed| match typed {
-                ModelMessage::Assistant(a) => a.text_content() == "persisted across close",
-                ModelMessage::System(_)
-                | ModelMessage::User(_)
-                | ModelMessage::ToolResult(_)
-                | _ => false,
-            })
+        ctx.messages.iter().any(|typed| match typed {
+            ModelMessage::Assistant(a) => a.text_content() == "persisted across close",
+            ModelMessage::System(_) | ModelMessage::User(_) | ModelMessage::ToolResult(_) | _ =>
+                false,
         }),
         "assistant reply must survive disk close and reopen"
     );

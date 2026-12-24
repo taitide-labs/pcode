@@ -1,16 +1,22 @@
 use pcode_delta::JsonObject;
-use std::collections::{BTreeMap, BTreeSet};
+use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::{
     ActiveTaskGraph, DocumentAddress, DocumentPoint, DocumentWatch, Seq, SessionError,
-    StorageError, TaskEnvelopeData, TaskStatus, WatchEnd,
+    StorageError, StorageWrite, TaskStatus, WatchEnd,
 };
 
-use super::super::state::{HotDoc, PublishedDoc};
+use super::super::state::{DocWatchUpdate, HotDoc, PublishedDoc};
 use super::{CommitActor, FinishFn, PreparedBatch, PublishedDocOp, SnapshotDelta};
+
+struct CommittedNotification {
+    seq: Seq,
+    writes: Vec<StorageWrite>,
+    watch_updates: Vec<DocWatchUpdate>,
+}
 
 fn receipt_for(receipts: &[(usize, Seq)], index: usize) -> Option<Seq> {
     receipts
@@ -19,6 +25,62 @@ fn receipt_for(receipts: &[(usize, Seq)], index: usize) -> Option<Seq> {
 }
 
 impl CommitActor {
+    fn apply_committed_batch(
+        &mut self,
+        batch: PreparedBatch,
+        seq: Seq,
+    ) -> (FinishFn, CommittedNotification) {
+        self.ws.counters.last_seq = seq.get();
+        self.apply_delta_to_published(seq, batch.delta);
+        (
+            batch.finish,
+            CommittedNotification {
+                seq,
+                writes: batch.writes,
+                watch_updates: batch.watch_updates,
+            },
+        )
+    }
+
+    fn notify_committed_prefix(
+        &self,
+        notifications: Vec<CommittedNotification>,
+    ) -> Result<(), SessionError> {
+        let mut watch_err: Option<SessionError> = None;
+        let has_watch_updates = notifications.iter().any(|n| !n.watch_updates.is_empty());
+        if has_watch_updates {
+            match self.shared.lock_watches() {
+                Ok(mut watches) => {
+                    for item in &notifications {
+                        for upd in &item.watch_updates {
+                            watches.notify(&upd.address, &upd.frame);
+                        }
+                    }
+                }
+                Err(err) => {
+                    watch_err = Some(err);
+                }
+            }
+        }
+
+        let mut observer_err: Option<SessionError> = None;
+        match self.shared.lock_observers() {
+            Ok(mut observers) => {
+                for item in notifications {
+                    observers.notify(item.seq, item.writes);
+                }
+            }
+            Err(err) => {
+                observer_err = Some(err);
+            }
+        }
+
+        if let Some(err) = watch_err.or(observer_err) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_stored_group(
         &mut self,
         batches: Vec<PreparedBatch>,
@@ -26,6 +88,7 @@ impl CommitActor {
         stored: usize,
     ) {
         let mut prefix_finishes = Vec::new();
+        let mut notifications = Vec::new();
         let mut failed_finishes = Vec::new();
         let mut poison_detail = None;
 
@@ -34,8 +97,9 @@ impl CommitActor {
                 && idx < stored
                 && let Some(seq) = receipt_for(receipts, idx)
             {
-                let finish = self.publish_batch_prefix(batch, seq);
+                let (finish, notif) = self.apply_committed_batch(batch, seq);
                 prefix_finishes.push(finish);
+                notifications.push(notif);
             } else {
                 if poison_detail.is_none() {
                     poison_detail = Some(format!(
@@ -47,27 +111,40 @@ impl CommitActor {
         }
 
         if let Some(detail) = poison_detail {
+            if !notifications.is_empty() {
+                self.publish_snapshot_now();
+                let _notify_res = self.notify_committed_prefix(notifications);
+            }
             self.poison_and_notify(detail, prefix_finishes, failed_finishes);
-        } else {
-            let now_ms = self.shared.options.clock.now_ms();
-            let watched = self
-                .shared
-                .watch_registry
-                .lock()
-                .map_or_else(|_| BTreeSet::new(), |g| g.watched_addresses());
-            let evicted = self.ws.evict_idle_docs(
-                now_ms,
-                self.shared.options.document_retention_ms,
-                &watched,
-            );
-            if evicted > 0 {
-                self.rebuild_published_hot_docs();
+            return;
+        }
+
+        let now_ms = self.shared.options.clock.now_ms();
+        let watched = match self.shared.watched_addresses() {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                self.publish_snapshot_now();
+                self.sync_deferred_deadline_atomic();
+                let _notify_res = self.notify_committed_prefix(notifications);
+                self.poison_and_notify(err.to_string(), prefix_finishes, Vec::new());
+                return;
             }
-            self.publish_snapshot_now();
-            self.sync_deferred_deadline_atomic();
-            for finish in prefix_finishes {
-                finish(Ok(()));
-            }
+        };
+        let evicted =
+            self.ws
+                .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);
+        if evicted > 0 {
+            self.rebuild_published_hot_docs();
+        }
+        self.publish_snapshot_now();
+        self.sync_deferred_deadline_atomic();
+
+        if let Err(err) = self.notify_committed_prefix(notifications) {
+            self.poison_and_notify(err.to_string(), prefix_finishes, Vec::new());
+            return;
+        }
+        for finish in prefix_finishes {
+            finish(Ok(()));
         }
     }
 
@@ -79,6 +156,7 @@ impl CommitActor {
         refused: &crate::StorageRefusal,
     ) {
         let mut prefix_finishes = Vec::new();
+        let mut notifications = Vec::new();
         let mut failed_finishes = Vec::new();
         let mut prefix_ok = true;
 
@@ -88,8 +166,9 @@ impl CommitActor {
                 && idx < stored
                 && let Some(seq) = receipt_for(receipts, idx)
             {
-                let finish = self.publish_batch_prefix(batch, seq);
+                let (finish, notif) = self.apply_committed_batch(batch, seq);
                 prefix_finishes.push(finish);
+                notifications.push(notif);
             } else if idx == stored {
                 prefix_ok = false;
                 failed_finishes.push((batch.finish, SessionError::Refused(refused.clone())));
@@ -97,6 +176,11 @@ impl CommitActor {
                 prefix_ok = false;
                 failed_finishes.push((batch.finish, SessionError::SessionFailed));
             }
+        }
+
+        if !notifications.is_empty() {
+            self.publish_snapshot_now();
+            let _notify_res = self.notify_committed_prefix(notifications);
         }
 
         self.poison_and_notify(
@@ -113,39 +197,30 @@ impl CommitActor {
         storage_err: &StorageError,
     ) {
         let mut prefix_finishes = Vec::new();
+        let mut notifications = Vec::new();
         let mut failed_finishes = Vec::new();
         let mut prefix_ok = true;
 
         for (idx, batch) in batches.into_iter().enumerate() {
             if prefix_ok && let Some(seq) = receipt_for(receipts, idx) {
-                let finish = self.publish_batch_prefix(batch, seq);
+                let (finish, notif) = self.apply_committed_batch(batch, seq);
                 prefix_finishes.push(finish);
+                notifications.push(notif);
             } else {
                 prefix_ok = false;
                 failed_finishes.push((batch.finish, SessionError::Storage(storage_err.clone())));
             }
         }
 
+        if !notifications.is_empty() {
+            self.publish_snapshot_now();
+            let _notify_res = self.notify_committed_prefix(notifications);
+        }
+
         self.poison_and_notify(storage_err.to_string(), prefix_finishes, failed_finishes);
     }
 
-    fn publish_batch_prefix(&mut self, batch: PreparedBatch, seq: Seq) -> FinishFn {
-        self.ws.counters.last_seq = seq.get();
-        self.apply_delta_to_published(seq, batch.delta);
-        self.publish_snapshot_now();
-
-        if let Ok(mut watches) = self.shared.watch_registry.lock() {
-            for upd in batch.watch_updates {
-                watches.notify(&upd.address, &upd.frame);
-            }
-        }
-        if let Ok(mut observers) = self.shared.observer_registry.lock() {
-            observers.notify(seq, batch.writes);
-        }
-        batch.finish
-    }
-
-    fn poison_and_notify(
+    pub(super) fn poison_and_notify(
         &mut self,
         detail: String,
         prefix_finishes: Vec<FinishFn>,
@@ -186,48 +261,44 @@ impl CommitActor {
     fn apply_delta_to_published(&mut self, seq: Seq, delta: SnapshotDelta) {
         self.published_state.last_seq = seq.get();
         for conv in delta.conversations {
-            self.published_state
-                .conv_latest_head
-                .entry(conv.id)
-                .or_insert(None);
-            self.published_state.conversations.insert(conv.id, conv);
+            if !self.published_state.conv_latest_head.contains_key(&conv.id) {
+                self.published_state
+                    .conv_latest_head
+                    .insert_mut(conv.id, None);
+            }
+            self.published_state.conversations.insert_mut(conv.id, conv);
         }
         for (cid, head) in delta.entry_heads {
             self.published_state
                 .conv_latest_head
-                .insert(cid, Some(head));
+                .insert_mut(cid, Some(head));
         }
         for task in delta.tasks {
             let tid = task.id;
-            if task.status == TaskStatus::Terminal {
-                let non_completed = TaskEnvelopeData::from_record(&task)
-                    .ok()
-                    .and_then(|e| e.state.outcome().cloned())
-                    .is_some_and(|o| !o.is_completed());
-                drop(self.published_state.active_tasks.remove(&tid));
-                if non_completed && self.ws.failed_terminal_wait_targets.contains(&tid) {
-                    self.published_state
-                        .failed_terminal_wait_targets
-                        .insert(tid);
-                }
+            if task.status() == TaskStatus::Terminal {
+                let _removed = self.published_state.active_tasks.remove_mut(&tid);
             } else {
-                self.published_state.active_tasks.insert(tid, task);
-                let _removed = self
-                    .published_state
-                    .failed_terminal_wait_targets
-                    .remove(&tid);
+                self.published_state.active_tasks.insert_mut(tid, task);
             }
         }
-        self.published_state.failed_terminal_wait_targets = delta.failed_terminal_wait_targets;
+        if !delta.failed_terminal_wait_targets.is_empty()
+            || !self.published_state.failed_terminal_wait_targets.is_empty()
+        {
+            let mut next_targets = RedBlackTreeSetSync::new_sync();
+            for tid in delta.failed_terminal_wait_targets {
+                next_targets.insert_mut(tid);
+            }
+            self.published_state.failed_terminal_wait_targets = next_targets;
+        }
 
         // INVARIANT: Flushed deferred addresses are cleared from deferred_overlay in the same snapshot swap that upserts durable hot_docs_by_addr.
         for addr in delta.removed_deferred_addrs {
-            drop(self.published_state.deferred_overlay.remove(&addr));
+            let _removed = self.published_state.deferred_overlay.remove_mut(&addr);
         }
         for op in delta.doc_ops {
             match op {
                 PublishedDocOp::Upsert(addr, doc) => {
-                    self.published_state.hot_docs_by_addr.insert(addr, doc);
+                    self.published_state.hot_docs_by_addr.insert_mut(addr, doc);
                 }
                 PublishedDocOp::Retire(addr, id) => {
                     if self
@@ -236,7 +307,7 @@ impl CommitActor {
                         .get(&addr)
                         .is_some_and(|cur| cur.id == id)
                     {
-                        drop(self.published_state.hot_docs_by_addr.remove(&addr));
+                        let _removed = self.published_state.hot_docs_by_addr.remove_mut(&addr);
                     }
                 }
             }
@@ -244,10 +315,10 @@ impl CommitActor {
     }
 
     pub(super) fn rebuild_published_hot_docs(&mut self) {
-        let mut next = BTreeMap::new();
+        let mut next = RedBlackTreeMapSync::new_sync();
         for doc in self.ws.hot_docs.values() {
             if !doc.retired {
-                next.insert(
+                next.insert_mut(
                     doc.address.clone(),
                     PublishedDoc {
                         id: doc.id,
@@ -310,25 +381,28 @@ impl CommitActor {
                     .storage
                     .find_document_by_address(&address, DocumentPoint::Current)
                 {
-                    Ok(Some(stored)) => {
-                        let hot = HotDoc::from_stored(stored, now_ms);
-                        let val = Arc::clone(&hot.value);
-                        self.published_state.hot_docs_by_addr.insert(
-                            address.clone(),
-                            PublishedDoc {
-                                id: hot.id,
-                                value: Arc::clone(&val),
-                            },
-                        );
-                        self.ws.insert_hot_doc(hot);
-                        self.publish_snapshot_now();
-                        Ok(Some(val))
-                    }
+                    Ok(Some(stored)) => match HotDoc::from_stored(stored, now_ms) {
+                        Ok(hot) => {
+                            let val = Arc::clone(&hot.value);
+                            self.published_state.hot_docs_by_addr.insert_mut(
+                                address.clone(),
+                                PublishedDoc {
+                                    id: hot.id,
+                                    value: Arc::clone(&val),
+                                },
+                            );
+                            self.ws.insert_hot_doc(hot);
+                            self.publish_snapshot_now();
+                            Ok(Some(val))
+                        }
+                        Err(err) => Err(err),
+                    },
                     Ok(None) => Ok(None),
                     Err(err) => Err(SessionError::from(err)),
                 }
             };
 
+        let mut poison_detail = None;
         let result = match initial_opt {
             Ok(Some(initial_arc)) => {
                 let (tx, watch) = DocumentWatch::channel(initial_arc);
@@ -337,30 +411,52 @@ impl CommitActor {
                         watches.register(address, tx);
                         Ok(Some(watch))
                     }
-                    Err(err) => Err(err),
+                    Err(err) => {
+                        poison_detail = Some(err.to_string());
+                        Err(err)
+                    }
                 }
             }
             Ok(None) => Ok(None),
             Err(err) => Err(err),
         };
         let _sent = reply.send(result);
+        if let Some(detail) = poison_detail {
+            self.poison_and_notify(detail, Vec::new(), Vec::new());
+        }
     }
 
     pub(super) fn handle_snapshot_active_and_observe(
-        &self,
+        &mut self,
         reply: oneshot::Sender<Result<(ActiveTaskGraph, crate::CommitObservation), SessionError>>,
     ) {
-        let result = self.shared.lock_observers().map(|mut observers| {
-            let (tx, rx) = mpsc::unbounded_channel();
-            observers.register(tx);
-            let graph = self.published_state.to_active_graph();
-            (graph, crate::CommitObservation::new(rx))
-        });
+        let mut poison_detail = None;
+        let result = match self.shared.lock_observers() {
+            Ok(mut observers) => {
+                let (sender, obs) = crate::CommitObservation::channel();
+                observers.register(sender);
+                let graph = self.published_state.to_active_graph();
+                Ok((graph, obs))
+            }
+            Err(err) => {
+                poison_detail = Some(err.to_string());
+                Err(err)
+            }
+        };
         let _sent = reply.send(result);
+        if let Some(detail) = poison_detail {
+            self.poison_and_notify(detail, Vec::new(), Vec::new());
+        }
     }
 
     pub(super) fn handle_evict_idle_docs(&mut self, now_ms: u64) -> Result<usize, SessionError> {
-        let watched = self.shared.lock_watches()?.watched_addresses();
+        let watched = match self.shared.watched_addresses() {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                self.poison_and_notify(err.to_string(), Vec::new(), Vec::new());
+                return Err(err);
+            }
+        };
         let evicted =
             self.ws
                 .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);

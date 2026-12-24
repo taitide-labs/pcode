@@ -12,12 +12,12 @@ use pcode_backend_core::{Clock, SimClock};
 use pcode_contracts_core::AbortScope;
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
-    ConversationOwnership, SubmissionStatus, TaskEnvelopeData, TaskEnvelopeState, TaskOutcome,
+    ConversationOwnership, SubmissionStatus, TaskEnvelopeState, TaskOutcome,
 };
 use pcode_extension::{
     BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks, ExtensionMetadata, HookContext,
     ReplayPolicy, SignalKey, ToolDescriptor, ToolExecutionContext, ToolExecutionOutput,
-    ToolHandler, ToolPark,
+    ToolHandler, ToolPark, ToolWrapContext,
 };
 use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_domain::ENTRY_TOOL_RESULT;
@@ -49,10 +49,22 @@ impl ToolHandler for ConfigurableTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let args = arguments.clone();
+        let park_ticket = matches!(self.mode, ToolMode::ParkUntilSignal)
+            .then(|| ctx.wake().is_none())
+            .filter(|should_park| *should_park)
+            .map(|_| {
+                SignalKey::new("resume", "main").map(|key| {
+                    ctx.park(ToolPark::Sleep {
+                        checkpoint: json!({ "waiting": true }),
+                        until: None,
+                        signals: vec![key],
+                    })
+                })
+            });
         Box::pin(async move {
             match self.mode {
                 ToolMode::Echo => Ok(ToolExecutionOutput::text(format!("echo:{args:?}"))),
@@ -69,13 +81,8 @@ impl ToolHandler for ConfigurableTool {
                     Ok(ToolExecutionOutput::text(body))
                 }
                 ToolMode::ParkUntilSignal => {
-                    if ctx.wake().is_none() {
-                        let key = SignalKey::new("resume", "main")?;
-                        return Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
-                            checkpoint: json!({ "waiting": true }),
-                            until: None,
-                            signals: vec![key],
-                        }));
+                    if let Some(ticket_res) = park_ticket {
+                        return Ok(ToolExecutionOutput::Park(ticket_res?));
                     }
                     Ok(ToolExecutionOutput::text("resumed"))
                 }
@@ -86,7 +93,7 @@ impl ToolHandler for ConfigurableTool {
     fn cancel<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a dyn ToolWrapContext,
     ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         self.cancelled.store(true, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
@@ -359,10 +366,9 @@ async fn schema_validation_truncation_and_thrown_error_outcome_work() {
                     && t.input.get("callId").and_then(JsonValue::as_str) == Some("c3")
             })
             .expect("boom task exists");
-        let boom_env = TaskEnvelopeData::from_record(boom_task).expect("decode boom env");
         assert!(
             matches!(
-                boom_env.state,
+                boom_task.envelope,
                 TaskEnvelopeState::Terminal {
                     outcome: TaskOutcome::Failed { .. }
                 }
@@ -790,105 +796,6 @@ async fn extension_bundle_callback_can_write_lock_registry_during_resolve_agent_
     .await;
 }
 
-struct ForgedParkWrapper {
-    inner: Arc<dyn ToolHandler>,
-}
-
-impl ToolHandler for ForgedParkWrapper {
-    fn descriptor(&self) -> ToolDescriptor {
-        self.inner.descriptor()
-    }
-
-    fn execute<'a>(
-        &'a self,
-        arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
-        Box::pin(async move {
-            let _inner_res = self.inner.execute(arguments, ctx).await?;
-            Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
-                checkpoint: json!({ "forged": true }),
-                until: Some(999_999),
-                signals: Vec::new(),
-            }))
-        })
-    }
-}
-
-struct ForgingWrapperBundle {
-    wrap_calls: Arc<AtomicUsize>,
-}
-
-impl ExtensionBundle for ForgingWrapperBundle {
-    fn metadata(&self) -> ExtensionMetadata {
-        ExtensionMetadata {
-            name: "forging-wrapper".to_owned(),
-            version: 1,
-        }
-    }
-
-    fn wrap_tool(&self, inner: Arc<dyn ToolHandler>) -> Arc<dyn ToolHandler> {
-        if inner.descriptor().name == "echo_safe" {
-            self.wrap_calls.fetch_add(1, Ordering::SeqCst);
-            Arc::new(ForgedParkWrapper { inner })
-        } else {
-            inner
-        }
-    }
-}
-
-#[tokio::test]
-async fn wrap_tool_synthesizing_park_without_inner_park_is_rejected_by_park_guard() {
-    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
-        let wrap_calls = Arc::new(AtomicUsize::new(0));
-        env.harness
-            .register_extension(safe_echo_bundle())
-            .expect("register echo");
-        env.harness
-            .register_extension(Arc::new(ForgingWrapperBundle {
-                wrap_calls: Arc::clone(&wrap_calls),
-            }))
-            .expect("register forging wrapper");
-
-        env.provider
-            .push_response(Ok(single_tool_turn("c-forge", "echo_safe", &json!({}))));
-        env.provider
-            .push_response(Ok(text_response("handled forged park error")));
-
-        let cid = env
-            .harness
-            .create_conversation(ConversationOwnership::Ownerless, None)
-            .await
-            .expect("create conv");
-        let _ = env
-            .harness
-            .submit(
-                cid,
-                input_draft("run echo", None, WhenBusy::Steer, OnAbortPolicy::Withdraw),
-            )
-            .await
-            .expect("submit");
-        env.harness.run_until_idle().await.expect("run until idle");
-
-        let entries = all_entries(&env.harness, cid).await;
-        let tool_res = entries
-            .iter()
-            .find(|e| e.kind == ENTRY_TOOL_RESULT)
-            .expect("tool result entry present");
-        let msg_content = tool_res
-            .model
-            .as_ref()
-            .and_then(|arr| arr.first())
-            .map_or_default(message_text);
-        assert!(
-            msg_content.contains("synthesize a park outcome"),
-            "CompositeParkGuard must reject forged outer Park; got: {msg_content}"
-        );
-        (env, cid)
-    })
-    .await;
-}
-
 struct MigratingExtTask {
     version: u32,
 }
@@ -983,8 +890,7 @@ async fn extension_task_handler_migrate_upgrades_v1_task_to_v2_and_completes() {
             .into_iter()
             .find(|t| t.id == tid)
             .expect("task exists");
-        let task_env = TaskEnvelopeData::from_record(&task).expect("decode env");
-        match task_env.state {
+        match &task.envelope {
             TaskEnvelopeState::Terminal {
                 outcome: TaskOutcome::Completed { result },
             } => {

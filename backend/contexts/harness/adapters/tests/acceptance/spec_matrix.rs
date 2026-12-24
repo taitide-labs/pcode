@@ -5,6 +5,7 @@
 
 mod compaction_and_streaming;
 mod dst_and_recovery;
+mod extensions_and_depth_budget;
 mod lifecycle_and_hooks;
 mod prefix_and_prepare;
 
@@ -23,7 +24,7 @@ use pcode_model::{
     ModelProviderError, ModelRef, ModelRequest, ModelResponse, ModelStreamEvent, ModelStreamSink,
 };
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
@@ -34,30 +35,59 @@ pub(super) fn bind_matrix_case(id: &str) {
 pub(super) struct CountingStorage {
     inner: Arc<dyn Storage>,
     reads: Arc<AtomicUsize>,
+    entry_reads: Arc<AtomicUsize>,
 }
 
 impl CountingStorage {
     pub(super) fn new(inner: Arc<dyn Storage>) -> (Arc<Self>, Arc<AtomicUsize>) {
         let reads = Arc::new(AtomicUsize::new(0));
+        let entry_reads = Arc::new(AtomicUsize::new(0));
         let wrapped = Arc::new(Self {
             inner,
             reads: Arc::clone(&reads),
+            entry_reads,
         });
         (wrapped, reads)
     }
 
+    pub(super) fn with_entry_counter(
+        inner: Arc<dyn Storage>,
+    ) -> (Arc<Self>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let entry_reads = Arc::new(AtomicUsize::new(0));
+        let wrapped = Arc::new(Self {
+            inner,
+            reads: Arc::clone(&reads),
+            entry_reads: Arc::clone(&entry_reads),
+        });
+        (wrapped, reads, entry_reads)
+    }
+
     fn bump(&self) {
         self.reads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn bump_entry(&self) {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.entry_reads.fetch_add(1, Ordering::SeqCst);
     }
 }
 
 impl Storage for CountingStorage {
     fn commit(
         &self,
-        batches: &[Vec<StorageWrite>],
+        batches: &[&[StorageWrite]],
         receive: &mut dyn FnMut(usize, Seq),
     ) -> Result<CommitOutcome, StorageError> {
         self.inner.commit(batches, receive)
+    }
+
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.inner.commit_validated(batches, receive)
     }
 
     fn get_conversation(
@@ -79,12 +109,12 @@ impl Storage for CountingStorage {
     }
 
     fn get_entry(&self, id: EntryId) -> Result<Option<EntryRecord>, StorageError> {
-        self.bump();
+        self.bump_entry();
         self.inner.get_entry(id)
     }
 
     fn get_entry_seq(&self, id: EntryId) -> Result<Option<Seq>, StorageError> {
-        self.bump();
+        self.bump_entry();
         self.inner.get_entry_seq(id)
     }
 
@@ -94,7 +124,7 @@ impl Storage for CountingStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<EntryRecord>, StorageError> {
-        self.bump();
+        self.bump_entry();
         self.inner.scan_entries(query, limit, cursor)
     }
 
@@ -229,6 +259,10 @@ pub(super) enum ScriptedBehavior {
         gate: Arc<Notify>,
         message: &'static str,
     },
+    WaitForCancel {
+        entered: Arc<Notify>,
+        saw_cancel: Arc<AtomicBool>,
+    },
 }
 
 pub(super) struct ScriptedProvider {
@@ -303,12 +337,13 @@ impl ModelProvider for ScriptedProvider {
     fn complete<'a>(
         &'a self,
         request: &'a ModelRequest,
-        _options: &'a ModelCallOptions,
+        options: &'a ModelCallOptions,
     ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
         if let Ok(mut r) = self.requests.lock() {
             r.push(request.clone());
         }
         let model = request.model.clone();
+        let cancel = options.cancel.clone();
         let behavior = self.queue.lock().ok().and_then(|mut q| q.pop_front());
         Box::pin(async move {
             match behavior {
@@ -325,6 +360,15 @@ impl ModelProvider for ScriptedProvider {
                     gate.notified().await;
                     inject_provider_panic(message);
                 }
+                Some(ScriptedBehavior::WaitForCancel {
+                    entered,
+                    saw_cancel,
+                }) => {
+                    entered.notify_waiters();
+                    cancel.cancelled().await;
+                    saw_cancel.store(true, Ordering::SeqCst);
+                    Err(ModelProviderError::Cancelled)
+                }
                 None => {
                     stamp_response_identity(Ok(text_response("default scripted reply")), &model)
                 }
@@ -335,13 +379,14 @@ impl ModelProvider for ScriptedProvider {
     fn complete_streaming<'a>(
         &'a self,
         request: &'a ModelRequest,
-        _options: &'a ModelCallOptions,
+        options: &'a ModelCallOptions,
         sink: ModelStreamSink,
     ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
         if let Ok(mut r) = self.requests.lock() {
             r.push(request.clone());
         }
         let model = request.model.clone();
+        let cancel = options.cancel.clone();
         let behavior = self.queue.lock().ok().and_then(|mut q| q.pop_front());
         Box::pin(async move {
             match behavior {
@@ -371,6 +416,15 @@ impl ModelProvider for ScriptedProvider {
                     entered.notify_waiters();
                     gate.notified().await;
                     inject_provider_panic(message);
+                }
+                Some(ScriptedBehavior::WaitForCancel {
+                    entered,
+                    saw_cancel,
+                }) => {
+                    entered.notify_waiters();
+                    cancel.cancelled().await;
+                    saw_cancel.store(true, Ordering::SeqCst);
+                    Err(ModelProviderError::Cancelled)
                 }
                 None => {
                     stamp_response_identity(Ok(text_response("default scripted reply")), &model)

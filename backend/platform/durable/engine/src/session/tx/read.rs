@@ -1,5 +1,5 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 use crate::{
     ConversationId, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint,
@@ -22,12 +22,12 @@ impl<'tx> ReadTx<'tx> {
             storage,
             now_ms,
             read_only_session,
-            cache: Mutex::new(PrefetchedReads::default()),
+            cache: RefCell::new(PrefetchedReads::default()),
         }
     }
 
     fn take_cache(self) -> PrefetchedReads {
-        self.cache.into_inner().unwrap_or_default()
+        self.cache.into_inner()
     }
 
     pub fn conversation(
@@ -44,9 +44,10 @@ impl<'tx> ReadTx<'tx> {
         let entry = self.storage.get_entry(id)?;
         if let Some(ref rec) = entry {
             let seq = self.storage.get_entry_seq(id)?;
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.entries.insert(id, (rec.conversation_id, seq));
-            }
+            self.cache
+                .borrow_mut()
+                .entries
+                .insert(id, (rec.conversation_id, seq));
         }
         Ok(entry)
     }
@@ -79,10 +80,8 @@ impl<'tx> ReadTx<'tx> {
             return Ok(Some(task.clone()));
         }
         let loaded = self.storage.get_task(id)?;
-        if let Some(ref rec) = loaded
-            && let Ok(mut cache) = self.cache.lock()
-        {
-            cache.tasks.insert(id, rec.clone());
+        if let Some(ref rec) = loaded {
+            self.cache.borrow_mut().tasks.insert(id, rec.clone());
         }
         Ok(loaded)
     }
@@ -94,10 +93,8 @@ impl<'tx> ReadTx<'tx> {
             return Ok(Some(sub.clone()));
         }
         let loaded = self.storage.get_submission(id)?;
-        if let Some(ref rec) = loaded
-            && let Ok(mut cache) = self.cache.lock()
-        {
-            cache.submissions.insert(id, rec.clone());
+        if let Some(ref rec) = loaded {
+            self.cache.borrow_mut().submissions.insert(id, rec.clone());
         }
         Ok(loaded)
     }
@@ -119,10 +116,11 @@ impl<'tx> ReadTx<'tx> {
         let loaded = self
             .storage
             .get_submission_by_request_id(conversation_id, request_id)?;
-        if let Some(ref rec) = loaded
-            && let Ok(mut cache) = self.cache.lock()
-        {
-            cache.submissions.insert(rec.id, rec.clone());
+        if let Some(ref rec) = loaded {
+            self.cache
+                .borrow_mut()
+                .submissions
+                .insert(rec.id, rec.clone());
         }
         Ok(loaded)
     }
@@ -131,17 +129,16 @@ impl<'tx> ReadTx<'tx> {
         &self,
         address: &DocumentAddress,
     ) -> Result<Option<StoredDocument>, SessionError> {
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.touched_deferred_addrs.insert(address.clone());
-        }
+        self.cache
+            .borrow_mut()
+            .touched_deferred_addrs
+            .insert(address.clone());
         if !self.read_only_session {
             if let Some(doc_id) = self.ws.deferred_by_addr.get(address)
                 && let Some(deferred) = self.ws.deferred.get(doc_id)
                 && let Some(hot) = self.ws.hot_docs.get(doc_id)
             {
-                if let Ok(mut cache) = self.cache.lock() {
-                    cache.touched_deferred_ids.insert(*doc_id);
-                }
+                self.cache.borrow_mut().touched_deferred_ids.insert(*doc_id);
                 let mut stored = hot.to_stored();
                 stored.version = deferred.version;
                 stored.value.clone_from(&deferred.current_value);
@@ -162,25 +159,25 @@ impl<'tx> ReadTx<'tx> {
         let stored = self
             .storage
             .find_document_by_address(address, DocumentPoint::Current)?;
-        if let Ok(mut cache) = self.cache.lock() {
-            match &stored {
-                Some(doc) => {
-                    let hot = HotDoc::from_stored(doc.clone(), self.now_ms);
-                    cache.docs_by_addr.insert(address.clone(), Some(hot.id));
-                    cache.docs_by_id.insert(hot.id, hot);
-                }
-                None => {
-                    cache.docs_by_addr.insert(address.clone(), None);
-                }
+        match &stored {
+            Some(doc) => {
+                let hot = HotDoc::from_stored(doc.clone(), self.now_ms)?;
+                let mut cache = self.cache.borrow_mut();
+                cache.docs_by_addr.insert(address.clone(), Some(hot.id));
+                cache.docs_by_id.insert(hot.id, hot);
+            }
+            None => {
+                self.cache
+                    .borrow_mut()
+                    .docs_by_addr
+                    .insert(address.clone(), None);
             }
         }
         Ok(stored)
     }
 
     pub fn doc(&self, id: DocumentId) -> Result<Option<StoredDocument>, SessionError> {
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.touched_deferred_ids.insert(id);
-        }
+        self.cache.borrow_mut().touched_deferred_ids.insert(id);
         if !self.read_only_session {
             if let Some(deferred) = self.ws.deferred.get(&id)
                 && let Some(hot) = self.ws.hot_docs.get(&id)
@@ -196,10 +193,9 @@ impl<'tx> ReadTx<'tx> {
         }
 
         let stored = self.storage.get_document(id, DocumentPoint::Current)?;
-        if let Some(ref doc) = stored
-            && let Ok(mut cache) = self.cache.lock()
-        {
-            let hot = HotDoc::from_stored(doc.clone(), self.now_ms);
+        if let Some(ref doc) = stored {
+            let hot = HotDoc::from_stored(doc.clone(), self.now_ms)?;
+            let mut cache = self.cache.borrow_mut();
             cache.docs_by_addr.insert(hot.address.clone(), Some(hot.id));
             cache.docs_by_id.insert(hot.id, hot);
         }
@@ -213,28 +209,29 @@ impl<'tx> ReadTx<'tx> {
     ) -> Result<(), SessionError> {
         if let Some(entry) = self.storage.get_entry(at_entry_id)? {
             let seq = self.storage.get_entry_seq(at_entry_id)?;
-            if let Ok(mut cache) = self.cache.lock() {
-                cache
-                    .entries
-                    .insert(at_entry_id, (entry.conversation_id, seq));
-            }
+            self.cache
+                .borrow_mut()
+                .entries
+                .insert(at_entry_id, (entry.conversation_id, seq));
             let current_docs = self.storage.query_documents(&DocumentQuery {
                 scope: DocumentScopeKey::Conversation(parent_id),
                 at: DocumentPoint::Current,
                 kind: None,
             })?;
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.fork_current_docs.insert(parent_id, current_docs);
-            }
+            self.cache
+                .borrow_mut()
+                .fork_current_docs
+                .insert(parent_id, current_docs);
             if let Some(s) = seq {
                 let as_of_docs = self.storage.query_documents(&DocumentQuery {
                     scope: DocumentScopeKey::Conversation(parent_id),
                     at: DocumentPoint::At(s),
                     kind: None,
                 })?;
-                if let Ok(mut cache) = self.cache.lock() {
-                    cache.fork_as_of_docs.insert((parent_id, s), as_of_docs);
-                }
+                self.cache
+                    .borrow_mut()
+                    .fork_as_of_docs
+                    .insert((parent_id, s), as_of_docs);
             }
         }
         Ok(())

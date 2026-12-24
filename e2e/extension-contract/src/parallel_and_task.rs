@@ -1,11 +1,11 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    BatchConversationTarget, BoxFuture, CancelToken, DocumentAddress, DocumentScopeKey, EntryDraft,
-    ExtensionBundle, ExtensionCommitBatch, ExtensionError, ExtensionMetadata, ExtensionTaskHandler,
-    ExtensionTaskRuntime, ExtensionTaskStep, ExtensionWriteOp, JoinPolicy, ReplayPolicy, SignalKey,
-    SignalSpec, SignalState, TaskId, TaskOutcome, ToolControl, ToolDescriptor,
-    ToolExecutionContext, ToolExecutionMode, ToolExecutionOutput, ToolHandler, ToolPark,
-    WakeReason,
+    BatchConversationTarget, BoxFuture, CancelToken, CompactString, DocumentAddress,
+    DocumentScopeKey, EntryDraft, ExtensionBundle, ExtensionCommitBatch, ExtensionError,
+    ExtensionMetadata, ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep,
+    ExtensionWriteOp, HookContext, JoinPolicy, ReplayPolicy, SignalKey, SignalSpec, SignalState,
+    TaskId, TaskOutcome, ToolControl, ToolDescriptor, ToolExecutionContext, ToolExecutionMode,
+    ToolExecutionOutput, ToolHandler, ToolPark, ToolWrapContext, WakeReason,
 };
 use pcode_model::ToolResultContentBlock;
 use serde_json::json;
@@ -138,7 +138,7 @@ impl ToolHandler for ParallelBarrierTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let label = arguments
             .get("label")
@@ -262,11 +262,12 @@ impl ExtensionTaskHandler for AtomicDocTask {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
             let cid = runtime.conversation_id();
-            let addr = DocumentAddress {
-                kind: AtomicDocExtension::DOC_KIND.to_owned(),
-                scope: DocumentScopeKey::Conversation(cid),
-                key: Some(doc_key.clone()),
-            };
+            let addr = DocumentAddress::try_new(
+                AtomicDocExtension::DOC_KIND,
+                DocumentScopeKey::Conversation(cid),
+                Some(CompactString::from(doc_key.as_str())),
+            )
+            .map_err(|err| ExtensionError::invalid_input(err.to_string()))?;
 
             if stage == "prepare" {
                 let mut doc = JsonObject::new();
@@ -368,7 +369,7 @@ impl ToolHandler for SpawnAtomicDocTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let doc_key = arguments
             .get("docKey")
@@ -427,14 +428,14 @@ impl ToolHandler for SpawnAtomicDocTool {
                 .first()
                 .copied()
                 .ok_or_else(|| ExtensionError::execution("atomic doc task id missing"))?;
-            Ok(ToolExecutionOutput::Park(ToolPark::Wait {
+            Ok(ToolExecutionOutput::Park(ctx.park(ToolPark::Wait {
                 checkpoint: json!({
                     "taskId": task_id.get(),
                     "docKey": doc_key,
                 }),
                 on: vec![task_id],
                 policy: JoinPolicy::AllSettled,
-            }))
+            })))
         })
     }
 }

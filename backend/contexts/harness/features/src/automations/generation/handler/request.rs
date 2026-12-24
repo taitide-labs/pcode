@@ -1,386 +1,39 @@
-use pcode_contracts_core::{
-    BoxFuture, ConversationId, DocumentAddress, EntryId, EntryPageQuery, EntryRecord, Page,
-    SignalSpec, SignalState, TaskId,
-};
-use pcode_delta::{Change, JsonObject, JsonValue, Op, apply};
+mod stream;
+
+use pcode_contracts_core::{ConversationId, EntryId, TaskId};
 use pcode_durable_engine::{
-    CommitOptions, JoinPolicy, NextTaskState, Persistence, Session, SessionError, TaskEnvelopeData,
-    TaskOwnership, TaskRecord, TaskRuntime, TaskStatus,
+    CommitOptions, JoinPolicy, NextTaskState, SessionError, TaskOwnership, TaskRecord, TaskRuntime,
 };
-use pcode_extension::{AgentSnapshot, ExtensionError, HookContext};
 use pcode_harness_domain::{
-    AssistantStopReason, DOC_AGENT, DOC_LIVE, DOC_PROVIDER, GenerationCheckpoint,
-    LiveGenerationMessage, LiveState, ModelMessage, PrepareTrigger, ProviderState,
-    apply_stream_event_with_ops, live_doc_spec, set_generation_message_with_ops,
+    AssistantStopReason, DOC_AGENT, DOC_LIVE, DOC_PROVIDER, GenerationCheckpoint, LiveState,
+    ModelMessage, PrepareTrigger, ProviderState, live_doc_spec,
 };
 use pcode_harness_public::{AgentState, CompactionReason, RunFailureReason};
-use pcode_model::{ModelRouter, ModelUsage};
 use serde_json::json;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::commands::spawn_compaction_in_tx;
-use crate::shared::doc_ops::{
-    conv_doc_addr, mutate_doc_in_tx, read_doc_typed, scan_visible_entries_page,
-};
+use crate::shared::doc_ops::{conv_doc_addr, mutate_doc_in_tx, read_doc_typed};
 use crate::shared::model_types::{
-    DeferredPollOutcome, ModelCallOptions, ModelInfo, ModelProviderError, ModelRef, ModelRequest,
-    ModelResponse, ModelStreamEvent, ModelStreamSink, PayloadTransformFn, Reporter, ResolvedAgent,
-    ToolContextOptions,
+    DeferredHandle, DeferredPollOutcome, ModelCallOptions, ModelProviderError, ModelRef,
+    ModelRequest, ModelResponse, ResolvedAgent, ToolContextOptions,
 };
 
-use super::super::types::GenerationExtensionPort;
 use super::GenerationTaskHandler;
 
-pub(super) fn context_has_pending_prompt(messages: &[JsonValue]) -> bool {
-    for raw in messages.iter().rev() {
-        let Ok(msg) = ModelMessage::from_json(raw) else {
-            continue;
-        };
+use self::stream::{
+    OwnedGenerationHookContext, build_on_payload_transform, build_stream_sink,
+    run_before_request_hooks,
+};
+
+pub(super) fn context_has_pending_prompt(messages: &[ModelMessage]) -> bool {
+    for msg in messages.iter().rev() {
         if msg.is_system() {
             continue;
         }
         return msg.is_pending_prompt();
     }
     false
-}
-
-struct OwnedGenerationHookContext {
-    session: Session,
-    extensions: Arc<dyn GenerationExtensionPort>,
-    conversation_id: ConversationId,
-    task_id: TaskId,
-    default_model: ModelRef,
-}
-
-impl HookContext for OwnedGenerationHookContext {
-    fn conversation_id(&self) -> ConversationId {
-        self.conversation_id
-    }
-
-    fn task_id(&self) -> TaskId {
-        self.task_id
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.session.clock().now_ms()
-    }
-
-    fn read_signal<'a>(
-        &'a self,
-        spec: &'a SignalSpec,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<SignalState>, ExtensionError>> {
-        Box::pin(async move {
-            let Some(record) = self
-                .session
-                .get_task_published(self.task_id)
-                .await
-                .map_err(|err| ExtensionError::unavailable(err.to_string()))?
-            else {
-                return Ok(None);
-            };
-            let env = TaskEnvelopeData::from_record(&record)
-                .map_err(|err| ExtensionError::execution(err.to_string()))?;
-            match env
-                .get_signal_memo(spec.name(), key)
-                .map_err(|err| ExtensionError::execution(err.to_string()))?
-            {
-                None => Ok(None),
-                Some(pcode_durable_engine::SignalMemoEntry::Expired) => {
-                    Ok(Some(SignalState::Expired))
-                }
-                Some(pcode_durable_engine::SignalMemoEntry::Value { version, value, .. }) => {
-                    let migrated = spec
-                        .migrate_value(value, version)
-                        .map_err(|err| ExtensionError::execution(err.to_string()))?;
-                    Ok(Some(SignalState::Value { value: migrated }))
-                }
-            }
-        })
-    }
-
-    fn memo_put<'a>(
-        &'a self,
-        name: &'a str,
-        candidate: JsonValue,
-    ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>> {
-        let key = name.to_owned();
-        let tid = self.task_id;
-        Box::pin(async move {
-            self.session
-                .commit(CommitOptions::default(), move |tx| {
-                    let Some(mut record) = tx.task(tid)? else {
-                        return Err(SessionError::TaskNotFound { id: tid });
-                    };
-                    if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal)
-                        || record.abort_requested
-                    {
-                        return Err(SessionError::InvocationEnded);
-                    }
-                    let mut env = TaskEnvelopeData::from_record(&record)?;
-                    if let Some(existing) = env.memos.get(&key) {
-                        return Ok(tx.read_only(existing.clone()));
-                    }
-                    env.memos.insert(key, candidate.clone());
-                    tx.write(move |w| {
-                        env.write_into(&mut record)?;
-                        w.upsert_task(record)?;
-                        Ok(candidate)
-                    })
-                })
-                .await
-                .map_err(|err| ExtensionError::execution(err.to_string()))
-        })
-    }
-
-    fn snapshot_doc<'a>(
-        &'a self,
-        address: &'a DocumentAddress,
-    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, ExtensionError>> {
-        Box::pin(async move {
-            self.session
-                .snapshot_doc(address)
-                .await
-                .map_err(|err| ExtensionError::unavailable(err.to_string()))
-        })
-    }
-
-    fn get_entry(
-        &self,
-        entry_id: EntryId,
-    ) -> BoxFuture<'_, Result<Option<EntryRecord>, ExtensionError>> {
-        Box::pin(async move {
-            self.session
-                .get_entry(entry_id)
-                .await
-                .map_err(|err| ExtensionError::unavailable(err.to_string()))
-        })
-    }
-
-    fn list_entries<'a>(
-        &'a self,
-        query: &'a EntryPageQuery,
-    ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
-        Box::pin(async move {
-            scan_visible_entries_page(&self.session, self.conversation_id, query)
-                .await
-                .map_err(|err| ExtensionError::unavailable(err.to_string()))
-        })
-    }
-
-    fn agent_snapshot(&self) -> BoxFuture<'_, Result<AgentSnapshot, ExtensionError>> {
-        Box::pin(async move {
-            let agent: AgentState = read_doc_typed(&self.session, self.conversation_id, DOC_AGENT)
-                .await
-                .map_err(|err| ExtensionError::unavailable(err.to_string()))?;
-            let resolved = self.extensions.resolve_agent(&agent);
-            let effective_model = agent
-                .model
-                .clone()
-                .or_else(|| Some(self.default_model.clone()));
-            Ok(resolved.to_agent_snapshot(&agent, effective_model))
-        })
-    }
-
-    fn models(&self) -> Option<ModelRouter> {
-        self.extensions.models()
-    }
-}
-
-fn new_live_generation_message(
-    model: &ModelRef,
-    thinking_level: Option<&str>,
-) -> LiveGenerationMessage {
-    LiveGenerationMessage {
-        api: String::new(),
-        provider: model.provider().to_owned(),
-        model: model.model_id().to_owned(),
-        blocks: Vec::new(),
-        thinking_level: thinking_level.map(str::to_owned),
-        usage: ModelUsage::default(),
-        pending_tool_args: BTreeMap::default(),
-    }
-}
-
-fn apply_ops_to_change(change: &mut Change<'_>, ops: &[Op]) -> Result<(), SessionError> {
-    if ops.is_empty() {
-        return Ok(());
-    }
-    let all_appends = ops.iter().all(|op| matches!(op, Op::AppendString { .. }));
-    if all_appends {
-        for op in ops {
-            if let Op::AppendString { path, text } = op {
-                change.append_text(path, text)?;
-            }
-        }
-        return Ok(());
-    }
-    let next_val = apply(Some(change.state().clone()), ops)?;
-    *change.state_mut() = next_val;
-    Ok(())
-}
-
-fn apply_stream_event_to_change(
-    change: &mut Change<'_>,
-    local_live: &Mutex<Option<LiveState>>,
-    event: &ModelStreamEvent,
-    model: &ModelRef,
-    thinking_level: Option<&str>,
-) -> Result<(), SessionError> {
-    let has_live_msg = change
-        .state()
-        .get("generationMessage")
-        .is_some_and(JsonValue::is_object);
-
-    if let Ok(mut guard) = local_live.lock() {
-        if has_live_msg
-            && let Some(ref mut cached_live) = *guard
-            && let Some(ops) = apply_stream_event_with_ops(cached_live, event)
-            && apply_ops_to_change(change, &ops).is_ok()
-        {
-            return Ok(());
-        }
-
-        let mut live = LiveState::default();
-        let mut msg = if has_live_msg {
-            change
-                .state()
-                .get("generationMessage")
-                .and_then(|val| serde_json::from_value::<LiveGenerationMessage>(val.clone()).ok())
-                .unwrap_or_else(|| new_live_generation_message(model, thinking_level))
-        } else {
-            new_live_generation_message(model, thinking_level)
-        };
-        msg.apply_stream_event(event);
-        if let Some(ops) = set_generation_message_with_ops(&mut live, Some(msg)) {
-            apply_ops_to_change(change, &ops)?;
-        }
-        *guard = Some(live);
-        return Ok(());
-    }
-
-    let mut live = LiveState::default();
-    let mut msg = if has_live_msg {
-        change
-            .state()
-            .get("generationMessage")
-            .and_then(|val| serde_json::from_value::<LiveGenerationMessage>(val.clone()).ok())
-            .unwrap_or_else(|| new_live_generation_message(model, thinking_level))
-    } else {
-        new_live_generation_message(model, thinking_level)
-    };
-    msg.apply_stream_event(event);
-    if let Some(ops) = set_generation_message_with_ops(&mut live, Some(msg)) {
-        apply_ops_to_change(change, &ops)?;
-    }
-    Ok(())
-}
-
-fn build_stream_sink(
-    session: Session,
-    cid: ConversationId,
-    model: ModelRef,
-    thinking_level: Option<String>,
-    within_ms: u64,
-) -> ModelStreamSink {
-    let live_addr = conv_doc_addr(cid, DOC_LIVE);
-    let spec = live_doc_spec();
-    let local_live: Arc<Mutex<Option<LiveState>>> = Arc::new(Mutex::new(None));
-    Arc::new(move |event: ModelStreamEvent| {
-        let session = session.clone();
-        let model = model.clone();
-        let thinking = thinking_level.clone();
-        let addr = live_addr.clone();
-        let spec = spec.clone();
-        let local_live = Arc::clone(&local_live);
-        Box::pin(async move {
-            let _ignored = session
-                .commit(
-                    CommitOptions {
-                        persistence: Persistence::Deferred { within_ms },
-                    },
-                    move |tx| {
-                        let Some(doc_id) = tx.find_doc(&addr)?.map(|d| d.record.id) else {
-                            return Ok(tx.read_only(()));
-                        };
-                        tx.write(move |w| {
-                            w.change_doc(doc_id, &spec, move |change| {
-                                apply_stream_event_to_change(
-                                    change,
-                                    &local_live,
-                                    &event,
-                                    &model,
-                                    thinking.as_deref(),
-                                )
-                            })
-                        })
-                    },
-                )
-                .await;
-        })
-    })
-}
-
-fn build_on_payload_transform(
-    resolved: &ResolvedAgent,
-    ctx: Arc<OwnedGenerationHookContext>,
-    reporter: Reporter,
-) -> Option<PayloadTransformFn> {
-    if resolved.hooks.is_empty() {
-        return None;
-    }
-    let hooks = resolved.hooks.clone();
-    Some(Arc::new(move |info: &ModelInfo, mut payload: JsonValue| {
-        let info_owned = info.clone();
-        let hooks = hooks.clone();
-        let ctx = Arc::clone(&ctx);
-        let reporter = reporter.clone();
-        Box::pin(async move {
-            for hook in &hooks {
-                match hook
-                    .before_provider_request(&info_owned, payload.clone(), ctx.as_ref())
-                    .await
-                {
-                    Ok(next) => payload = next,
-                    Err(err) => reporter.emit_extension_error(
-                        Some(ctx.conversation_id()),
-                        Some(ctx.task_id()),
-                        None,
-                        format!("before_provider_request hook failed: {err}"),
-                    ),
-                }
-            }
-            Ok(payload)
-        })
-    }))
-}
-
-async fn run_before_request_hooks(
-    resolved: &ResolvedAgent,
-    mut messages: Vec<ModelMessage>,
-    hook_ctx: &dyn HookContext,
-    reporter: &Reporter,
-) -> Vec<ModelMessage> {
-    for hook in &resolved.hooks {
-        match hook.before_request(messages.clone(), hook_ctx).await {
-            Ok(rewritten) => messages = rewritten,
-            Err(err) => reporter.emit_extension_error(
-                Some(hook_ctx.conversation_id()),
-                Some(hook_ctx.task_id()),
-                None,
-                format!("before_request hook failed: {err}"),
-            ),
-        }
-    }
-    messages
-}
-
-fn decode_derived_messages(raw_messages: &[JsonValue]) -> Vec<ModelMessage> {
-    raw_messages
-        .iter()
-        .filter_map(|raw| ModelMessage::from_json(raw).ok())
-        .collect()
 }
 
 impl GenerationTaskHandler {
@@ -632,7 +285,7 @@ impl GenerationTaskHandler {
         let provider_state: ProviderState =
             read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
         let resolved = self.extensions.resolve_agent(&agent);
-        let derived = self.context_cache.derived_at(cid, cutoff).await?;
+        let derived = self.context_cache.derived_at_shared(cid, cutoff).await?;
 
         if !context_has_pending_prompt(&derived.messages) {
             return self
@@ -646,13 +299,12 @@ impl GenerationTaskHandler {
             .extensions
             .tool_context(runtime, ToolContextOptions::default());
         let offered_tools: Vec<String> = resolved.tools.keys().cloned().collect();
-        let messages = run_before_request_hooks(
-            &resolved,
-            decode_derived_messages(&derived.messages),
-            &*hook_ctx,
-            &self.reporter,
-        )
-        .await;
+        let initial_messages = match Arc::try_unwrap(derived) {
+            Ok(owned) => owned.messages,
+            Err(shared) => shared.messages.clone(),
+        };
+        let messages =
+            run_before_request_hooks(&resolved, initial_messages, &*hook_ctx, &self.reporter).await;
 
         let mut request = ModelRequest::new(model_ref.clone(), messages);
         request.tools = resolved
@@ -676,9 +328,10 @@ impl GenerationTaskHandler {
         };
 
         let final_model_name = request.model.qualified_name();
+        let live_addr = conv_doc_addr(cid, DOC_LIVE)?;
         let on_event = build_stream_sink(
             self.session.clone(),
-            cid,
+            live_addr,
             request.model.clone(),
             agent.thinking_level.clone(),
             self.settings.stream_persist_within_ms,
@@ -729,7 +382,7 @@ async fn park_deferred_poll(
     attempt: u32,
     compacted: Option<TaskId>,
     final_model_name: String,
-    deferred: &pcode_model::DeferredHandle,
+    deferred: &DeferredHandle,
 ) -> Result<(), SessionError> {
     let poll_after = deferred.poll_after_ms.unwrap_or(1_000).max(1);
     let until = runtime.now_ms().saturating_add(poll_after);
