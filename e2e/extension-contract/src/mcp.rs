@@ -1,10 +1,9 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, ExtensionNamespace, HookContext,
-    JoinPolicy, NestedToolExecutionResult, NestedToolOutcome, NestedToolRequest, NextTool,
-    ReplayPolicy, TaskId, TaskOutcome, ToolCaller, ToolControl, ToolDescriptor,
-    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark, ToolSubjectOutcome,
-    ToolWrapContext, ToolWrapper,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, ExtensionNamespace, JoinPolicy,
+    NestedToolExecutionResult, NestedToolOutcome, NestedToolRequest, NextTool, ReplayPolicy,
+    TaskId, TaskOutcome, ToolCaller, ToolControl, ToolDescriptor, ToolExecutionContext,
+    ToolExecutionOutput, ToolHandler, ToolPark, ToolSubjectOutcome, ToolWrapContext, ToolWrapper,
 };
 use pcode_model::ToolResultContentBlock;
 use serde_json::json;

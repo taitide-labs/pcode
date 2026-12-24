@@ -3,9 +3,9 @@ use pcode_extension::{
     BatchConversationTarget, BoxFuture, CancelToken, CompactString, DocumentAddress,
     DocumentScopeKey, EntryDraft, ExtensionBundle, ExtensionCommitBatch, ExtensionError,
     ExtensionMetadata, ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep,
-    ExtensionWriteOp, HookContext, JoinPolicy, ReplayPolicy, SignalKey, SignalSpec, SignalState,
-    TaskId, TaskOutcome, ToolControl, ToolDescriptor, ToolExecutionContext, ToolExecutionMode,
-    ToolExecutionOutput, ToolHandler, ToolPark, ToolWrapContext, WakeReason,
+    ExtensionWriteOp, JoinPolicy, ReplayPolicy, SignalKey, SignalSpec, SignalState, TaskId,
+    TaskOutcome, ToolControl, ToolDescriptor, ToolExecutionContext, ToolExecutionMode,
+    ToolExecutionOutput, ToolHandler, ToolPark, WakeReason,
 };
 use pcode_model::ToolResultContentBlock;
 use serde_json::json;

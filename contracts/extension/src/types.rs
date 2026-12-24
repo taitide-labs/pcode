@@ -1,3 +1,4 @@
+use crate::ExtensionError;
 use pcode_contracts_core::{
     ConversationId, EntryId, EntryRecord, JoinPolicy, SignalKey, TaskId, TaskOutcome,
     ToolExecutionMode,
@@ -368,41 +369,57 @@ pub enum ToolPark {
     },
 }
 
-/// Unforgeable proof token authorizing a [`ToolExecutionOutput::Park`] return.
+/// Unforgeable, single-use proof token authorizing a [`ToolExecutionOutput::Park`] return.
 ///
 /// Only constructible via [`crate::ToolExecutionContext::park`] inside a leaf [`crate::ToolHandler`],
-/// preventing [`crate::ToolWrapper`] layers from synthesizing a park outcome without delegating to
-/// a parked inner tool.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParkTicket(ToolPark);
+/// bound to the active `call_id` and intentionally non-`Clone` so [`crate::ToolWrapper`] layers
+/// cannot synthesize, cache-and-replay, or swap park outcomes across calls.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ParkTicket {
+    call_id: String,
+    park: ToolPark,
+}
 
 impl ParkTicket {
     #[must_use]
-    pub(crate) const fn new(park: ToolPark) -> Self {
-        Self(park)
+    pub(crate) const fn new(call_id: String, park: ToolPark) -> Self {
+        Self { call_id, park }
+    }
+
+    /// Returns the tool call identifier this ticket was minted for.
+    #[must_use]
+    pub fn call_id(&self) -> &str {
+        &self.call_id
     }
 
     /// Borrows the underlying [`ToolPark`] directive.
     #[must_use]
     pub const fn park(&self) -> &ToolPark {
-        &self.0
+        &self.park
     }
 
     /// Consumes this ticket and returns the underlying [`ToolPark`] directive.
     #[must_use]
     pub fn into_park(self) -> ToolPark {
-        self.0
+        self.park
+    }
+
+    /// Consumes this ticket only if its bound `call_id` matches `expected_call_id`.
+    pub fn into_park_for_call(self, expected_call_id: &str) -> Result<ToolPark, ExtensionError> {
+        if self.call_id != expected_call_id {
+            return Err(ExtensionError::invalid_input(format!(
+                "park ticket call_id `{}` does not match active call `{expected_call_id}`",
+                self.call_id
+            )));
+        }
+        Ok(self.park)
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed two-way tool execution outcome: terminal result or park"
-)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Result is the primary hot-path variant returned directly by tools"
 )]
 pub enum ToolExecutionOutput {
     Result {

@@ -12,7 +12,7 @@ pub struct PathKey(String);
 impl PathKey {
     pub fn try_new(name: impl Into<String>) -> Result<Self, DeltaError> {
         let key = name.into();
-        if RESERVED_SEGMENTS.contains(&key.as_str()) {
+        if key.is_empty() || RESERVED_SEGMENTS.contains(&key.as_str()) {
             return Err(DeltaError::UnsafePathSegment { segment: key });
         }
         Ok(Self(key))

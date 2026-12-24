@@ -1,8 +1,8 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, HookContext, OutputRetain,
-    OutputSkip, OutputWindow, ReplayPolicy, ToolControl, ToolDescriptor, ToolExecutionContext,
-    ToolExecutionOutput, ToolHandler, ToolOutputLimits, ToolWrapContext,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, OutputRetain, OutputSkip,
+    OutputWindow, ReplayPolicy, ToolControl, ToolDescriptor, ToolExecutionContext,
+    ToolExecutionOutput, ToolHandler, ToolOutputLimits,
 };
 use serde_json::json;
 use std::future::poll_fn;

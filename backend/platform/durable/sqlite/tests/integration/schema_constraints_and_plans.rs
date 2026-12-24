@@ -364,6 +364,107 @@ fn schema_version_fail_closed_strict_check_and_sqlite_options() {
 }
 
 #[test]
+fn wal_checkpoint_passive_observes_long_reader_busy_and_converges_after_release() {
+    let db_path = temp_db_path("wal-long-reader-busy");
+    cleanup_db(&db_path);
+
+    let storage = SqliteStorage::open_file_with_options(
+        &db_path,
+        SqliteOptions {
+            synchronous: SqliteSynchronous::Full,
+            managed_checkpoint: false,
+        },
+    )
+    .expect("open file-backed sqlite");
+
+    let _seq0 = commit_seq(
+        &storage,
+        &[StorageWrite::Conversation {
+            value: ConversationRecord {
+                id: ROOT_CONVERSATION_ID,
+                parent: None,
+                owner: None,
+            },
+        }],
+    );
+    let initial_ckpt = storage
+        .checkpoint_passive()
+        .expect("initial checkpoint_passive succeeds");
+    assert_eq!(
+        initial_ckpt.busy, 0,
+        "initial checkpoint without active reader must not be busy"
+    );
+
+    let reader = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open independent read-only connection");
+    reader
+        .execute_batch("BEGIN;")
+        .expect("start read transaction");
+    let initial_count: i64 = reader
+        .query_row("SELECT COUNT(*) FROM conversations", [], |row| row.get(0))
+        .expect("pin WAL read snapshot");
+    assert_eq!(
+        initial_count, 1,
+        "reader should observe initial conversation"
+    );
+
+    for raw_id in 2_u64..=10_u64 {
+        let _seq = commit_seq(
+            &storage,
+            &[StorageWrite::Conversation {
+                value: ConversationRecord {
+                    id: id_conv(raw_id),
+                    parent: None,
+                    owner: None,
+                },
+            }],
+        );
+    }
+
+    let blocked = storage
+        .checkpoint_passive()
+        .expect("checkpoint_passive under active reader returns partial/blocked status");
+    assert!(
+        blocked.log > 0 && blocked.checkpointed < blocked.log,
+        "PASSIVE checkpoint must be blocked from checkpointing frames past active reader snapshot (got {blocked:?})"
+    );
+    assert_eq!(
+        storage.last_checkpoint(),
+        Some(blocked),
+        "last_checkpoint must record blocked checkpoint observation"
+    );
+
+    reader
+        .execute_batch("COMMIT;")
+        .expect("release read transaction");
+    drop(reader);
+
+    let converged = storage
+        .checkpoint_passive()
+        .expect("checkpoint_passive after reader release succeeds");
+    assert_eq!(
+        converged.busy, 0,
+        "checkpoint after reader release must not be busy, got {converged:?}"
+    );
+    assert_eq!(
+        converged.checkpointed, converged.log,
+        "checkpoint after reader release must checkpoint all WAL frames (log={}, checkpointed={})",
+        converged.log, converged.checkpointed
+    );
+    assert_eq!(
+        storage.last_checkpoint(),
+        Some(converged),
+        "last_checkpoint must update after WAL convergence"
+    );
+
+    storage
+        .verify_integrity()
+        .expect("PRAGMA integrity_check passes after WAL blocking and convergence");
+    drop(storage);
+    cleanup_db(&db_path);
+}
+
+#[test]
 fn docs_dual_unique_at_seq_edits_null_and_submission_request_id_unique() {
     bind_matrix_case("DURABLE-L1-DOCS-DUAL-UNIQUE-AND-AT-SEQ");
     let db_path = temp_db_path("docs-dual-unique");

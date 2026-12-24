@@ -15,8 +15,8 @@ use pcode_extension::{
     ExtensionMetadata, ExtensionSubmitDraft, ExtensionTaskHandler, ExtensionTaskRuntime,
     ExtensionTaskStep, ExtensionWriteOp, HookContext, HookTaskRequest, ModelMessage, OnAbortPolicy,
     OutputRetain, ReplayPolicy, RunEnd, RunEndContext, RunSummary, ToolControl, ToolDescriptor,
-    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolOutputLimits, ToolWrapContext,
-    UserContentBlock, WhenBusy, WhenIdle, YieldHookDecision,
+    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolOutputLimits, UserContentBlock,
+    WhenBusy, WhenIdle, YieldHookDecision,
 };
 use pcode_harness_adapters::Harness;
 use pcode_harness_domain::{

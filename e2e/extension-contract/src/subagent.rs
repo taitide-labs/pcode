@@ -1,10 +1,9 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
     AbortScope, BoxFuture, ConversationId, EntryId, EntryPageQuery, ExtensionBundle,
-    ExtensionError, ExtensionMetadata, ExtensionSubmitDraft, HookContext, OnAbortPolicy,
-    ReplayPolicy, ScanOrder, SignalKey, SignalSpec, SignalState, SubmissionNotify, ToolControl,
-    ToolDescriptor, ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark,
-    ToolWrapContext, WhenBusy, WhenIdle,
+    ExtensionError, ExtensionMetadata, ExtensionSubmitDraft, OnAbortPolicy, ReplayPolicy,
+    ScanOrder, SignalKey, SignalSpec, SignalState, SubmissionNotify, ToolControl, ToolDescriptor,
+    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark, WhenBusy, WhenIdle,
 };
 use pcode_model::{AssistantStopReason, ModelMessage, ToolResultContentBlock, UserContentBlock};
 use serde_json::json;

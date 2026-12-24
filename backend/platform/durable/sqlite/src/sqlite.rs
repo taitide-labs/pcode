@@ -178,6 +178,11 @@ impl SqliteStorage {
             let mut conn = self.lock_write_conn()?;
             commit::commit_batches(&mut conn, batches, mode)?
         };
+        if !result.receipts.is_empty()
+            && let Some(worker) = &self.checkpoint_worker
+        {
+            worker.notify_commit();
+        }
         for (idx, seq) in &result.receipts {
             receive(*idx, *seq);
         }

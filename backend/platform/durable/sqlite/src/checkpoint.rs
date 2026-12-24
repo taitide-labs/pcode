@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::schema;
 
-const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(50);
+const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointResult {
@@ -16,10 +16,10 @@ pub struct CheckpointResult {
     pub checkpointed: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkerState {
-    Running,
-    Stop,
+#[derive(Debug, Default)]
+struct WorkerState {
+    pending_commit: bool,
+    stop: bool,
 }
 
 #[derive(Debug)]
@@ -39,7 +39,7 @@ impl CheckpointWorker {
         let conn = Connection::open_with_flags(path, flags).map_err(schema::db_err)?;
         schema::init_checkpoint_conn(&conn)?;
         let conn = Arc::new(Mutex::new(conn));
-        let signal = Arc::new((Mutex::new(WorkerState::Running), Condvar::new()));
+        let signal = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
 
         let worker_conn = Arc::clone(&conn);
         let worker_signal = Arc::clone(&signal);
@@ -62,6 +62,14 @@ impl CheckpointWorker {
         })
     }
 
+    pub(super) fn notify_commit(&self) {
+        let (lock, cvar) = &*self.signal;
+        if let Ok(mut state) = lock.lock() {
+            state.pending_commit = true;
+            cvar.notify_one();
+        }
+    }
+
     pub(super) fn checkpoint_passive(&self) -> Result<CheckpointResult, StorageError> {
         let conn = self.conn.lock().map_err(|err| StorageError::Backend {
             detail: format!("sqlite checkpoint connection mutex poisoned: {err}"),
@@ -74,7 +82,7 @@ impl CheckpointWorker {
     pub(super) fn shutdown(&mut self) {
         let (lock, cvar) = &*self.signal;
         if let Ok(mut state) = lock.lock() {
-            *state = WorkerState::Stop;
+            state.stop = true;
             cvar.notify_all();
         }
         if let Some(handle) = self.handle.take()
@@ -109,24 +117,47 @@ fn checkpoint_loop(
     last: &Mutex<Option<CheckpointResult>>,
 ) {
     let (lock, cvar) = signal;
+    let mut retry_needed = false;
+
     loop {
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        loop {
+            if state.stop {
+                return;
+            }
+            if state.pending_commit {
+                state.pending_commit = false;
+                break;
+            }
+            if retry_needed {
+                let Ok((next_state, timeout)) = cvar.wait_timeout(state, BUSY_RETRY_INTERVAL)
+                else {
+                    return;
+                };
+                state = next_state;
+                if state.stop {
+                    return;
+                }
+                if state.pending_commit || timeout.timed_out() {
+                    state.pending_commit = false;
+                    break;
+                }
+            } else {
+                let Ok(next_state) = cvar.wait(state) else {
+                    return;
+                };
+                state = next_state;
+            }
+        }
+        drop(state);
+
         if let Ok(guard) = conn.lock()
             && let Ok(result) = run_checkpoint_passive(&guard)
         {
+            retry_needed = result.busy > 0 || result.checkpointed < result.log;
             record_last_checkpoint(last, result);
-        }
-
-        let Ok(guard) = lock.lock() else {
-            return;
-        };
-        if *guard == WorkerState::Stop {
-            return;
-        }
-        let Ok((next_guard, _)) = cvar.wait_timeout(guard, CHECKPOINT_INTERVAL) else {
-            return;
-        };
-        if *next_guard == WorkerState::Stop {
-            return;
         }
     }
 }

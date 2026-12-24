@@ -258,6 +258,14 @@ impl ContextCache {
             .await
     }
 
+    pub async fn active_entries(
+        &self,
+        cid: ConversationId,
+    ) -> Result<Vec<EntryRecord>, SessionError> {
+        self.load_or_read_window(cid, |window| window.active_entries().to_vec())
+            .await
+    }
+
     pub async fn active_context(
         &self,
         cid: ConversationId,

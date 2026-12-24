@@ -11,7 +11,6 @@ use pcode_extension::{
     BeforeCompactDecision, BeforeCompactInput, ExtensionBundle, ExtensionError, ExtensionHooks,
     ExtensionMetadata, HookContext, NestedToolOutcome, NestedToolRequest, ReplayPolicy, ReportKind,
     ToolDescriptor, ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark,
-    ToolWrapContext,
 };
 use pcode_harness_adapters::{Harness, HarnessHostOptions};
 use pcode_harness_public::{

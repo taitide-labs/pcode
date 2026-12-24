@@ -1,18 +1,12 @@
-use pcode_contracts_core::{
-    AbortScope, BoxFuture, CancelToken, ConversationId, DocumentAddress, EntryId, EntryPageQuery,
-    EntryRecord, Page, SignalSpec, SignalState, SubmissionId, TaskId, TaskOutcome, TaskRecord,
-    WakeReason,
-};
-use pcode_delta::{JsonObject, JsonValue};
-use pcode_model::ModelRouter;
+use pcode_contracts_core::BoxFuture;
+use pcode_delta::JsonObject;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::{
-    AgentPatch, AgentSnapshot, ExtensionCommitBatch, ExtensionCommitReceipt, ExtensionError,
-    ExtensionSubmitDraft, HookContext, NestedToolOutcome, NestedToolRequest, OutputSkip,
-    OutputWindow, ParkTicket, RetainedOutput, ToolDescriptor, ToolDiagnostic, ToolExecutionOutput,
-    ToolHandler, ToolPark, ToolSubjectOutcome, ToolWrapContext,
+    ExtensionError, ParkTicket, ToolDescriptor, ToolExecutionOutput, ToolHandler, ToolPark,
+    ToolSubjectOutcome, ToolWrapContext,
 };
 
 /// Leaf execution context granted exclusively to a [`ToolHandler`] during [`ToolHandler::execute`].
@@ -28,10 +22,19 @@ impl<'a> ToolExecutionContext<'a> {
         Self { inner }
     }
 
-    /// Mints an unforgeable [`ParkTicket`] authorizing [`ToolExecutionOutput::Park`].
+    /// Mints an unforgeable [`ParkTicket`] bound to the active `call_id` authorizing
+    /// [`ToolExecutionOutput::Park`].
     #[must_use]
-    pub const fn park(&self, park: ToolPark) -> ParkTicket {
-        ParkTicket::new(park)
+    pub fn park(&self, park: ToolPark) -> ParkTicket {
+        ParkTicket::new(self.inner.call_id().to_owned(), park)
+    }
+}
+
+impl<'a> Deref for ToolExecutionContext<'a> {
+    type Target = dyn ToolWrapContext + 'a;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
     }
 }
 
@@ -42,192 +45,6 @@ impl fmt::Debug for ToolExecutionContext<'_> {
             .field("task_id", &self.inner.task_id())
             .field("call_id", &self.inner.call_id())
             .finish_non_exhaustive()
-    }
-}
-
-impl HookContext for ToolExecutionContext<'_> {
-    fn conversation_id(&self) -> ConversationId {
-        self.inner.conversation_id()
-    }
-
-    fn task_id(&self) -> TaskId {
-        self.inner.task_id()
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.inner.now_ms()
-    }
-
-    fn cancel_token(&self) -> CancelToken {
-        self.inner.cancel_token()
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled()
-    }
-
-    fn read_signal<'a>(
-        &'a self,
-        spec: &'a SignalSpec,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<SignalState>, ExtensionError>> {
-        self.inner.read_signal(spec, key)
-    }
-
-    fn memo_put<'a>(
-        &'a self,
-        name: &'a str,
-        candidate: JsonValue,
-    ) -> BoxFuture<'a, Result<JsonValue, ExtensionError>> {
-        self.inner.memo_put(name, candidate)
-    }
-
-    fn snapshot_doc<'a>(
-        &'a self,
-        address: &'a DocumentAddress,
-    ) -> BoxFuture<'a, Result<Option<Arc<JsonObject>>, ExtensionError>> {
-        self.inner.snapshot_doc(address)
-    }
-
-    fn get_entry(
-        &self,
-        entry_id: EntryId,
-    ) -> BoxFuture<'_, Result<Option<EntryRecord>, ExtensionError>> {
-        self.inner.get_entry(entry_id)
-    }
-
-    fn list_entries<'a>(
-        &'a self,
-        query: &'a EntryPageQuery,
-    ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
-        self.inner.list_entries(query)
-    }
-
-    fn agent_snapshot(&self) -> BoxFuture<'_, Result<AgentSnapshot, ExtensionError>> {
-        self.inner.agent_snapshot()
-    }
-
-    fn models(&self) -> Option<ModelRouter> {
-        self.inner.models()
-    }
-}
-
-impl ToolWrapContext for ToolExecutionContext<'_> {
-    fn call_id(&self) -> &str {
-        self.inner.call_id()
-    }
-
-    fn wake(&self) -> Option<&WakeReason> {
-        self.inner.wake()
-    }
-
-    fn checkpoint(&self) -> Option<&JsonValue> {
-        self.inner.checkpoint()
-    }
-
-    fn output_window(&self) -> Option<OutputWindow> {
-        self.inner.output_window()
-    }
-
-    fn report_output(
-        &self,
-        chunk: String,
-        skipped: Option<OutputSkip>,
-    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
-        self.inner.report_output(chunk, skipped)
-    }
-
-    fn retained_output(&self) -> RetainedOutput {
-        self.inner.retained_output()
-    }
-
-    fn report_details(&self, value: JsonValue) -> BoxFuture<'_, Result<(), ExtensionError>> {
-        self.inner.report_details(value)
-    }
-
-    fn record_diagnostic(
-        &self,
-        diagnostic: ToolDiagnostic,
-    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
-        self.inner.record_diagnostic(diagnostic)
-    }
-
-    fn commit_batch(
-        &self,
-        batch: ExtensionCommitBatch,
-    ) -> BoxFuture<'_, Result<ExtensionCommitReceipt, ExtensionError>> {
-        self.inner.commit_batch(batch)
-    }
-
-    fn create_owned_conversation(
-        &self,
-        agent_patch: Option<AgentPatch>,
-    ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>> {
-        self.inner.create_owned_conversation(agent_patch)
-    }
-
-    fn submit(
-        &self,
-        conversation_id: ConversationId,
-        draft: ExtensionSubmitDraft,
-    ) -> BoxFuture<'_, Result<SubmissionId, ExtensionError>> {
-        self.inner.submit(conversation_id, draft)
-    }
-
-    fn abort_conversation(
-        &self,
-        conversation_id: ConversationId,
-        scope: AbortScope,
-    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
-        self.inner.abort_conversation(conversation_id, scope)
-    }
-
-    fn wait_for_idle(
-        &self,
-        conversation_id: ConversationId,
-    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
-        self.inner.wait_for_idle(conversation_id)
-    }
-
-    fn configure_agent(
-        &self,
-        conversation_id: ConversationId,
-        patch: AgentPatch,
-    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
-        self.inner.configure_agent(conversation_id, patch)
-    }
-
-    fn conversation_entries<'a>(
-        &'a self,
-        conversation_id: ConversationId,
-        query: &'a EntryPageQuery,
-    ) -> BoxFuture<'a, Result<Page<EntryRecord>, ExtensionError>> {
-        self.inner.conversation_entries(conversation_id, query)
-    }
-
-    fn get_task(
-        &self,
-        task_id: TaskId,
-    ) -> BoxFuture<'_, Result<Option<TaskRecord>, ExtensionError>> {
-        self.inner.get_task(task_id)
-    }
-
-    fn wait_for_task(&self, task_id: TaskId) -> BoxFuture<'_, Result<TaskOutcome, ExtensionError>> {
-        self.inner.wait_for_task(task_id)
-    }
-
-    fn task_outcomes<'a>(
-        &'a self,
-        ids: &'a [TaskId],
-    ) -> BoxFuture<'a, Result<Vec<TaskOutcome>, ExtensionError>> {
-        self.inner.task_outcomes(ids)
-    }
-
-    fn execute_tool(
-        &self,
-        req: NestedToolRequest,
-    ) -> BoxFuture<'_, Result<NestedToolOutcome, ExtensionError>> {
-        self.inner.execute_tool(req)
     }
 }
 

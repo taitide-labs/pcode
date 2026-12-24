@@ -471,7 +471,7 @@ fn diff_arrays_with_unsafe_key_items_fallback_and_permute() {
 
 #[test]
 fn unsafe_path_keys_rejected_across_op_wire_and_path_deserialization() {
-    for unsafe_key in RESERVED_SEGMENTS {
+    for unsafe_key in RESERVED_SEGMENTS.into_iter().chain(std::iter::once("")) {
         assert!(
             matches!(
                 PathKey::try_new(unsafe_key),
