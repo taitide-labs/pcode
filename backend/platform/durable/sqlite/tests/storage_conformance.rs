@@ -1,6 +1,7 @@
 #![expect(
     clippy::missing_assert_message,
-    reason = "migrated conformance and DST assertions are self-describing by surrounding test steps"
+    clippy::expect_used,
+    reason = "migrated conformance assertions are self-describing by surrounding test steps"
 )]
 
 use pcode_delta::{JsonObject, NonEmptyPath, Op, Segment};
@@ -8,12 +9,14 @@ use pcode_durable_core::{
     CommitOutcome, ConversationDocPolicy, ConversationId, ConversationOwner, ConversationParent,
     ConversationQuery, ConversationRecord, DocumentAddress, DocumentContent, DocumentCreate,
     DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey, EntryId, EntryQuery,
-    EntryRecord, ROOT_CONVERSATION_ID, RewindableForkPolicy, ScanOrder, Seq, Storage,
+    EntryRecord, ModelMessage, ROOT_CONVERSATION_ID, RewindableForkPolicy, ScanOrder, Seq, Storage,
     StorageRefusal, StorageWrite, SubmissionId, SubmissionQuery, SubmissionRecord,
-    SubmissionStatus, TaskId, TaskQuery, TaskRecord, TaskStatus,
+    SubmissionStatus, TaskEnvelopeState, TaskId, TaskQuery, TaskRecord, TaskStatus,
 };
 use pcode_durable_sqlite::SqliteStorage;
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn id_conv(raw: u64) -> ConversationId {
     ConversationId::new(raw).unwrap_or(ROOT_CONVERSATION_ID)
@@ -39,7 +42,7 @@ fn json_obj(val: &serde_json::Value) -> JsonObject {
     val.as_object().cloned().unwrap_or_default()
 }
 
-fn commit_ok(storage: &dyn Storage, batches: &[Vec<StorageWrite>]) -> Vec<(usize, Seq)> {
+fn commit_ok(storage: &dyn Storage, batches: &[&[StorageWrite]]) -> Vec<(usize, Seq)> {
     let mut receipts = Vec::new();
     let res = storage.commit(batches, &mut |idx, seq| receipts.push((idx, seq)));
     assert_eq!(
@@ -54,7 +57,8 @@ fn commit_ok(storage: &dyn Storage, batches: &[Vec<StorageWrite>]) -> Vec<(usize
 
 fn assert_prefix_atomic_multi_batch_and_id_immutability(storage: &dyn Storage) {
     let mut receipts = Vec::new();
-    let empty_res = storage.commit(&[Vec::new()], &mut |i, s| receipts.push((i, s)));
+    let empty_batch: &[StorageWrite] = &[];
+    let empty_res = storage.commit(&[empty_batch], &mut |i, s| receipts.push((i, s)));
     assert_eq!(
         empty_res,
         Ok(CommitOutcome::Refused {
@@ -78,12 +82,11 @@ fn assert_prefix_atomic_multi_batch_and_id_immutability(storage: &dyn Storage) {
         }),
     };
     let mut prefix_receipts = Vec::new();
+    let b0 = [StorageWrite::Conversation { value: c1.clone() }];
+    let b1 = [StorageWrite::Conversation { value: c1.clone() }];
+    let b2 = [StorageWrite::Conversation { value: c2 }];
     let outcome = storage.commit(
-        &[
-            vec![StorageWrite::Conversation { value: c1.clone() }],
-            vec![StorageWrite::Conversation { value: c1.clone() }],
-            vec![StorageWrite::Conversation { value: c2 }],
-        ],
+        &[b0.as_slice(), b1.as_slice(), b2.as_slice()],
         &mut |idx, seq| prefix_receipts.push((idx, seq)),
     );
     assert_eq!(
@@ -100,12 +103,20 @@ fn assert_prefix_atomic_multi_batch_and_id_immutability(storage: &dyn Storage) {
     assert_eq!(storage.get_conversation(id_conv(2)), Ok(None));
 }
 
+fn assistant_text(text: &str) -> ModelMessage {
+    serde_json::from_value(json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": text }]
+    }))
+    .expect("valid assistant ModelMessage")
+}
+
 fn assert_entries_and_cursor_scans(storage: &dyn Storage) {
     let e1 = EntryRecord {
         id: id_entry(1),
         conversation_id: ROOT_CONVERSATION_ID,
         kind: "sys.user".to_owned(),
-        model: Some(vec![json!({"role": "user", "content": "hi"})]),
+        model: Some(vec![ModelMessage::user_text("hi")]),
         data: None,
         head: None,
         edits: Vec::new(),
@@ -115,7 +126,7 @@ fn assert_entries_and_cursor_scans(storage: &dyn Storage) {
         id: id_entry(2),
         conversation_id: ROOT_CONVERSATION_ID,
         kind: "sys.assistant".to_owned(),
-        model: Some(vec![json!({"role": "assistant", "content": "hello"})]),
+        model: Some(vec![assistant_text("hello")]),
         data: None,
         head: None,
         edits: Vec::new(),
@@ -125,28 +136,22 @@ fn assert_entries_and_cursor_scans(storage: &dyn Storage) {
         id: id_entry(3),
         conversation_id: ROOT_CONVERSATION_ID,
         kind: "sys.user".to_owned(),
-        model: Some(vec![json!({"role": "user", "content": "next"})]),
+        model: Some(vec![ModelMessage::user_text("next")]),
         data: None,
         head: None,
         edits: Vec::new(),
         by_task_id: None,
     };
-    let r = commit_ok(
-        storage,
-        &[
-            vec![StorageWrite::Entry { value: e1.clone() }],
-            vec![
-                StorageWrite::Entry { value: e2.clone() },
-                StorageWrite::Entry { value: e3.clone() },
-            ],
-        ],
-    );
+    let eb0 = [StorageWrite::Entry { value: e1.clone() }];
+    let eb1 = [
+        StorageWrite::Entry { value: e2.clone() },
+        StorageWrite::Entry { value: e3.clone() },
+    ];
+    let r = commit_ok(storage, &[eb0.as_slice(), eb1.as_slice()]);
     assert!(r.first().zip(r.get(1)).is_some_and(|(a, b)| b.1 > a.1));
 
-    let dup = storage.commit(
-        &[vec![StorageWrite::Entry { value: e1.clone() }]],
-        &mut |_, _| {},
-    );
+    let dup_batch = [StorageWrite::Entry { value: e1.clone() }];
+    let dup = storage.commit(&[dup_batch.as_slice()], &mut |_, _| {});
     assert_eq!(
         dup,
         Ok(CommitOutcome::Refused {
@@ -199,16 +204,14 @@ fn assert_documents_delta_and_as_of_copy(storage: &dyn Storage) -> Option<Seq> {
         key: None,
         scope: rewind_scope,
     };
-    let r_create = commit_ok(
-        storage,
-        &[vec![StorageWrite::DocumentCreate {
-            record: doc_create,
-            content: DocumentContent::Base {
-                version: 1,
-                value: json_obj(&json!({ "model": "v1", "log": "a" })),
-            },
-        }]],
-    );
+    let create_batch = [StorageWrite::DocumentCreate {
+        record: doc_create,
+        content: DocumentContent::Base {
+            version: 1,
+            value: json_obj(&json!({ "model": "v1", "log": "a" })),
+        },
+    }];
+    let r_create = commit_ok(storage, &[create_batch.as_slice()]);
     let seq1 = r_create.first().map(|(_, seq)| *seq)?;
     let Ok(lp) = Segment::key("log").map(NonEmptyPath::single) else {
         return None;
@@ -217,27 +220,25 @@ fn assert_documents_delta_and_as_of_copy(storage: &dyn Storage) -> Option<Seq> {
         return None;
     };
 
-    let r_delta = commit_ok(
-        storage,
-        &[vec![StorageWrite::DocumentChange {
-            id: id_doc(1),
-            content: DocumentContent::Delta {
-                version: 1,
-                ops: vec![
-                    Op::AppendString {
-                        path: lp,
-                        text: "b".to_owned(),
-                    },
-                    Op::Set {
-                        path: mp,
-                        value: json!("v2"),
-                    },
-                ],
-            },
-            rev_idx: None,
-            prune_prior_revisions: false,
-        }]],
-    );
+    let delta_batch = [StorageWrite::DocumentChange {
+        id: id_doc(1),
+        content: DocumentContent::Delta {
+            version: 1,
+            ops: vec![
+                Op::AppendString {
+                    path: lp,
+                    text: "b".to_owned(),
+                },
+                Op::Set {
+                    path: mp,
+                    value: json!("v2"),
+                },
+            ],
+        },
+        rev_idx: None,
+        prune_prior_revisions: false,
+    }];
+    let r_delta = commit_ok(storage, &[delta_batch.as_slice()]);
     assert!(r_delta.first().is_some_and(|(_, s)| *s > seq1));
 
     let cur = storage.get_document(id_doc(1), DocumentPoint::Current);
@@ -275,17 +276,15 @@ fn assert_documents_copy_retire_and_reincarnate(storage: &dyn Storage, seq1: Seq
             },
         },
     };
-    commit_ok(
-        storage,
-        &[vec![
-            StorageWrite::Conversation { value: child_conv },
-            StorageWrite::DocumentCopy {
-                record: copy_create,
-                source_id: id_doc(1),
-                at: DocumentPoint::At(seq1),
-            },
-        ]],
-    );
+    let copy_batch = [
+        StorageWrite::Conversation { value: child_conv },
+        StorageWrite::DocumentCopy {
+            record: copy_create,
+            source_id: id_doc(1),
+            at: DocumentPoint::At(seq1),
+        },
+    ];
+    commit_ok(storage, &[copy_batch.as_slice()]);
     let copied = storage.get_document(id_doc(2), DocumentPoint::Current);
     assert!(matches!(
         copied,
@@ -293,14 +292,9 @@ fn assert_documents_copy_retire_and_reincarnate(storage: &dyn Storage, seq1: Seq
             if d.value == json_obj(&json!({ "model": "v1", "log": "a" })) && d.deltas_since_base == 0
     ));
 
-    commit_ok(
-        storage,
-        &[vec![StorageWrite::DocumentRetire { id: id_doc(1) }]],
-    );
-    let after_retire = storage.commit(
-        &[vec![StorageWrite::DocumentRetire { id: id_doc(1) }]],
-        &mut |_, _| {},
-    );
+    let retire_batch = [StorageWrite::DocumentRetire { id: id_doc(1) }];
+    commit_ok(storage, &[retire_batch.as_slice()]);
+    let after_retire = storage.commit(&[retire_batch.as_slice()], &mut |_, _| {});
     assert_eq!(
         after_retire,
         Ok(CommitOutcome::Refused {
@@ -320,21 +314,20 @@ fn assert_documents_copy_retire_and_reincarnate(storage: &dyn Storage, seq1: Seq
             },
         },
     };
-    commit_ok(
-        storage,
-        &[vec![StorageWrite::DocumentCreate {
-            record: reincarnate,
-            content: DocumentContent::Base {
-                version: 1,
-                value: json_obj(&json!({ "model": "v3", "log": "" })),
-            },
-        }]],
-    );
-    let addr = DocumentAddress {
-        kind: "sys.agent".to_owned(),
-        scope: DocumentScopeKey::Conversation(ROOT_CONVERSATION_ID),
-        key: None,
-    };
+    let reincarnate_batch = [StorageWrite::DocumentCreate {
+        record: reincarnate,
+        content: DocumentContent::Base {
+            version: 1,
+            value: json_obj(&json!({ "model": "v3", "log": "" })),
+        },
+    }];
+    commit_ok(storage, &[reincarnate_batch.as_slice()]);
+    let addr = DocumentAddress::try_new(
+        "sys.agent",
+        DocumentScopeKey::Conversation(ROOT_CONVERSATION_ID),
+        None,
+    )
+    .expect("valid document address");
     assert!(matches!(
         storage.find_document_by_address(&addr, DocumentPoint::Current),
         Ok(Some(ref d)) if d.record.id == id_doc(3)
@@ -356,8 +349,13 @@ fn assert_tasks_submissions_and_counters(storage: &dyn Storage) {
         kind: "sys.generation".to_owned(),
         version: 3,
         input: json!({}),
-        status: TaskStatus::Pending,
-        state_data: json!({"phase": "prepare"}),
+        envelope: TaskEnvelopeState::Pending {
+            checkpoint: json!({"phase": "prepare"}),
+            wake: None,
+        },
+        memos: Arc::new(BTreeMap::new()),
+        abort_reason: None,
+        abandon_on_restart: false,
         owner_task_id: None,
         background: false,
         abort_requested: false,
@@ -373,15 +371,13 @@ fn assert_tasks_submissions_and_counters(storage: &dyn Storage) {
         status: SubmissionStatus::Queued,
         data: json!({"content": "hello"}),
     };
-    commit_ok(
-        storage,
-        &[vec![
-            StorageWrite::Task {
-                value: task.clone(),
-            },
-            StorageWrite::Submission { value: sub.clone() },
-        ]],
-    );
+    let task_sub_batch = [
+        StorageWrite::Task {
+            value: task.clone(),
+        },
+        StorageWrite::Submission { value: sub.clone() },
+    ];
+    commit_ok(storage, &[task_sub_batch.as_slice()]);
 
     assert_eq!(storage.get_task(id_task(1)), Ok(Some(task)));
     assert_eq!(storage.get_submission(id_sub(1)), Ok(Some(sub.clone())));
@@ -398,11 +394,9 @@ fn assert_tasks_submissions_and_counters(storage: &dyn Storage) {
         status: SubmissionStatus::Queued,
         data: json!({"content": "dup"}),
     };
+    let dup_req_batch = [StorageWrite::Submission { value: dup_req }];
     assert_eq!(
-        storage.commit(
-            &[vec![StorageWrite::Submission { value: dup_req }]],
-            &mut |_, _| {},
-        ),
+        storage.commit(&[dup_req_batch.as_slice()], &mut |_, _| {}),
         Ok(CommitOutcome::Refused {
             stored: 0,
             refused: StorageRefusal::DuplicateRequestId {

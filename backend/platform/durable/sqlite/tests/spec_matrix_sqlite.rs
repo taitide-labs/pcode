@@ -10,9 +10,10 @@ use pcode_durable_core::{
     CommitOutcome, ConversationDocPolicy, ConversationId, ConversationOwnership,
     ConversationRecord, DocumentAddress, DocumentContent, DocumentCreate, DocumentId,
     DocumentPoint, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, EntryDraft,
-    EntryId, EntryRecord, LatestForkPolicy, ROOT_CONVERSATION_ID, Storage, StorageRefusal,
-    StorageWrite, SubmissionId, SubmissionRecord, SubmissionStatus, TaskCreateOptions, TaskId,
-    TaskOwnership, TaskRecord, TaskStatus,
+    EntryId, EntryRecord, JoinPolicy, LatestForkPolicy, ModelMessage, ROOT_CONVERSATION_ID,
+    SmallVec, Storage, StorageRefusal, StorageWrite, SubmissionId, SubmissionRecord,
+    SubmissionStatus, TaskCreateOptions, TaskEnvelopeState, TaskId, TaskOwnership, TaskRecord,
+    TaskStatus,
 };
 use pcode_durable_engine::{
     CommitOptions, NextTaskState, SchedulerOptions, Session, SessionError, SessionOptions,
@@ -21,6 +22,7 @@ use pcode_durable_engine::{
 use pcode_durable_sqlite::SqliteStorage;
 use rusqlite::Connection;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,14 +72,42 @@ fn id_doc(raw: u64) -> DocumentId {
 }
 
 fn mk_task(id: u64, status: TaskStatus) -> TaskRecord {
+    let envelope = match status {
+        TaskStatus::Pending => TaskEnvelopeState::Pending {
+            checkpoint: json!({}),
+            wake: None,
+        },
+        TaskStatus::Running => TaskEnvelopeState::Running {
+            checkpoint: json!({}),
+            wake: None,
+        },
+        TaskStatus::Waiting => TaskEnvelopeState::Waiting {
+            checkpoint: json!({}),
+            on: SmallVec::new(),
+            policy: JoinPolicy::AllSettled,
+        },
+        TaskStatus::Sleeping => TaskEnvelopeState::Sleeping {
+            checkpoint: json!({}),
+            until: None,
+            signals: Vec::new(),
+        },
+        TaskStatus::Completing => TaskEnvelopeState::Completing {
+            outcome: TaskOutcome::Completed { result: json!({}) },
+        },
+        TaskStatus::Terminal => TaskEnvelopeState::Terminal {
+            outcome: TaskOutcome::Completed { result: json!({}) },
+        },
+    };
     TaskRecord {
         id: id_task(id),
         conversation_id: ROOT_CONVERSATION_ID,
         kind: "app.plan".to_owned(),
         version: 1,
         input: json!({}),
-        status,
-        state_data: json!({ "state": { "status": status } }),
+        envelope,
+        memos: Arc::new(BTreeMap::new()),
+        abort_reason: None,
+        abandon_on_restart: false,
         owner_task_id: None,
         background: false,
         abort_requested: false,
@@ -144,8 +174,9 @@ fn sqlite_stores_unquoted_lowercase_status_and_hits_partial_indexes() {
     }]);
 
     let mut receipts = Vec::new();
+    let batch_slices: Vec<&[StorageWrite]> = batches.iter().map(Vec::as_slice).collect();
     let outcome = storage
-        .commit(&batches, &mut |idx, seq| receipts.push((idx, seq)))
+        .commit(&batch_slices, &mut |idx, seq| receipts.push((idx, seq)))
         .expect("seed sqlite database");
     assert_eq!(
         outcome,
@@ -220,7 +251,7 @@ fn sqlite_stores_unquoted_lowercase_status_and_hits_partial_indexes() {
 
     let ordered_task_plan = explain_plan_details(
         &conn,
-        "EXPLAIN QUERY PLAN SELECT id, conversation_id, kind, version, input_json, status, state_data_json, owner_task_id, background, abort_requested, restarts, started_at, ended_at FROM tasks WHERE status != 'terminal' ORDER BY id ASC LIMIT 256",
+        "EXPLAIN QUERY PLAN SELECT id, conversation_id, kind, version, input_json, status, state_data_json, sleep_until, join_policy, abandon_on_restart, owner_task_id, background, abort_requested, restarts, started_at, ended_at FROM tasks WHERE status != 'terminal' ORDER BY id ASC LIMIT 256",
     );
     let ordered_task_joined = ordered_task_plan.join(" | ");
     assert!(
@@ -234,12 +265,12 @@ fn sqlite_stores_unquoted_lowercase_status_and_hits_partial_indexes() {
 
     let scope_docs_plan = explain_plan_details(
         &conn,
-        "EXPLAIN QUERY PLAN SELECT id, kind, doc_key, scope_json, created_at, retired_at FROM documents WHERE scope_key_json = '\"session\"' ORDER BY id ASC",
+        "EXPLAIN QUERY PLAN SELECT id, kind, doc_key, scope_json, created_at, retired_at FROM documents WHERE scope_kind = 0 AND scope_id = 0 ORDER BY id ASC",
     );
     let scope_docs_joined = scope_docs_plan.join(" | ");
     assert!(
-        scope_docs_joined.contains("idx_documents_scope"),
-        "scope-only document query must use idx_documents_scope without ANALYZE, got: {scope_docs_joined}"
+        scope_docs_joined.contains("idx_documents_scope_id"),
+        "scope-only document query must use idx_documents_scope_id without ANALYZE, got: {scope_docs_joined}"
     );
     assert!(
         !scope_docs_joined.contains("SCAN documents"),
@@ -284,26 +315,24 @@ fn sqlite_multi_batch_commit_persists_prefix_and_rolls_back_refused_batch() {
     };
 
     let mut receipts = Vec::new();
+    let batch0 = [
+        StorageWrite::Conversation { value: c1.clone() },
+        StorageWrite::DocumentCreate {
+            record: doc_create,
+            content: DocumentContent::Base {
+                version: 1,
+                value: JsonObject::new(),
+            },
+        },
+    ];
+    let batch1 = [
+        StorageWrite::Conversation { value: c2 },
+        StorageWrite::Conversation { value: c1.clone() },
+    ];
     let outcome = storage
-        .commit(
-            &[
-                vec![
-                    StorageWrite::Conversation { value: c1.clone() },
-                    StorageWrite::DocumentCreate {
-                        record: doc_create,
-                        content: DocumentContent::Base {
-                            version: 1,
-                            value: JsonObject::new(),
-                        },
-                    },
-                ],
-                vec![
-                    StorageWrite::Conversation { value: c2 },
-                    StorageWrite::Conversation { value: c1.clone() },
-                ],
-            ],
-            &mut |idx, seq| receipts.push((idx, seq)),
-        )
+        .commit(&[batch0.as_slice(), batch1.as_slice()], &mut |idx, seq| {
+            receipts.push((idx, seq))
+        })
         .expect("commit returns Ok(Refused) for constraint violation");
 
     assert!(
@@ -352,19 +381,19 @@ fn sqlite_multi_batch_commit_persists_prefix_and_rolls_back_refused_batch() {
         .expect("non-empty path"),
         value: json!(1),
     };
+    let bad_doc_batch = [StorageWrite::DocumentChange {
+        id: id_doc(999),
+        content: DocumentContent::Delta {
+            version: 1,
+            ops: vec![bad_op],
+        },
+        rev_idx: None,
+        prune_prior_revisions: false,
+    }];
     let doc_refusal = storage
-        .commit(
-            &[vec![StorageWrite::DocumentChange {
-                id: id_doc(999),
-                content: DocumentContent::Delta {
-                    version: 1,
-                    ops: vec![bad_op],
-                },
-                rev_idx: None,
-                prune_prior_revisions: false,
-            }]],
-            &mut |idx, seq| bad_doc_receipts.push((idx, seq)),
-        )
+        .commit(&[bad_doc_batch.as_slice()], &mut |idx, seq| {
+            bad_doc_receipts.push((idx, seq));
+        })
         .expect("missing doc returns Refused");
     assert!(
         matches!(
@@ -485,7 +514,7 @@ async fn legacy_sqlite_corpus_reopens_passes_integrity_reads_state_and_resumes_t
                         cid,
                         EntryDraft {
                             kind: "sys.user".to_owned(),
-                            model: Some(vec![json!({ "role": "user", "text": "legacy" })]),
+                            model: Some(vec![ModelMessage::user_text("legacy")]),
                             data: Some(json!({ "tag": "v1" })),
                             head: None,
                             edits: Vec::new(),
@@ -554,12 +583,11 @@ async fn legacy_sqlite_corpus_reopens_passes_integrity_reads_state_and_resumes_t
         .expect("entry exists");
     assert_eq!(entry.data, Some(json!({ "tag": "v1" })), "entry preserved");
 
+    let corpus_addr =
+        DocumentAddress::try_new("app.corpus", DocumentScopeKey::Conversation(cid), None)
+            .expect("valid corpus document address");
     let doc = session
-        .snapshot_doc(&DocumentAddress {
-            kind: "app.corpus".to_owned(),
-            scope: DocumentScopeKey::Conversation(cid),
-            key: None,
-        })
+        .snapshot_doc(&corpus_addr)
         .await
         .expect("snapshot doc")
         .expect("doc exists");

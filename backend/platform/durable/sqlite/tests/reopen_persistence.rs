@@ -25,13 +25,19 @@ fn open_sqlite_session(path: &Path, now_ms: u64) -> Result<Session, SessionError
     )
 }
 
+fn cleanup_db(path: &Path) {
+    let _db = std::fs::remove_file(path);
+    let _wal = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    let _shm = std::fs::remove_file(path.with_extension("sqlite-shm"));
+}
+
 #[tokio::test]
 async fn sqlite_session_allocates_globally_unique_monotonic_ids_across_reopens() {
     let db_path = std::env::temp_dir().join(format!(
         "pcode-durable-global-ids-{}.sqlite",
         std::process::id()
     ));
-    let _removed = std::fs::remove_file(&db_path);
+    cleanup_db(&db_path);
 
     let first_batch_ids = {
         let session = open_sqlite_session(&db_path, 1_000).expect("open sqlite session");
@@ -117,7 +123,8 @@ async fn sqlite_session_allocates_globally_unique_monotonic_ids_across_reopens()
     let verifier = SqliteStorage::open_file(&db_path).expect("reopen sqlite for integrity check");
     verifier
         .verify_integrity()
-        .expect("sqlite integrity and foreign key checks must pass");
+        .expect("sqlite integrity check must pass");
+    drop(verifier);
 
-    let _cleanup = std::fs::remove_file(&db_path);
+    cleanup_db(&db_path);
 }

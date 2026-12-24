@@ -1,0 +1,251 @@
+use pcode_durable_core::{
+    ConversationRecord, EntryRecord, Seq, StorageRefusal, SubmissionRecord, TaskEnvelopeState,
+    TaskRecord,
+};
+use rusqlite::{Connection, params};
+
+use super::{ValidationMode, WriteFailure, row_exists};
+use crate::schema::{
+    PersistedTaskStateRef, db_err, encode_join_policy, encode_json, is_primary_key_violation,
+    is_unique_violation, to_sql_i64,
+};
+
+pub(super) fn apply_conversation(
+    conn: &Connection,
+    value: &ConversationRecord,
+    mode: ValidationMode,
+) -> Result<(), WriteFailure> {
+    if mode == ValidationMode::Strict
+        && let Some(ref parent) = value.parent
+        && !row_exists(
+            conn,
+            "SELECT 1 FROM conversations WHERE id = ?1",
+            parent.conversation_id.get(),
+        )?
+    {
+        return Err(StorageRefusal::InvalidReference {
+            detail: format!(
+                "parent conversation {} does not exist",
+                parent.conversation_id.get()
+            ),
+        }
+        .into());
+    }
+
+    let parent_conv = value
+        .parent
+        .as_ref()
+        .map(|p| to_sql_i64(p.conversation_id.get()))
+        .transpose()?;
+    let parent_at = value
+        .parent
+        .as_ref()
+        .map(|p| to_sql_i64(p.at.get()))
+        .transpose()?;
+    let owner_conv = value
+        .owner
+        .as_ref()
+        .map(|o| to_sql_i64(o.conversation_id.get()))
+        .transpose()?;
+    let owner_task = value
+        .owner
+        .as_ref()
+        .map(|o| to_sql_i64(o.task_id.get()))
+        .transpose()?;
+
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO conversations (id, parent_conv_id, parent_at, owner_conv_id, owner_task_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        to_sql_i64(value.id.get())?,
+        parent_conv,
+        parent_at,
+        owner_conv,
+        owner_task,
+    ])
+    .map_err(|err| {
+        if is_primary_key_violation(&err) {
+            WriteFailure::Refusal(StorageRefusal::DuplicateConversationId { id: value.id })
+        } else {
+            WriteFailure::Fatal(db_err(err))
+        }
+    })?;
+    Ok(())
+}
+
+pub(super) fn apply_entry(
+    conn: &Connection,
+    seq: Seq,
+    value: &EntryRecord,
+    mode: ValidationMode,
+) -> Result<(), WriteFailure> {
+    if mode == ValidationMode::Strict
+        && !row_exists(
+            conn,
+            "SELECT 1 FROM conversations WHERE id = ?1",
+            value.conversation_id.get(),
+        )?
+    {
+        return Err(StorageRefusal::InvalidReference {
+            detail: format!(
+                "entry conversation {} does not exist",
+                value.conversation_id.get()
+            ),
+        }
+        .into());
+    }
+
+    let model_json = value.model.as_ref().map(encode_json).transpose()?;
+    let data_json = value.data.as_ref().map(encode_json).transpose()?;
+    let head = value.head.map(|h| to_sql_i64(h.get())).transpose()?;
+    let edits_json = if value.edits.is_empty() {
+        None
+    } else {
+        Some(encode_json(&value.edits)?)
+    };
+    let by_task = value.by_task_id.map(|t| to_sql_i64(t.get())).transpose()?;
+
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO entries (id, seq, conversation_id, kind, model_json, data_json, head, edits_json, by_task_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        to_sql_i64(value.id.get())?,
+        to_sql_i64(seq.get())?,
+        to_sql_i64(value.conversation_id.get())?,
+        value.kind,
+        model_json,
+        data_json,
+        head,
+        edits_json,
+        by_task,
+    ])
+    .map_err(|err| {
+        if is_primary_key_violation(&err) {
+            WriteFailure::Refusal(StorageRefusal::DuplicateEntryId { id: value.id })
+        } else {
+            WriteFailure::Fatal(db_err(err))
+        }
+    })?;
+    Ok(())
+}
+
+pub(super) fn apply_task(conn: &Connection, value: &TaskRecord) -> Result<(), WriteFailure> {
+    let status_text = value.status().as_str();
+    let input_json = encode_json(&value.input)?;
+    let state_data_json = encode_json(&PersistedTaskStateRef {
+        envelope: &value.envelope,
+        memos: value.memos.as_ref(),
+        abort_reason: value.abort_reason,
+    })?;
+    let sleep_until = match &value.envelope {
+        TaskEnvelopeState::Sleeping {
+            until: Some(ts), ..
+        } => Some(to_sql_i64(*ts)?),
+        TaskEnvelopeState::Pending { .. }
+        | TaskEnvelopeState::Running { .. }
+        | TaskEnvelopeState::Waiting { .. }
+        | TaskEnvelopeState::Sleeping { until: None, .. }
+        | TaskEnvelopeState::Completing { .. }
+        | TaskEnvelopeState::Terminal { .. } => None,
+    };
+    let join_policy = match &value.envelope {
+        TaskEnvelopeState::Waiting { policy, .. } => Some(encode_join_policy(*policy)),
+        TaskEnvelopeState::Pending { .. }
+        | TaskEnvelopeState::Running { .. }
+        | TaskEnvelopeState::Sleeping { .. }
+        | TaskEnvelopeState::Completing { .. }
+        | TaskEnvelopeState::Terminal { .. } => None,
+    };
+    let owner_task = value
+        .owner_task_id
+        .map(|t| to_sql_i64(t.get()))
+        .transpose()?;
+    let started_at = value.started_at.map(to_sql_i64).transpose()?;
+    let ended_at = value.ended_at.map(to_sql_i64).transpose()?;
+
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO tasks (
+                id, conversation_id, kind, version, input_json,
+                status, state_data_json, sleep_until, join_policy, abandon_on_restart,
+                owner_task_id, background, abort_requested, restarts, started_at, ended_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                state_data_json = excluded.state_data_json,
+                sleep_until = excluded.sleep_until,
+                join_policy = excluded.join_policy,
+                abandon_on_restart = excluded.abandon_on_restart,
+                owner_task_id = excluded.owner_task_id,
+                background = excluded.background,
+                abort_requested = excluded.abort_requested,
+                restarts = excluded.restarts,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at",
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        to_sql_i64(value.id.get())?,
+        to_sql_i64(value.conversation_id.get())?,
+        value.kind,
+        i64::from(value.version),
+        input_json,
+        status_text,
+        state_data_json,
+        sleep_until,
+        join_policy,
+        i64::from(value.abandon_on_restart),
+        owner_task,
+        i64::from(value.background),
+        i64::from(value.abort_requested),
+        i64::from(value.restarts),
+        started_at,
+        ended_at,
+    ])
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn apply_submission(
+    conn: &Connection,
+    value: &SubmissionRecord,
+) -> Result<(), WriteFailure> {
+    let status_text = value.status.as_str();
+    let data_json = encode_json(&value.data)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO submissions (id, conversation_id, request_id, kind, status, data_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                data_json = excluded.data_json",
+        )
+        .map_err(db_err)?;
+    stmt.execute(params![
+        to_sql_i64(value.id.get())?,
+        to_sql_i64(value.conversation_id.get())?,
+        value.request_id,
+        value.kind,
+        status_text,
+        data_json,
+    ])
+    .map_err(|err| {
+        if is_unique_violation(&err)
+            && let Some(ref req_id) = value.request_id
+        {
+            WriteFailure::Refusal(StorageRefusal::DuplicateRequestId {
+                conversation_id: value.conversation_id,
+                request_id: req_id.clone(),
+            })
+        } else {
+            WriteFailure::Fatal(db_err(err))
+        }
+    })?;
+    Ok(())
+}
