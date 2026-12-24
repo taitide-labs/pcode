@@ -6,7 +6,7 @@ use pcode_durable_core::{
 use pcode_durable_core::{
     compute_wake, derive_cascade_marks, derive_fail_fast_marks, detect_wait_cycle,
     evaluate_sleep_wakeup, evaluate_wait_wakeup, has_live_ordinary_owned_work,
-    ordinary_conversation_live_tasks, ordinary_owned_live_tasks,
+    ordinary_conversation_live_tasks, ordinary_owned_live_tasks, reached_conversations,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -770,4 +770,99 @@ fn legacy_compute_wake_and_transitive_owned_work_hold() {
         &[parent_term, mid_term, leaf_live],
         &[conv1],
     ));
+}
+
+#[test]
+fn compute_wake_wait_any_stays_inactive_when_no_target_is_terminal() {
+    let conv1 = ConversationRecord {
+        id: cid(1),
+        parent: None,
+        owner: None,
+    };
+    let t_live_a = mk_task(50, 1, None, ORDINARY, &pending_env());
+    let t_live_b = mk_task(51, 1, None, ORDINARY, &pending_env());
+    let wait_any = mk_task(
+        52,
+        1,
+        None,
+        ORDINARY,
+        &TaskEnvelopeState::Waiting {
+            checkpoint: json!({}),
+            on: SmallVec::from_slice(&[tid(50), tid(51)]),
+            policy: JoinPolicy::Any,
+        },
+    );
+    let mut blocked = BTreeSet::new();
+    blocked.insert(tid(50));
+    blocked.insert(tid(51));
+    assert!(
+        !compute_wake(
+            &[t_live_a, t_live_b, wait_any],
+            &[conv1],
+            &blocked,
+            1_000,
+            false,
+        )
+        .active,
+        "Waiting(Any) with no terminal target must not wake"
+    );
+}
+
+#[test]
+fn reached_conversations_respects_include_background_for_nested_background_children() {
+    let conv_root = ConversationRecord {
+        id: cid(1),
+        parent: None,
+        owner: None,
+    };
+    let conv_fg_child = ConversationRecord {
+        id: cid(2),
+        parent: None,
+        owner: Some(ConversationOwner {
+            conversation_id: cid(1),
+            task_id: tid(10),
+        }),
+    };
+    let conv_bg_child = ConversationRecord {
+        id: cid(3),
+        parent: None,
+        owner: Some(ConversationOwner {
+            conversation_id: cid(1),
+            task_id: tid(11),
+        }),
+    };
+    let conv_under_term = ConversationRecord {
+        id: cid(4),
+        parent: None,
+        owner: Some(ConversationOwner {
+            conversation_id: cid(2),
+            task_id: tid(12),
+        }),
+    };
+
+    let t_root = mk_task(10, 1, None, ORDINARY, &pending_env());
+    let t_bg_child = mk_task(11, 1, Some(10), BACKGROUND, &pending_env());
+    let t_term_child = mk_task(
+        12,
+        2,
+        None,
+        ORDINARY,
+        &terminal_env(TaskOutcome::Completed { result: json!(1) }),
+    );
+    let tasks = [t_root, t_bg_child, t_term_child];
+    let convs = [conv_root, conv_fg_child, conv_bg_child, conv_under_term];
+
+    let fg_only = reached_conversations(cid(1), false, &tasks, &convs);
+    assert_eq!(
+        fg_only,
+        BTreeSet::from([cid(1), cid(2), cid(4)]),
+        "foreground-only traversal must exclude background child owned conversation"
+    );
+
+    let with_bg = reached_conversations(cid(1), true, &tasks, &convs);
+    assert_eq!(
+        with_bg,
+        BTreeSet::from([cid(1), cid(2), cid(3), cid(4)]),
+        "include_background traversal must include nested background child owned conversation"
+    );
 }

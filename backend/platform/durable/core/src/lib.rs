@@ -39,5 +39,5 @@ pub use task::{
 pub use task_graph::{
     SleepWakeup, compute_wake, derive_cascade_marks, derive_fail_fast_marks, detect_wait_cycle,
     evaluate_sleep_wakeup, evaluate_wait_wakeup, has_live_ordinary_owned_work,
-    ordinary_conversation_live_tasks, ordinary_owned_live_tasks,
+    ordinary_conversation_live_tasks, ordinary_owned_live_tasks, reached_conversations,
 };

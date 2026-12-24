@@ -206,6 +206,51 @@ pub fn ordinary_conversation_live_tasks(
     live.into_iter().collect()
 }
 
+#[must_use]
+pub fn reached_conversations(
+    root_conversation: ConversationId,
+    include_background: bool,
+    tasks: &[TaskRecord],
+    conversations: &[ConversationRecord],
+) -> BTreeSet<ConversationId> {
+    let index = OwnershipIndex::build(tasks, conversations);
+    let mut reached_convs = BTreeSet::new();
+    let mut conv_queue = VecDeque::new();
+    let mut visited_tasks = BTreeSet::new();
+    let mut task_queue = VecDeque::new();
+
+    reached_convs.insert(root_conversation);
+    conv_queue.push_back(root_conversation);
+
+    while let Some(cid) = conv_queue.pop_front() {
+        if let Some(top_tasks) = index.top_tasks_by_conv.get(&cid) {
+            for task in top_tasks {
+                if (include_background || !task.background) && visited_tasks.insert(task.id) {
+                    task_queue.push_back(task.id);
+                }
+            }
+        }
+        while let Some(tid) = task_queue.pop_front() {
+            if let Some(children) = index.children_by_task.get(&tid) {
+                for child in children {
+                    if (include_background || !child.background) && visited_tasks.insert(child.id) {
+                        task_queue.push_back(child.id);
+                    }
+                }
+            }
+            if let Some(owned_convs) = index.convs_by_owner_task.get(&tid) {
+                for &owned_cid in owned_convs {
+                    if reached_convs.insert(owned_cid) {
+                        conv_queue.push_back(owned_cid);
+                    }
+                }
+            }
+        }
+    }
+
+    reached_convs
+}
+
 fn find_path_to_target(
     start: TaskId,
     target: TaskId,

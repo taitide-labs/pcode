@@ -65,7 +65,9 @@ impl ToolWrapContext for ScopedTaskContext<'_> {
                 buf.truncated = true;
                 buf.dropped_bytes = buf.dropped_bytes.saturating_add(skip.bytes);
                 buf.dropped_lines = buf.dropped_lines.saturating_add(skip.lines);
-                if self.output_limits.retain == OutputRetain::Tail {
+                if self.output_limits.retain == OutputRetain::Tail && !buf.text.is_empty() {
+                    buf.dropped_bytes = buf.dropped_bytes.saturating_add(buf.text.len());
+                    buf.dropped_lines = buf.dropped_lines.saturating_add(buf.text.lines().count());
                     buf.text.clear();
                 }
             }

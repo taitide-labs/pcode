@@ -1067,6 +1067,133 @@ async fn streaming_tool_omitting_output_preserves_dropped_bytes_and_lines() {
     .await;
 }
 
+struct StreamingSkipTailTool;
+
+impl ToolHandler for StreamingSkipTailTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "streaming_skip_tail".to_owned(),
+            description: "streams a prefix then reports an upstream skip in Tail mode".to_owned(),
+            parameters_schema: json!({ "type": "object" }),
+            replay_policy: ReplayPolicy::Safe,
+            output_limits: Some(ToolOutputLimits {
+                max_bytes: Some(128),
+                max_lines: Some(16),
+                retain: OutputRetain::Tail,
+            }),
+            ..ToolDescriptor::default()
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _args: &'a JsonObject,
+        ctx: &'a ToolExecutionContext<'a>,
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
+        Box::pin(async move {
+            ctx.report_output("old-line-1\nold-line-2\n".to_owned(), None)
+                .await?;
+            ctx.report_output(
+                "tail-line\n".to_owned(),
+                Some(pcode_extension::OutputSkip {
+                    bytes: 100,
+                    lines: 5,
+                    ends_with_newline: true,
+                }),
+            )
+            .await?;
+            Ok(ToolExecutionOutput::Result {
+                output: None,
+                structured_output: None,
+                details: None,
+                diagnostics: Vec::new(),
+                usage: None,
+                is_error: false,
+                control: ToolControl::default(),
+            })
+        })
+    }
+}
+
+struct StreamingSkipTailExt {
+    observed_drops: Arc<Mutex<Option<(ToolSlotStatus, usize, usize)>>>,
+}
+
+impl ExtensionBundle for StreamingSkipTailExt {
+    fn metadata(&self) -> ExtensionMetadata {
+        ExtensionMetadata {
+            name: "ext.streaming-skip-tail".to_owned(),
+            version: 1,
+        }
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn ToolHandler>> {
+        vec![Arc::new(StreamingSkipTailTool)]
+    }
+
+    fn hooks(&self) -> Option<Arc<dyn ExtensionHooks>> {
+        Some(Arc::new(InspectSlotAfterToolsHook {
+            observed_drops: Arc::clone(&self.observed_drops),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn streaming_tail_skip_accounts_for_cleared_prior_buffer_bytes_and_lines() {
+    TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
+        let observed_drops = Arc::new(Mutex::new(None));
+        env.harness
+            .register_extension(Arc::new(StreamingSkipTailExt {
+                observed_drops: Arc::clone(&observed_drops),
+            }))
+            .expect("register streaming skip tail ext");
+
+        env.provider.push_response(Ok(single_tool_turn(
+            "call-skip-tail-1",
+            "streaming_skip_tail",
+            &json!({}),
+        )));
+        env.provider.push_response(Ok(text_response("skip done")));
+
+        let cid = env
+            .harness
+            .create_conversation(ConversationOwnership::Ownerless, None)
+            .await
+            .expect("create conv");
+        let _ = env
+            .harness
+            .submit(
+                cid,
+                input_draft(
+                    "stream skip tail",
+                    None,
+                    WhenBusy::FollowUp,
+                    OnAbortPolicy::Keep,
+                ),
+            )
+            .await
+            .expect("submit");
+        env.harness.run_until_idle().await.expect("run until idle");
+
+        let (status, dropped_bytes, dropped_lines) = observed_drops
+            .lock()
+            .expect("lock observed_drops")
+            .expect("slot observed in after_tools");
+        assert_eq!(status, ToolSlotStatus::Done, "tool slot must be Done");
+        assert_eq!(
+            dropped_bytes, 122,
+            "Tail skip must include bytes cleared from prior buffer"
+        );
+        assert_eq!(
+            dropped_lines, 7,
+            "Tail skip must include lines cleared from prior buffer"
+        );
+
+        (env, cid)
+    })
+    .await;
+}
+
 async fn collect_hook_entries(
     ctx: &dyn HookContext,
     order: ScanOrder,
