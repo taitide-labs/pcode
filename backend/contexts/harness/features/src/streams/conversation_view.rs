@@ -1,7 +1,7 @@
 use pcode_delta::{JsonValue, apply};
 use pcode_durable_engine::{
     CommitObservation, CommitPublication, ConversationId, DocumentContent, DocumentId,
-    DocumentScope, Session, StorageWrite, WatchEnd,
+    DocumentScope, Session, SessionError, StorageWrite, WatchEnd,
 };
 use pcode_harness_domain::{HarnessError, ValidatedWindow};
 use pcode_harness_public::{ConversationView, ConversationWindow};
@@ -12,6 +12,7 @@ use crate::shared::doc_ops::{is_builtin_doc_kind, json_object_from_value};
 
 #[derive(Debug)]
 pub struct ConversationViewWatch {
+    session: Session,
     conversation_id: ConversationId,
     window: ValidatedWindow,
     current: ConversationView,
@@ -26,11 +27,54 @@ impl ConversationViewWatch {
         &self.current
     }
 
+    async fn resync_from_snapshot(&mut self) -> Result<(), WatchEnd> {
+        let conversation_id = self.conversation_id;
+        let window = self.window;
+        let (loaded, commits) = self
+            .session
+            .read_and_observe_commits(move |tx| {
+                load_conversation_view_in_read_tx(tx, conversation_id, window)
+            })
+            .await
+            .map_err(|err| {
+                if matches!(err, SessionError::SessionClosed) {
+                    WatchEnd::Ended
+                } else {
+                    WatchEnd::Failed {
+                        detail: err.to_string(),
+                    }
+                }
+            })?;
+
+        let mut doc_ids = BTreeMap::new();
+        for (kind, &(doc_id, version)) in &loaded.doc_incarnations {
+            doc_ids.insert(doc_id, (kind.clone(), version));
+        }
+        self.current = loaded.view;
+        self.doc_ids = doc_ids;
+        self.doc_by_kind = loaded.doc_incarnations;
+        self.commits = commits;
+        Ok(())
+    }
+
+    pub async fn resync(&mut self) -> Result<ConversationView, WatchEnd> {
+        self.resync_from_snapshot().await?;
+        Ok(self.current.clone())
+    }
+
     pub async fn next_view(&mut self) -> Result<ConversationView, WatchEnd> {
         loop {
-            let publication = self.commits.next_commit().await?;
-            if self.apply_publication(publication) {
-                return Ok(self.current.clone());
+            match self.commits.next_commit().await {
+                Ok(publication) => {
+                    if self.apply_publication(&publication) {
+                        return Ok(self.current.clone());
+                    }
+                }
+                Err(WatchEnd::Lagged) => {
+                    self.resync_from_snapshot().await?;
+                    return Ok(self.current.clone());
+                }
+                Err(end) => return Err(end),
             }
         }
     }
@@ -39,7 +83,7 @@ impl ConversationViewWatch {
         loop {
             match self.commits.try_next_commit()? {
                 Ok(publication) => {
-                    if self.apply_publication(publication) {
+                    if self.apply_publication(&publication) {
                         return Some(Ok(self.current.clone()));
                     }
                 }
@@ -52,46 +96,46 @@ impl ConversationViewWatch {
         self.commits.detach();
     }
 
-    fn apply_doc_create(&mut self, id: DocumentId, kind: String, content: DocumentContent) -> bool {
+    fn apply_doc_create(&mut self, id: DocumentId, kind: &str, content: &DocumentContent) -> bool {
         match content {
             DocumentContent::Base { version, value } => {
-                if let Some((old_id, _)) = self.doc_by_kind.insert(kind.clone(), (id, version))
+                if let Some((old_id, _)) = self.doc_by_kind.insert(kind.to_owned(), (id, *version))
                     && old_id != id
                 {
                     let _removed = self.doc_ids.remove(&old_id);
                 }
-                self.doc_ids.insert(id, (kind.clone(), version));
-                self.current.docs.insert(kind, value);
+                self.doc_ids.insert(id, (kind.to_owned(), *version));
+                self.current.docs.insert(kind.to_owned(), value.clone());
                 true
             }
             DocumentContent::Delta { .. } => false,
         }
     }
 
-    fn apply_doc_change(&mut self, id: DocumentId, content: DocumentContent) -> bool {
+    fn apply_doc_change(&mut self, id: DocumentId, content: &DocumentContent) -> bool {
         let Some((kind, current_ver)) = self.doc_ids.get(&id).cloned() else {
             return false;
         };
         match content {
             DocumentContent::Base { version, value } => {
-                self.doc_ids.insert(id, (kind.clone(), version));
-                self.doc_by_kind.insert(kind.clone(), (id, version));
-                self.current.docs.insert(kind, value);
+                self.doc_ids.insert(id, (kind.clone(), *version));
+                self.doc_by_kind.insert(kind.clone(), (id, *version));
+                self.current.docs.insert(kind, value.clone());
                 true
             }
             DocumentContent::Delta { version, ops } => {
-                if ops.is_empty() && version == current_ver {
+                if ops.is_empty() && *version == current_ver {
                     return false;
                 }
                 let existing = self.current.docs.get(&kind).cloned().unwrap_or_default();
-                let Ok(next_val) = apply(Some(JsonValue::Object(existing)), &ops) else {
+                let Ok(next_val) = apply(Some(JsonValue::Object(existing)), ops) else {
                     return false;
                 };
                 let Some(next_obj) = json_object_from_value(next_val) else {
                     return false;
                 };
-                self.doc_ids.insert(id, (kind.clone(), version));
-                self.doc_by_kind.insert(kind.clone(), (id, version));
+                self.doc_ids.insert(id, (kind.clone(), *version));
+                self.doc_by_kind.insert(kind.clone(), (id, *version));
                 self.current.docs.insert(kind, next_obj);
                 true
             }
@@ -124,10 +168,10 @@ impl ConversationViewWatch {
         }
     }
 
-    fn apply_publication(&mut self, publication: CommitPublication) -> bool {
+    fn apply_publication(&mut self, publication: &CommitPublication) -> bool {
         let mut changed = false;
         let mut appended = false;
-        for write in publication.writes {
+        for write in &publication.writes {
             match write {
                 StorageWrite::Entry { value } => {
                     if value.conversation_id == self.conversation_id
@@ -137,7 +181,7 @@ impl ConversationViewWatch {
                             .last()
                             .is_none_or(|last| value.id > last.id)
                     {
-                        self.current.entries.push(value);
+                        self.current.entries.push(value.clone());
                         changed = true;
                         appended = true;
                     }
@@ -149,18 +193,18 @@ impl ConversationViewWatch {
                         && conversation_id == self.conversation_id
                         && record.key.is_none()
                         && is_builtin_doc_kind(&record.kind)
-                        && self.apply_doc_create(record.id, record.kind, content)
+                        && self.apply_doc_create(record.id, &record.kind, content)
                     {
                         changed = true;
                     }
                 }
                 StorageWrite::DocumentChange { id, content, .. } => {
-                    if self.apply_doc_change(id, content) {
+                    if self.apply_doc_change(*id, content) {
                         changed = true;
                     }
                 }
                 StorageWrite::DocumentRetire { id } => {
-                    if self.apply_doc_retire(id) {
+                    if self.apply_doc_retire(*id) {
                         changed = true;
                     }
                 }
@@ -195,6 +239,7 @@ pub async fn watch_conversation_view(
     }
 
     Ok(ConversationViewWatch {
+        session: session.clone(),
         conversation_id,
         window: validated,
         current: loaded.view,

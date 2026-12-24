@@ -1,6 +1,6 @@
 use pcode_durable_engine::{
     CommitObservation, ConversationId, EntryId, EntryQuery, EntryRecord, ScanOrder, Session,
-    SessionError, StorageWrite,
+    SessionError, StorageWrite, WatchEnd,
 };
 use pcode_harness_domain::{ContextWindowCache, DerivedContext, derive_context};
 use std::collections::BTreeMap;
@@ -12,6 +12,23 @@ use crate::shared::doc_ops::{
 };
 
 const MAX_RELOAD_RETRIES: usize = 2;
+
+#[derive(Debug, Clone)]
+pub struct PrepareContextSnapshot {
+    pub derived: Arc<DerivedContext>,
+    pub latest_entry_id: Option<EntryId>,
+    pub baseline_system_omits: Option<Vec<EntryId>>,
+}
+
+impl PrepareContextSnapshot {
+    fn from_window(window: &ContextWindowCache) -> Self {
+        Self {
+            derived: window.derived_shared(),
+            latest_entry_id: window.latest_entry_id(),
+            baseline_system_omits: window.baseline_system_omits().map(<[EntryId]>::to_vec),
+        }
+    }
+}
 
 struct ContextCacheState {
     commits: Option<CommitObservation>,
@@ -39,46 +56,52 @@ impl std::fmt::Debug for ContextCache {
 
 fn apply_entry_to_window(
     by_conv: &mut BTreeMap<ConversationId, ContextWindowCache>,
-    entry: EntryRecord,
+    entry: &EntryRecord,
 ) {
     let cid = entry.conversation_id;
-    let should_evict = by_conv.get(&cid).is_some_and(|window| {
-        entry
-            .head
-            .is_some_and(|h| window.head_start().is_some_and(|hs| h < hs))
-    });
+    let Some(window) = by_conv.get_mut(&cid) else {
+        return;
+    };
+    let should_evict = entry
+        .head
+        .is_some_and(|h| window.head_start().is_some_and(|hs| h < hs));
     if should_evict {
         let _removed = by_conv.remove(&cid);
         return;
     }
-    if let Some(window) = by_conv.get_mut(&cid) {
-        window.advance(&[entry]);
-    }
+    window.advance(std::slice::from_ref(entry));
 }
 
-fn drain_commits_locked(state: &mut ContextCacheState) {
-    let mut disconnected = false;
+fn drain_commits_locked(session: &Session, state: &mut ContextCacheState) {
+    let mut end_reason: Option<WatchEnd> = None;
     if let Some(ref mut obs) = state.commits {
         loop {
             match obs.try_next_commit() {
                 Some(Ok(publication)) => {
-                    for write in publication.writes {
+                    for write in &publication.writes {
                         if let StorageWrite::Entry { value } = write {
                             apply_entry_to_window(&mut state.by_conv, value);
                         }
                     }
                 }
-                Some(Err(_end)) => {
-                    disconnected = true;
+                Some(Err(end)) => {
+                    end_reason = Some(end);
                     break;
                 }
                 None => break,
             }
         }
     }
-    if disconnected {
-        state.commits = None;
-        state.by_conv.clear();
+    match end_reason {
+        Some(WatchEnd::Lagged) => {
+            state.by_conv.clear();
+            state.commits = session.observe_commits().ok();
+        }
+        Some(WatchEnd::Stopped | WatchEnd::Ended | WatchEnd::Failed { .. }) => {
+            state.commits = None;
+            state.by_conv.clear();
+        }
+        None => {}
     }
 }
 
@@ -87,24 +110,33 @@ fn drain_temp_obs(
     cid: ConversationId,
     window: &mut ContextWindowCache,
 ) -> bool {
-    let mut head_regressed = false;
-    while let Some(Ok(publication)) = obs.try_next_commit() {
-        for write in publication.writes {
-            if let StorageWrite::Entry { value } = write
-                && value.conversation_id == cid
-            {
-                if value
-                    .head
-                    .is_some_and(|h| window.head_start().is_some_and(|hs| h < hs))
-                {
-                    head_regressed = true;
-                } else {
-                    window.advance(&[value]);
+    let mut needs_reload = false;
+    loop {
+        match obs.try_next_commit() {
+            Some(Ok(publication)) => {
+                for write in &publication.writes {
+                    if let StorageWrite::Entry { value } = write
+                        && value.conversation_id == cid
+                    {
+                        if value
+                            .head
+                            .is_some_and(|h| window.head_start().is_some_and(|hs| h < hs))
+                        {
+                            needs_reload = true;
+                        } else {
+                            window.advance(std::slice::from_ref(value));
+                        }
+                    }
                 }
             }
+            Some(Err(_end)) => {
+                needs_reload = true;
+                break;
+            }
+            None => break,
         }
     }
-    head_regressed
+    needs_reload
 }
 
 impl ContextCache {
@@ -151,43 +183,43 @@ impl ContextCache {
         Ok((ContextWindowCache::from_active_entries(entries), None))
     }
 
-    fn try_cached_active(&self, cid: ConversationId) -> Option<(Vec<EntryRecord>, DerivedContext)> {
+    fn with_cached_window<R>(
+        &self,
+        cid: ConversationId,
+        f: impl FnOnce(&ContextWindowCache) -> R,
+    ) -> Option<R> {
         if self.inner.session.is_read_only() {
             return None;
         }
         let mut guard = self.inner.state.lock().ok()?;
-        drain_commits_locked(&mut guard);
+        drain_commits_locked(&self.inner.session, &mut guard);
         guard
             .commits
             .as_ref()
             .and_then(|_| guard.by_conv.get(&cid))
-            .map(|window| (window.active_entries().to_vec(), window.derived().clone()))
+            .map(f)
     }
 
-    pub async fn active_context(
+    async fn load_or_read_window<R>(
         &self,
         cid: ConversationId,
-    ) -> Result<(Vec<EntryRecord>, DerivedContext), SessionError> {
-        if let Some(hit) = self.try_cached_active(cid) {
+        extract: impl Fn(&ContextWindowCache) -> R,
+    ) -> Result<R, SessionError> {
+        if let Some(hit) = self.with_cached_window(cid, &extract) {
             return Ok(hit);
         }
 
         for _ in 0..=MAX_RELOAD_RETRIES {
             let (mut window, mut temp_obs) = self.cold_load_active(cid).await?;
             if self.inner.session.is_read_only() {
-                let active = window.active_entries().to_vec();
-                let derived = window.derived().clone();
-                return Ok((active, derived));
+                return Ok(extract(&window));
             }
 
             if let Ok(mut guard) = self.inner.state.lock() {
-                drain_commits_locked(&mut guard);
+                drain_commits_locked(&self.inner.session, &mut guard);
                 if guard.commits.is_some() {
                     if let Some(existing) = guard.by_conv.get(&cid) {
-                        return Ok((
-                            existing.active_entries().to_vec(),
-                            existing.derived().clone(),
-                        ));
+                        return Ok(extract(existing));
                     }
                     let regressed = temp_obs
                         .as_mut()
@@ -195,30 +227,63 @@ impl ContextCache {
                     if regressed {
                         continue;
                     }
+                    let output = extract(&window);
                     if temp_obs.is_some() {
-                        let active = window.active_entries().to_vec();
-                        let derived = window.derived().clone();
                         guard.by_conv.insert(cid, window);
-                        return Ok((active, derived));
                     }
-                    let active = window.active_entries().to_vec();
-                    let derived = window.derived().clone();
-                    return Ok((active, derived));
+                    return Ok(output);
                 }
-                let active = window.active_entries().to_vec();
-                let derived = window.derived().clone();
-                return Ok((active, derived));
+                return Ok(extract(&window));
             }
-            let active = window.active_entries().to_vec();
-            let derived = window.derived().clone();
-            return Ok((active, derived));
+            return Ok(extract(&window));
         }
 
         let (fallback, _) = self.cold_load_active(cid).await?;
-        Ok((
-            fallback.active_entries().to_vec(),
-            fallback.derived().clone(),
-        ))
+        Ok(extract(&fallback))
+    }
+
+    pub async fn active_context_shared(
+        &self,
+        cid: ConversationId,
+    ) -> Result<Arc<DerivedContext>, SessionError> {
+        self.load_or_read_window(cid, ContextWindowCache::derived_shared)
+            .await
+    }
+
+    pub async fn prepare_snapshot(
+        &self,
+        cid: ConversationId,
+    ) -> Result<PrepareContextSnapshot, SessionError> {
+        self.load_or_read_window(cid, PrepareContextSnapshot::from_window)
+            .await
+    }
+
+    pub async fn active_context(
+        &self,
+        cid: ConversationId,
+    ) -> Result<(Vec<EntryRecord>, DerivedContext), SessionError> {
+        self.load_or_read_window(cid, |window| {
+            (window.active_entries().to_vec(), window.derived().clone())
+        })
+        .await
+    }
+
+    pub async fn derived_at_shared(
+        &self,
+        cid: ConversationId,
+        at: Option<EntryId>,
+    ) -> Result<Arc<DerivedContext>, SessionError> {
+        let Some(cutoff) = at else {
+            return self.active_context_shared(cid).await;
+        };
+
+        if let Some(Some(shared)) = self.with_cached_window(cid, |window| window.derive_at(cutoff))
+        {
+            return Ok(shared);
+        }
+
+        let visible = load_visible_entries(&self.inner.session, cid, Some(cutoff)).await?;
+        Ok(Arc::new(derive_context(&visible)))
     }
 
     pub async fn derived_at(
@@ -226,55 +291,18 @@ impl ContextCache {
         cid: ConversationId,
         at: Option<EntryId>,
     ) -> Result<DerivedContext, SessionError> {
-        let Some(cutoff) = at else {
-            let (_active, derived) = self.active_context(cid).await?;
-            return Ok(derived);
-        };
-
-        if !self.inner.session.is_read_only()
-            && let Ok(mut guard) = self.inner.state.lock()
-        {
-            drain_commits_locked(&mut guard);
-            if guard.commits.is_some()
-                && let Some(window) = guard.by_conv.get(&cid)
-            {
-                if window.tail_id() == Some(cutoff) {
-                    return Ok(window.derived().clone());
-                }
-                let head_ok = window.head_start().is_none_or(|hs| hs <= cutoff);
-                let no_later_head = !window
-                    .active_entries()
-                    .iter()
-                    .any(|e| e.id > cutoff && e.head.is_some());
-                if head_ok && no_later_head {
-                    let sliced: Vec<EntryRecord> = window
-                        .active_entries()
-                        .iter()
-                        .filter(|e| e.id <= cutoff)
-                        .cloned()
-                        .collect();
-                    return Ok(derive_context(&sliced));
-                }
-            }
-        }
-
-        let visible = load_visible_entries(&self.inner.session, cid, Some(cutoff)).await?;
-        Ok(derive_context(&visible))
+        let shared = self.derived_at_shared(cid, at).await?;
+        Ok(Arc::unwrap_or_clone(shared))
     }
 
     pub async fn head_and_tail(
         &self,
         cid: ConversationId,
     ) -> Result<(Option<EntryId>, Option<EntryId>), SessionError> {
-        if !self.inner.session.is_read_only()
-            && let Ok(mut guard) = self.inner.state.lock()
+        if let Some(pair) =
+            self.with_cached_window(cid, |window| (window.head_start(), window.tail_id()))
         {
-            drain_commits_locked(&mut guard);
-            if guard.commits.is_some()
-                && let Some(window) = guard.by_conv.get(&cid)
-            {
-                return Ok((window.head_start(), window.tail_id()));
-            }
+            return Ok(pair);
         }
 
         let head = latest_active_head_in_chain_session(&self.inner.session, cid).await?;
@@ -287,20 +315,10 @@ impl ContextCache {
         cid: ConversationId,
         entry_id: EntryId,
     ) -> Result<Option<EntryRecord>, SessionError> {
-        if !self.inner.session.is_read_only()
-            && let Ok(mut guard) = self.inner.state.lock()
+        if let Some(Some(found)) =
+            self.with_cached_window(cid, |window| window.get_entry(entry_id).cloned())
         {
-            drain_commits_locked(&mut guard);
-            if guard.commits.is_some()
-                && let Some(window) = guard.by_conv.get(&cid)
-                && let Some(found) = window
-                    .active_entries()
-                    .iter()
-                    .rev()
-                    .find(|e| e.id == entry_id)
-            {
-                return Ok(Some(found.clone()));
-            }
+            return Ok(Some(found));
         }
         self.inner.session.get_entry(entry_id).await
     }

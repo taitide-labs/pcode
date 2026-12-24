@@ -1,17 +1,28 @@
 use pcode_durable_engine::{
-    CommitOptions, ConversationId, ConversationOwnership, ROOT_CONVERSATION_ID, Session,
-    SessionError, WriteTx,
+    CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ROOT_CONVERSATION_ID,
+    Session, SessionError, WriteTx,
 };
 use pcode_harness_domain::{DOC_AGENT, HarnessError};
 use pcode_harness_public::{AgentPatch, AgentState};
+use std::sync::Arc;
 
 use crate::shared::doc_ops::{create_builtin_docs_for_new_conversation, read_candidate_doc_typed};
 
-pub fn create_conversation_in_tx(
+pub trait ConversationCreatedPort: Send + Sync {
+    fn on_conversation_created_in_tx(
+        &self,
+        w: &mut WriteTx<'_>,
+        record: &ConversationRecord,
+        now_ms: u64,
+    ) -> Result<(), SessionError>;
+}
+
+pub fn create_conversation_in_tx_with_hook(
     w: &mut WriteTx<'_>,
     ownership: ConversationOwnership,
     agent_patch: Option<&AgentPatch>,
     now_ms: u64,
+    on_created: Option<&dyn ConversationCreatedPort>,
 ) -> Result<ConversationId, SessionError> {
     let effective_agent = match &ownership {
         ConversationOwnership::Task(owner) => {
@@ -28,8 +39,52 @@ pub fn create_conversation_in_tx(
             state
         }),
     };
+    let owner = match &ownership {
+        ConversationOwnership::Ownerless => None,
+        ConversationOwnership::Task(owner) => Some(owner.clone()),
+    };
     let cid = w.create_conversation(ownership)?;
     create_builtin_docs_for_new_conversation(w, cid, effective_agent.as_ref(), true, now_ms)?;
+    if let Some(hook) = on_created {
+        let record = ConversationRecord {
+            id: cid,
+            parent: None,
+            owner,
+        };
+        hook.on_conversation_created_in_tx(w, &record, now_ms)?;
+    }
+    Ok(cid)
+}
+
+pub fn create_conversation_in_tx(
+    w: &mut WriteTx<'_>,
+    ownership: ConversationOwnership,
+    agent_patch: Option<&AgentPatch>,
+    now_ms: u64,
+) -> Result<ConversationId, SessionError> {
+    create_conversation_in_tx_with_hook(w, ownership, agent_patch, now_ms, None)
+}
+
+pub async fn create_conversation_with_hook(
+    session: &Session,
+    ownership: ConversationOwnership,
+    agent_patch: Option<AgentPatch>,
+    on_created: Option<Arc<dyn ConversationCreatedPort>>,
+) -> Result<ConversationId, HarnessError> {
+    let now_ms = session.clock().now_ms();
+    let cid = session
+        .commit(CommitOptions::default(), move |tx| {
+            tx.write(move |w| {
+                create_conversation_in_tx_with_hook(
+                    w,
+                    ownership,
+                    agent_patch.as_ref(),
+                    now_ms,
+                    on_created.as_deref(),
+                )
+            })
+        })
+        .await?;
     Ok(cid)
 }
 
@@ -38,16 +93,13 @@ pub async fn create_conversation(
     ownership: ConversationOwnership,
     agent_patch: Option<AgentPatch>,
 ) -> Result<ConversationId, HarnessError> {
-    let now_ms = session.clock().now_ms();
-    let cid = session
-        .commit(CommitOptions::default(), move |tx| {
-            tx.write(move |w| create_conversation_in_tx(w, ownership, agent_patch.as_ref(), now_ms))
-        })
-        .await?;
-    Ok(cid)
+    create_conversation_with_hook(session, ownership, agent_patch, None).await
 }
 
-pub async fn ensure_root_conversation(session: &Session) -> Result<ConversationId, HarnessError> {
+pub async fn ensure_root_conversation_with_hook(
+    session: &Session,
+    on_created: Option<Arc<dyn ConversationCreatedPort>>,
+) -> Result<ConversationId, HarnessError> {
     let read_only = session.is_read_only();
     let now_ms = session.clock().now_ms();
     let cid = session
@@ -61,9 +113,16 @@ pub async fn ensure_root_conversation(session: &Session) -> Result<ConversationI
             tx.write(move |w| {
                 let record = w.create_root_conversation()?;
                 create_builtin_docs_for_new_conversation(w, record.id, None, true, now_ms)?;
+                if let Some(hook) = on_created.as_deref() {
+                    hook.on_conversation_created_in_tx(w, &record, now_ms)?;
+                }
                 Ok(record.id)
             })
         })
         .await?;
     Ok(cid)
+}
+
+pub async fn ensure_root_conversation(session: &Session) -> Result<ConversationId, HarnessError> {
+    ensure_root_conversation_with_hook(session, None).await
 }

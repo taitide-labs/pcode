@@ -8,7 +8,7 @@ pub async fn watch_conversation_doc(
     conversation_id: ConversationId,
     kind: &str,
 ) -> Result<DocumentWatch, HarnessError> {
-    let addr = conv_doc_addr(conversation_id, kind);
+    let addr = conv_doc_addr(conversation_id, kind)?;
     session.watch_doc(&addr).await?.ok_or_else(|| {
         HarnessError::Session(SessionError::DocumentMismatch {
             kind: kind.to_owned(),

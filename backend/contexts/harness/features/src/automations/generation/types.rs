@@ -4,7 +4,7 @@ use crate::shared::model_types::{
 };
 use pcode_contracts_core::ConversationId;
 use pcode_durable_engine::{BoxFuture, TaskRegistry, TaskRuntime};
-use pcode_extension::{RunEndContext, ToolExecutionContext};
+use pcode_extension::{RunEndContext, ToolWrapContext};
 use pcode_harness_public::AgentState;
 use pcode_model::ModelRouter;
 
@@ -40,7 +40,7 @@ pub trait GenerationExtensionPort: Send + Sync {
         &self,
         runtime: &'a TaskRuntime,
         options: ToolContextOptions,
-    ) -> Box<dyn ToolExecutionContext + 'a>;
+    ) -> Box<dyn ToolWrapContext + 'a>;
 
     fn run_end_context(&self, conversation_id: ConversationId) -> Box<dyn RunEndContext>;
 

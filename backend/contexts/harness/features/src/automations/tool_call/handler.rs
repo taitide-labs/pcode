@@ -1,164 +1,40 @@
 mod execute;
 mod gate;
+mod input;
+mod output;
+mod schema;
+mod settle;
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
-    BoxFuture, CommitOptions, NextTaskState, Session, SessionError, TaskHandler, TaskId,
-    TaskRecord, TaskRuntime, WakeReason,
+    BoxFuture, CommitOptions, ConversationId, NextTaskState, Session, SessionError, SignalKey,
+    TaskHandler, TaskId, TaskRecord, TaskRuntime, WakeReason,
 };
-use pcode_extension::{
-    ParentCallRef, ReplayPolicy, ToolControl, ToolDiagnostic, ToolHandler, ToolHookCall,
-};
+use pcode_extension::{ReplayPolicy, ToolControl, ToolDiagnostic, ToolHookCall};
 use pcode_harness_domain::{
-    DOC_AGENT, ModelMessage, TASK_TOOL, ToolCheckpoint, ToolResultContentBlock, ToolSlotStatus,
-    ToolTaskInput,
+    DOC_AGENT, TASK_TOOL, ToolCheckpoint, ToolResultContentBlock, ToolSlotStatus,
 };
 use pcode_harness_public::{AgentState, HarnessSettings};
-use serde_json::json;
 use std::sync::Arc;
 
-use crate::shared::doc_ops::{json_object_from_value, read_doc_typed};
-use crate::shared::model_types::{Reporter, ResolvedAgent, ToolContextOptions};
+use crate::shared::doc_ops::read_doc_typed;
+use crate::shared::model_types::{Reporter, ResolvedAgent, ResolvedTool, ToolContextOptions};
 
 use super::types::ToolExtensionPort;
 
-use self::execute::{
-    CommittedToolIntent, ToolResultPayload, ToolTaskSettlement, commit_tool_result,
-    execute_committed_intent, update_slot_status_in_tx,
-};
-pub use self::execute::{
-    ResolvedOutputLimits, ToolArgumentError, TruncatedOutput, truncate_output,
-    validate_arguments_against_schema, validate_value_against_schema,
-};
+use self::execute::{CommittedToolIntent, execute_committed_intent};
 use self::gate::{GateEvaluation, evaluate_before_tool_gates};
-
-const PENDING_NAMESPACE_WAIT_MS: u64 = 60_000;
-const PENDING_NAMESPACE_MEMO: &str = "sys.tool.pendingUntil";
-
-#[derive(Debug, Clone)]
-pub(super) struct NestedToolInput {
-    pub(super) call_id: String,
-    pub(super) tool_name: String,
-    pub(super) arguments: JsonObject,
-    pub(super) parent: ParentCallRef,
-    pub(super) nested_key: String,
-    pub(super) namespace: Option<String>,
-    pub(super) progress: bool,
-    pub(super) arguments_error: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum ParsedToolInput {
-    Model(ToolTaskInput),
-    Nested(NestedToolInput),
-}
-
-impl ParsedToolInput {
-    pub(super) fn parse(raw: &JsonValue) -> Result<Self, SessionError> {
-        let is_nested = raw
-            .get("nested")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        if !is_nested {
-            return Ok(Self::Model(ToolTaskInput::from_json(raw)?));
-        }
-        let call_id = raw
-            .get("callId")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("nested")
-            .to_owned();
-        let tool_name = raw
-            .get("tool")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| SessionError::InvalidTaskState {
-                detail: "nested sys.tool input missing `tool`".to_owned(),
-            })?
-            .to_owned();
-        let arguments = raw
-            .get("arguments")
-            .cloned()
-            .and_then(json_object_from_value)
-            .unwrap_or_default();
-        let parent_task_id = raw
-            .get("parentTaskId")
-            .and_then(JsonValue::as_u64)
-            .and_then(TaskId::new)
-            .ok_or_else(|| SessionError::InvalidTaskState {
-                detail: "nested sys.tool input missing `parentTaskId`".to_owned(),
-            })?;
-        let nested_key = raw
-            .get("nestedKey")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let parent_call_id = raw
-            .get("parentCallId")
-            .and_then(JsonValue::as_str)
-            .map_or_else(
-                || {
-                    call_id
-                        .split_once('/')
-                        .map_or_else(|| call_id.clone(), |(prefix, _)| prefix.to_owned())
-                },
-                str::to_owned,
-            );
-        let namespace = raw
-            .get("namespace")
-            .and_then(JsonValue::as_str)
-            .map(str::to_owned);
-        let progress = raw
-            .get("progress")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true);
-        let arguments_error = raw
-            .get("argumentsError")
-            .and_then(JsonValue::as_str)
-            .map(str::to_owned);
-
-        Ok(Self::Nested(NestedToolInput {
-            call_id,
-            tool_name,
-            arguments,
-            parent: ParentCallRef {
-                task_id: parent_task_id,
-                call_id: parent_call_id,
-            },
-            nested_key,
-            namespace,
-            progress,
-            arguments_error,
-        }))
-    }
-
-    pub(super) fn call_id(&self) -> &str {
-        match self {
-            Self::Model(m) => &m.call_id,
-            Self::Nested(n) => &n.call_id,
-        }
-    }
-
-    pub(super) fn parent(&self) -> Option<ParentCallRef> {
-        match self {
-            Self::Model(_) => None,
-            Self::Nested(n) => Some(n.parent.clone()),
-        }
-    }
-
-    pub(super) const fn nested(&self) -> Option<&NestedToolInput> {
-        match self {
-            Self::Model(_) => None,
-            Self::Nested(n) => Some(n),
-        }
-    }
-}
-
-pub(super) struct ExtractedCall {
-    pub(super) call_id: String,
-    pub(super) tool_name: String,
-    pub(super) arguments: JsonObject,
-    pub(super) arguments_error: Option<String>,
-    pub(super) parent: Option<ParentCallRef>,
-}
+use self::input::{
+    ParsedToolInput, ToolResolveResult, extract_call, resolve_tool_for_call, resolve_tool_handler,
+};
+pub use self::output::{ResolvedOutputLimits, TruncatedOutput, truncate_output};
+pub use self::schema::{
+    CompiledJsonSchema, ToolArgumentError, compile_tool_schema, validate_arguments_against_schema,
+    validate_arguments_with_compiled, validate_value_against_schema, validate_value_with_compiled,
+};
+use self::settle::{
+    ToolResultPayload, ToolTaskSettlement, commit_tool_result, update_slot_status_in_tx,
+};
 
 pub struct ToolTaskHandler {
     pub(super) session: Session,
@@ -176,35 +52,12 @@ impl std::fmt::Debug for ToolTaskHandler {
     }
 }
 
-fn find_namespaced_tool(
-    resolved: &ResolvedAgent,
-    namespace: &str,
-    tool_name: &str,
-) -> Option<Arc<dyn ToolHandler>> {
-    if let Some(exact) = resolved.callable.get(tool_name) {
-        return Some(Arc::clone(exact));
-    }
-    let qualified = format!("{namespace}__{tool_name}");
-    if let Some(found) = resolved.callable.get(&qualified) {
-        return Some(Arc::clone(found));
-    }
-    let prefix = format!("{namespace}__");
-    resolved
-        .callable
-        .iter()
-        .find(|(name, _)| {
-            name.starts_with(&prefix)
-                && name
-                    .strip_prefix(&prefix)
-                    .is_some_and(|suffix| suffix == tool_name)
-        })
-        .map(|(_, handler)| Arc::clone(handler))
-}
-
-enum ToolResolveResult {
-    Found(Arc<dyn ToolHandler>),
-    WaitNamespace { until: u64 },
-    Unavailable(String),
+struct GateContext<'a> {
+    task: &'a TaskRecord,
+    input: &'a ParsedToolInput,
+    resolved: &'a ResolvedAgent,
+    tool: &'a Arc<ResolvedTool>,
+    hook_call: ToolHookCall,
 }
 
 impl ToolTaskHandler {
@@ -229,114 +82,13 @@ impl ToolTaskHandler {
             .is_some_and(|limit| task.restarts >= limit)
     }
 
-    pub(super) async fn extract_call(
-        &self,
-        input: &ParsedToolInput,
-    ) -> Result<ExtractedCall, SessionError> {
-        match input {
-            ParsedToolInput::Nested(nested) => Ok(ExtractedCall {
-                call_id: nested.call_id.clone(),
-                tool_name: nested.tool_name.clone(),
-                arguments: nested.arguments.clone(),
-                arguments_error: nested.arguments_error.clone(),
-                parent: Some(nested.parent.clone()),
-            }),
-            ParsedToolInput::Model(model_input) => {
-                let Some(entry) = self.session.get_entry(model_input.assistant).await? else {
-                    return Err(SessionError::InvalidTaskState {
-                        detail: format!(
-                            "assistant entry {} not found",
-                            model_input.assistant.get()
-                        ),
-                    });
-                };
-                if let Some(messages) = entry.model {
-                    for raw in &messages {
-                        if let Ok(ModelMessage::Assistant(assistant)) = ModelMessage::from_json(raw)
-                        {
-                            for call in assistant.tool_calls() {
-                                if call.id == model_input.call_id {
-                                    return Ok(ExtractedCall {
-                                        call_id: call.id.clone(),
-                                        tool_name: call.name.clone(),
-                                        arguments: call.arguments.clone(),
-                                        arguments_error: call.arguments_error.clone(),
-                                        parent: None,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(SessionError::InvalidTaskState {
-                    detail: format!(
-                        "tool call `{}` not found in assistant entry",
-                        model_input.call_id
-                    ),
-                })
-            }
-        }
-    }
-
-    pub(super) fn resolve_tool_handler(
-        resolved: &ResolvedAgent,
-        input: &ParsedToolInput,
-        tool_name: &str,
-    ) -> Option<Arc<dyn ToolHandler>> {
-        match input {
-            ParsedToolInput::Model(m) if !m.offered => None,
-            ParsedToolInput::Model(_) => resolved.tools.get(tool_name).map(Arc::clone),
-            ParsedToolInput::Nested(n) => match n.namespace.as_deref() {
-                Some(ns) => find_namespaced_tool(resolved, ns, tool_name),
-                None => resolved.callable.get(tool_name).map(Arc::clone),
-            },
-        }
-    }
-
-    async fn resolve_tool_for_call(
-        resolved: &ResolvedAgent,
-        input: &ParsedToolInput,
-        tool_name: &str,
-        runtime: &TaskRuntime,
-    ) -> Result<ToolResolveResult, SessionError> {
-        if let ParsedToolInput::Model(m) = input
-            && !m.offered
-        {
-            return Ok(ToolResolveResult::Unavailable(format!(
-                "Tool `{tool_name}` was not offered in this turn (tool_unavailable)"
-            )));
-        }
-        if let Some(handler) = Self::resolve_tool_handler(resolved, input, tool_name) {
-            return Ok(ToolResolveResult::Found(handler));
-        }
-        if let ParsedToolInput::Nested(nested) = input
-            && let Some(ref ns) = nested.namespace
-            && resolved.namespaces.get(ns).is_some_and(|info| info.pending)
-        {
-            let candidate = runtime.now_ms().saturating_add(PENDING_NAMESPACE_WAIT_MS);
-            let stored = runtime
-                .memo_put(PENDING_NAMESPACE_MEMO, json!(candidate))
-                .await?;
-            let until = stored.as_u64().unwrap_or(candidate);
-            if runtime.now_ms() < until {
-                return Ok(ToolResolveResult::WaitNamespace { until });
-            }
-            return Ok(ToolResolveResult::Unavailable(format!(
-                "Tool `{tool_name}` is not available: namespace `{ns}` is still connecting after 60s"
-            )));
-        }
-        Ok(ToolResolveResult::Unavailable(format!(
-            "Tool `{tool_name}` is not available"
-        )))
-    }
-
     async fn settle_restart_limit(
         &self,
         task: &TaskRecord,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let input = ParsedToolInput::parse(&task.input)?;
-        let (call_id, tool_name, args) = match self.extract_call(&input).await {
+        let (call_id, tool_name, args) = match extract_call(&self.session, &input).await {
             Ok(extracted) => (extracted.call_id, extracted.tool_name, extracted.arguments),
             Err(_) => (
                 input.call_id().to_owned(),
@@ -378,7 +130,7 @@ impl ToolTaskHandler {
         let cid = task.conversation_id;
         let tid = task.id;
         let input = ParsedToolInput::parse(&task.input)?;
-        let extracted = self.extract_call(&input).await?;
+        let extracted = extract_call(&self.session, &input).await?;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
 
@@ -395,37 +147,30 @@ impl ToolTaskHandler {
             return commit_tool_result(self, task, &input, &resolved, None, payload, runtime).await;
         }
 
-        let tool =
-            match Self::resolve_tool_for_call(&resolved, &input, &extracted.tool_name, runtime)
-                .await?
-            {
-                ToolResolveResult::Found(handler) => handler,
-                ToolResolveResult::WaitNamespace { until } => {
-                    return Self::park_call_sleeping(cid, tid, Some(until), Vec::new(), runtime)
-                        .await;
-                }
-                ToolResolveResult::Unavailable(msg) => {
-                    let payload = ToolResultPayload::error_with_code(
-                        extracted.call_id,
-                        extracted.tool_name,
-                        extracted.arguments,
-                        extracted.parent,
-                        "tool_unavailable",
-                        msg,
-                    );
-                    return commit_tool_result(
-                        self, task, &input, &resolved, None, payload, runtime,
-                    )
-                    .await;
-                }
-            };
-
-        let descriptor = tool.descriptor();
-        let canonical_name = descriptor.name.clone();
-        let prepared_args = tool.prepare_arguments(extracted.arguments);
-        if let Err(reason) =
-            validate_arguments_against_schema(&prepared_args, &descriptor.parameters_schema)
+        let tool = match resolve_tool_for_call(&resolved, &input, &extracted.tool_name, runtime)
+            .await?
         {
+            ToolResolveResult::Found(handler) => handler,
+            ToolResolveResult::WaitNamespace { until } => {
+                return Self::park_call_sleeping(cid, tid, Some(until), Vec::new(), runtime).await;
+            }
+            ToolResolveResult::Unavailable(msg) => {
+                let payload = ToolResultPayload::error_with_code(
+                    extracted.call_id,
+                    extracted.tool_name,
+                    extracted.arguments,
+                    extracted.parent,
+                    "tool_unavailable",
+                    msg,
+                );
+                return commit_tool_result(self, task, &input, &resolved, None, payload, runtime)
+                    .await;
+            }
+        };
+
+        let canonical_name = tool.descriptor().name.clone();
+        let prepared_args = tool.prepare_arguments(extracted.arguments);
+        if let Err(reason) = tool.validate_arguments(&prepared_args) {
             let payload = ToolResultPayload::error_with_code(
                 extracted.call_id,
                 canonical_name,
@@ -453,42 +198,32 @@ impl ToolTaskHandler {
             parent: extracted.parent,
         };
         self.apply_gate_evaluation(
-            task,
-            &input,
-            &resolved,
-            &tool,
-            &descriptor,
-            hook_call,
+            GateContext {
+                task,
+                input: &input,
+                resolved: &resolved,
+                tool: &tool,
+                hook_call,
+            },
             runtime,
         )
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal gate helper keeping call phase modular"
-    )]
     async fn apply_gate_evaluation(
         &self,
-        task: &TaskRecord,
-        input: &ParsedToolInput,
-        resolved: &ResolvedAgent,
-        tool: &Arc<dyn ToolHandler>,
-        descriptor: &pcode_extension::ToolDescriptor,
-        hook_call: ToolHookCall,
+        ctx: GateContext<'_>,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
-        let cid = task.conversation_id;
-        let tid = task.id;
-        let call_id = hook_call.id.clone();
-        let canonical_name = hook_call.name.clone();
-        let parent = hook_call.parent.clone();
+        let cid = ctx.task.conversation_id;
+        let tid = ctx.task.id;
+        let call_id = ctx.hook_call.id.clone();
+        let canonical_name = ctx.hook_call.name.clone();
+        let parent = ctx.hook_call.parent.clone();
 
-        match evaluate_before_tool_gates(self, resolved, hook_call, runtime).await {
+        match evaluate_before_tool_gates(self, ctx.resolved, ctx.hook_call, runtime).await {
             GateEvaluation::Allow(args) => {
-                if let Err(reason) =
-                    validate_arguments_against_schema(&args, &descriptor.parameters_schema)
-                {
+                if let Err(reason) = ctx.tool.validate_arguments(&args) {
                     let payload = ToolResultPayload::error_with_code(
                         call_id,
                         canonical_name,
@@ -499,16 +234,16 @@ impl ToolTaskHandler {
                     );
                     return commit_tool_result(
                         self,
-                        task,
-                        input,
-                        resolved,
-                        Some(tool),
+                        ctx.task,
+                        ctx.input,
+                        ctx.resolved,
+                        Some(ctx.tool),
                         payload,
                         runtime,
                     )
                     .await;
                 }
-                let intent_safe = descriptor.replay_policy == ReplayPolicy::Safe;
+                let intent_safe = ctx.tool.descriptor().replay_policy == ReplayPolicy::Safe;
                 let cp = ToolCheckpoint::Execute {
                     tool: canonical_name,
                     arguments: args,
@@ -540,7 +275,16 @@ impl ToolTaskHandler {
                     "blocked",
                     reason,
                 );
-                commit_tool_result(self, task, input, resolved, Some(tool), payload, runtime).await
+                commit_tool_result(
+                    self,
+                    ctx.task,
+                    ctx.input,
+                    ctx.resolved,
+                    Some(ctx.tool),
+                    payload,
+                    runtime,
+                )
+                .await
             }
             GateEvaluation::Sleep { until, signals } => {
                 Self::park_call_sleeping(cid, tid, until, signals, runtime).await
@@ -549,10 +293,10 @@ impl ToolTaskHandler {
     }
 
     async fn park_call_sleeping(
-        cid: pcode_durable_engine::ConversationId,
+        cid: ConversationId,
         tid: TaskId,
         until: Option<u64>,
-        signals: Vec<pcode_durable_engine::SignalKey>,
+        signals: Vec<SignalKey>,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cp = ToolCheckpoint::Call.to_json()?;
@@ -582,7 +326,7 @@ impl ToolTaskHandler {
         let input = ParsedToolInput::parse(&task.input)?;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let resolved = self.extensions.resolve_agent(&agent);
-        let intent_safe = Self::resolve_tool_handler(&resolved, &input, &tool_name)
+        let intent_safe = resolve_tool_handler(&resolved, &input, &tool_name)
             .is_some_and(|t| t.descriptor().replay_policy == ReplayPolicy::Safe);
         let cp = ToolCheckpoint::Execute {
             tool: tool_name,
@@ -671,7 +415,7 @@ impl TaskHandler for ToolTaskHandler {
         let parsed_cp = ToolCheckpoint::from_json(checkpoint).ok();
         Box::pin(async move {
             let input = ParsedToolInput::parse(&task.input)?;
-            let (call_id, tool_name, args) = match self.extract_call(&input).await {
+            let (call_id, tool_name, args) = match extract_call(&self.session, &input).await {
                 Ok(extracted) => (extracted.call_id, extracted.tool_name, extracted.arguments),
                 Err(_) => (
                     input.call_id().to_owned(),
@@ -682,7 +426,7 @@ impl TaskHandler for ToolTaskHandler {
             let agent: AgentState =
                 read_doc_typed(&self.session, task.conversation_id, DOC_AGENT).await?;
             let resolved = self.extensions.resolve_agent(&agent);
-            let resolved_tool = Self::resolve_tool_handler(&resolved, &input, &tool_name);
+            let resolved_tool = resolve_tool_handler(&resolved, &input, &tool_name);
 
             if let Some(
                 ToolCheckpoint::Parked {
@@ -698,7 +442,7 @@ impl TaskHandler for ToolTaskHandler {
                     ..
                 },
             ) = parsed_cp
-                && let Some(handler) = Self::resolve_tool_handler(&resolved, &input, tname)
+                && let Some(handler) = resolve_tool_handler(&resolved, &input, tname)
             {
                 let ctx = self.extensions.tool_context(
                     runtime,
