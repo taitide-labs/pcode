@@ -45,3 +45,15 @@ cases:
   - id: HARNESS-L4-SEEDED-DST-UNIFIED-FAULT
     layer: L4
     summary: 基于统一调度核与严格 Reporter 预言机的多轮随机 Seeded DST 全不变量通过
+  - id: HARNESS-L1-TURN-DEPTH-5000-HEAP-BUDGET
+    layer: L1
+    summary: 深度 5000 热缓存回合共享上下文零深拷贝且单轮堆分配受限于个位数 MB 预算
+  - id: HARNESS-L2-EXT-WRITE-OPS-COMPLETE
+    layer: L2
+    summary: 12 项 ExtensionWriteOp 完整原子执行且 ForkConversation 与 CreateOwnedConversation 共用 LocalConvRef 空间
+  - id: HARNESS-L2-WRAP-TOOL-PARK-TICKET-AND-SCHEMA-RAII
+    layer: L2
+    summary: ToolWrapper 透传 ParkTicket、注册期 jsonschema 预编译 Fail-Fast 与复杂/根节点 Schema 拦截
+  - id: HARNESS-L4-MULTI-EXT-ON-CONV-CREATED
+    layer: L4
+    summary: 多扩展同步 on_conversation_created 在创建与分叉同事务内按序合并并重映射 LocalConvRef 无碰撞

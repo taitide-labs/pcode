@@ -49,6 +49,7 @@ async fn stream_chunks_incur_zero_sql_reads_during_deferred_window() {
     let stream_reads = Arc::new(AtomicUsize::new(usize::MAX));
     let chunks: Vec<ModelStreamEvent> = (0..12)
         .map(|i| ModelStreamEvent::TextDelta {
+            content_index: 0,
             delta: format!("tok-{i} "),
         })
         .collect();
@@ -258,8 +259,8 @@ async fn prepare_accounts_for_pending_prompt_diff_and_omits_duplicate_system_fie
             "sys.system entry must not store duplicate PromptDiff in entry.data: {:?}",
             entry.data
         );
-        for raw in entry.model.as_deref().unwrap_or(&[]) {
-            if let Ok(ModelMessage::System(sys)) = ModelMessage::from_json(raw) {
+        for msg in entry.model.as_deref().unwrap_or(&[]) {
+            if let ModelMessage::System(sys) = msg {
                 assert_eq!(
                     sys.content, "",
                     "SystemMessage.content must remain empty when sections carry prompt text"
@@ -366,12 +367,12 @@ async fn compaction_locks_select_model_and_thinking_level_and_wraps_summary_tag(
         .expect("get comp task")
         .expect("comp task exists");
     assert_eq!(
-        rec.status,
+        rec.status(),
         TaskStatus::Sleeping,
-        "compaction must park Sleeping after Retryable error (entries={}, reqs={}, state={:?})",
+        "compaction must park Sleeping after Retryable error (entries={}, reqs={}, envelope={:?})",
         entries_before_compact.len(),
         provider.recorded_requests().len(),
-        rec.state_data
+        rec.envelope
     );
 
     harness
@@ -419,12 +420,12 @@ async fn compaction_locks_select_model_and_thinking_level_and_wraps_summary_tag(
         .await
         .expect("get compaction entry")
         .expect("compaction entry exists");
-    let msg_json = comp_entry
+    let msg = comp_entry
         .model
         .as_ref()
         .and_then(|m| m.first())
         .expect("compaction message present");
-    let Ok(ModelMessage::User(user_msg)) = ModelMessage::from_json(msg_json) else {
+    let ModelMessage::User(user_msg) = msg else {
         panic!("compaction entry must contain a user message");
     };
     let text = user_msg.text_content();

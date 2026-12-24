@@ -4,7 +4,7 @@ use pcode_durable_engine::ConversationOwnership;
 use pcode_extension::{
     BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks,
     ExtensionMetadata, HookContext, ReplayPolicy, SignalSpec, ToolDescriptor, ToolExecutionContext,
-    ToolExecutionOutput, ToolHandler, ToolHookCall,
+    ToolExecutionOutput, ToolHandler, ToolHookCall, ToolWrapContext,
 };
 use pcode_harness_domain::ToolCallBlock;
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, ToolExecutionMode, WhenBusy};
@@ -34,7 +34,7 @@ impl ToolHandler for RecordingTool {
     fn execute<'a>(
         &'a self,
         args: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let label = args
             .get("label")
@@ -215,25 +215,37 @@ async fn sequential_mode_runs_calls_in_order_and_unoffered_tool_skips_gate() {
                 .expect("derive context");
             assert!(
                 ctx.messages.iter().any(|m| {
-                    m.get("toolCallId").and_then(JsonValue::as_str) == Some("c1")
-                        && message_text(m) == "ran:first"
-                        && m.get("isError").and_then(JsonValue::as_bool) == Some(false)
+                    matches!(
+                        m,
+                        pcode_harness_domain::ModelMessage::ToolResult(res)
+                            if res.tool_call_id == "c1"
+                                && !res.is_error
+                                && message_text(m) == "ran:first"
+                    )
                 }),
                 "c1 tool result must match"
             );
             assert!(
                 ctx.messages.iter().any(|m| {
-                    m.get("toolCallId").and_then(JsonValue::as_str) == Some("c_ghost")
-                        && message_text(m).contains("tool_unavailable")
-                        && m.get("isError").and_then(JsonValue::as_bool) == Some(true)
+                    matches!(
+                        m,
+                        pcode_harness_domain::ModelMessage::ToolResult(res)
+                            if res.tool_call_id == "c_ghost"
+                                && res.is_error
+                                && message_text(m).contains("tool_unavailable")
+                    )
                 }),
                 "unoffered c_ghost must record tool_unavailable error"
             );
             assert!(
                 ctx.messages.iter().any(|m| {
-                    m.get("toolCallId").and_then(JsonValue::as_str) == Some("c2")
-                        && message_text(m) == "ran:second"
-                        && m.get("isError").and_then(JsonValue::as_bool) == Some(false)
+                    matches!(
+                        m,
+                        pcode_harness_domain::ModelMessage::ToolResult(res)
+                            if res.tool_call_id == "c2"
+                                && !res.is_error
+                                && message_text(m) == "ran:second"
+                    )
                 }),
                 "c2 tool result must match"
             );

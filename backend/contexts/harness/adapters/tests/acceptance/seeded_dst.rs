@@ -12,9 +12,9 @@ use pcode_contracts_core::AbortScope;
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{ConversationId, ConversationOwnership, EntryDraft, Storage};
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, NestedToolOutcome,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, HookContext, NestedToolOutcome,
     NestedToolRequest, ReplayPolicy, ToolDescriptor, ToolExecutionContext, ToolExecutionOutput,
-    ToolHandler, ToolPark,
+    ToolHandler, ToolPark, ToolWrapContext,
 };
 use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_public::{
@@ -60,7 +60,7 @@ impl ToolHandler for DstEchoTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let tag = arguments
             .get("tag")
@@ -86,17 +86,20 @@ impl ToolHandler for DstParkTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let woke = ctx.wake().is_some();
         let until = ctx.now_ms().saturating_add(150);
+        let ticket = (!woke).then(|| {
+            ctx.park(ToolPark::Sleep {
+                checkpoint: json!({ "parked": true }),
+                until: Some(until),
+                signals: Vec::new(),
+            })
+        });
         Box::pin(async move {
-            if !woke {
-                return Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
-                    checkpoint: json!({ "parked": true }),
-                    until: Some(until),
-                    signals: Vec::new(),
-                }));
+            if let Some(park_ticket) = ticket {
+                return Ok(ToolExecutionOutput::Park(park_ticket));
             }
             Ok(ToolExecutionOutput::text("dst-park-resumed"))
         })
@@ -118,7 +121,7 @@ impl ToolHandler for DstNestedTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let args = arguments.clone();
         Box::pin(async move {

@@ -55,11 +55,14 @@ impl ExtensionHooks for AsyncRunEndHooks {
         let end_cloned = end.clone();
         Box::pin(async move {
             let live_doc = ctx
-                .snapshot_doc(&DocumentAddress {
-                    kind: DOC_LIVE.to_owned(),
-                    scope: DocumentScopeKey::Conversation(ctx.conversation_id()),
-                    key: None,
-                })
+                .snapshot_doc(
+                    &DocumentAddress::try_new(
+                        DOC_LIVE,
+                        DocumentScopeKey::Conversation(ctx.conversation_id()),
+                        None,
+                    )
+                    .expect("valid sys.live address"),
+                )
                 .await?;
             assert!(
                 live_doc.is_some(),
@@ -336,7 +339,7 @@ impl ToolHandler for GuardedEchoTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async { Ok(ToolExecutionOutput::text("guarded-ok")) })
     }
@@ -433,7 +436,7 @@ async fn register_extension_wakes_parked_before_tool_gate() {
     assert!(
         tasks
             .iter()
-            .any(|t| t.kind == "sys.tool" && t.status == TaskStatus::Sleeping),
+            .any(|t| t.kind == "sys.tool" && t.status() == TaskStatus::Sleeping),
         "sys.tool task must be parked Sleeping at before_tool gate"
     );
 

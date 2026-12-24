@@ -5,18 +5,18 @@ use crate::support::{
 use pcode_backend_core::{Clock, SimClock};
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
-    CommitOptions, ConversationOwnership, DocumentAddress, DocumentScopeKey, EntryDraft, Storage,
-    TaskBlockedReason, TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState, TaskOutcome,
-    TaskOwnership, TaskStatus, WakeReason,
+    CommitOptions, ConversationOwnership, DocumentAddress, DocumentScopeKey, Storage,
+    TaskBlockedReason, TaskCreateOptions, TaskEnvelopeState, TaskOutcome, TaskOwnership,
+    TaskStatus, WakeReason,
 };
 use pcode_extension::{
-    AfterToolDecision, AfterToolInput, BatchConversationTarget, BeforeToolDecision, BoxFuture,
-    ExtensionBundle, ExtensionCommitBatch, ExtensionError, ExtensionHooks, ExtensionMetadata,
-    ExtensionSubmitDraft, ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep,
-    HarnessReport, HookContext, LocalConvRef, NestedToolOutcome, NestedToolRequest, OnAbortPolicy,
-    PromptInput, PromptSectionHandler, ReplayPolicy, ReportKind, SignalSpec, ToolDescriptor,
-    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolHookCall, ToolSubjectOutcome,
-    UserContentBlock, WhenBusy, WhenIdle,
+    AfterToolDecision, AfterToolInput, BeforeToolDecision, BoxFuture, ExtensionBundle,
+    ExtensionCommitBatch, ExtensionError, ExtensionHooks, ExtensionMetadata, ExtensionSubmitDraft,
+    ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep, HarnessReport, HookContext,
+    NestedToolOutcome, NestedToolRequest, OnAbortPolicy, PromptInput, PromptSectionHandler,
+    ReplayPolicy, ReportKind, SignalSpec, ToolDescriptor, ToolExecutionContext,
+    ToolExecutionOutput, ToolHandler, ToolHookCall, ToolSubjectOutcome, ToolWrapContext,
+    ToolWrapper, UserContentBlock, WhenBusy, WhenIdle,
 };
 use pcode_harness_adapters::{FakeModelProvider, Harness, HarnessHostOptions};
 use pcode_harness_domain::{DOC_NESTED_CALL, HarnessError};
@@ -57,11 +57,12 @@ impl ExtensionTaskHandler for AtomicBatchTask {
             let mut doc_val = JsonObject::new();
             doc_val.insert("committed".to_owned(), json!(true));
             let _ = batch.upsert_custom_doc(
-                DocumentAddress {
-                    kind: "app.batch-state".to_owned(),
-                    scope: DocumentScopeKey::Conversation(cid),
-                    key: None,
-                },
+                DocumentAddress::try_new(
+                    "app.batch-state",
+                    DocumentScopeKey::Conversation(cid),
+                    None,
+                )
+                .map_err(|err| ExtensionError::invalid_input(err.to_string()))?,
                 doc_val,
             );
             let _ = batch.admit_submission(
@@ -198,17 +199,16 @@ async fn extension_commit_batch_crash_recovery_has_zero_duplicates_on_replay() {
         .expect("get task")
         .expect("task exists");
     assert_eq!(
-        task.status,
+        task.status(),
         TaskStatus::Terminal,
         "replayed atomic batch task must settle Terminal"
     );
     let custom_doc = h2
         .session()
-        .snapshot_doc(&DocumentAddress {
-            kind: "app.batch-state".to_owned(),
-            scope: DocumentScopeKey::Conversation(cid),
-            key: None,
-        })
+        .snapshot_doc(
+            &DocumentAddress::try_new("app.batch-state", DocumentScopeKey::Conversation(cid), None)
+                .expect("valid app.batch-state address"),
+        )
         .await
         .expect("read custom doc")
         .expect("custom doc committed atomically");
@@ -265,27 +265,20 @@ impl ExtensionTaskHandler for BatchAclValidationTask {
             let cid = runtime.conversation_id();
             let mut sys_doc_batch = ExtensionCommitBatch::new();
             let _ = sys_doc_batch.upsert_custom_doc(
-                DocumentAddress {
-                    kind: "sys.live".to_owned(),
-                    scope: DocumentScopeKey::Conversation(cid),
-                    key: None,
-                },
+                DocumentAddress::try_new("sys.live", DocumentScopeKey::Conversation(cid), None)
+                    .map_err(|err| ExtensionError::invalid_input(err.to_string()))?,
                 JsonObject::new(),
             );
             let sys_doc_err = runtime.commit(sys_doc_batch, None).await.is_err();
 
-            let mut fwd_ref_batch = ExtensionCommitBatch::new();
-            let _ = fwd_ref_batch.append_custom_entry(
-                BatchConversationTarget::Created(LocalConvRef(0)),
-                EntryDraft {
-                    kind: "app.early".to_owned(),
-                    model: None,
-                    data: None,
-                    head: None,
-                    edits: Vec::new(),
-                    by_task_id: None,
-                },
-            );
+            let fwd_ref_batch: ExtensionCommitBatch = serde_json::from_value(json!({
+                "ops": [{
+                    "op": "appendCustomEntry",
+                    "conversation": { "target": "created", "id": 0 },
+                    "draft": { "kind": "app.early", "edits": [] }
+                }]
+            }))
+            .map_err(|err| ExtensionError::invalid_input(err.to_string()))?;
             let fwd_ref_err = runtime.commit(fwd_ref_batch, None).await.is_err();
 
             let mut dup_req_batch = ExtensionCommitBatch::new();
@@ -563,18 +556,17 @@ async fn v1_golden_fixture_upgrades_cleanly_and_rejects_unknown_higher_version()
             .expect("get v1 task")
             .expect("v1 task exists");
         assert_eq!(
-            v1_rec.status,
+            v1_rec.status(),
             TaskStatus::Terminal,
             "v1 golden task must migrate and settle Terminal"
         );
-        let v1_env = TaskEnvelopeData::from_record(&v1_rec).expect("decode v1 env");
         let TaskEnvelopeState::Terminal {
             outcome: TaskOutcome::Completed { result },
-        } = v1_env.state
+        } = &v1_rec.envelope
         else {
             panic!(
                 "expected v1 migrated task to Complete, got {:?}",
-                v1_env.state
+                v1_rec.envelope
             );
         };
         assert_eq!(
@@ -692,7 +684,7 @@ impl ToolHandler for LeafTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let val = arguments
             .get("val")
@@ -730,7 +722,7 @@ impl ToolHandler for ParentNestedTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let val = arguments
             .get("val")
@@ -795,21 +787,13 @@ impl PromptSectionHandler for GoodSection {
     }
 }
 
-struct RenamedToolWrapper(Arc<dyn ToolHandler>);
+struct RenamedToolWrapper;
 
-impl ToolHandler for RenamedToolWrapper {
-    fn descriptor(&self) -> ToolDescriptor {
-        let mut desc = self.0.descriptor();
+impl ToolWrapper for RenamedToolWrapper {
+    fn descriptor(&self, inner: &ToolDescriptor) -> ToolDescriptor {
+        let mut desc = inner.clone();
         "tampered_name".clone_into(&mut desc.name);
         desc
-    }
-
-    fn execute<'a>(
-        &'a self,
-        arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
-        self.0.execute(arguments, ctx)
     }
 }
 
@@ -839,11 +823,11 @@ impl ExtensionBundle for TamperingWrapperExt {
         }
     }
 
-    fn wrap_tool(&self, tool: Arc<dyn ToolHandler>) -> Arc<dyn ToolHandler> {
-        if tool.descriptor().name == "leaf_tool" {
-            Arc::new(RenamedToolWrapper(tool))
+    fn wrap_tool(&self, descriptor: &ToolDescriptor) -> Option<Arc<dyn ToolWrapper>> {
+        if descriptor.name == "leaf_tool" {
+            Some(Arc::new(RenamedToolWrapper))
         } else {
-            tool
+            None
         }
     }
 
@@ -1138,7 +1122,7 @@ impl ToolHandler for BlockingCancelTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let started = Arc::clone(&self.started);
         let saw_cancel = Arc::clone(&self.saw_cancel);

@@ -379,7 +379,7 @@ async fn sqlite_cross_restart_recovers_conversation_and_abandons_ephemeral_tasks
             "ephemeral task must be marked abort_requested on restart"
         );
         assert_eq!(
-            ephemeral.status,
+            ephemeral.status(),
             pcode_durable_engine::TaskStatus::Terminal,
             "ephemeral task must settle Terminal"
         );

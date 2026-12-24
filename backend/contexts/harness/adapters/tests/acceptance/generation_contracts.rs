@@ -6,8 +6,7 @@ use crate::tool_contracts::{ConfigurableTool, SingleToolBundle, ToolMode, safe_e
 use pcode_backend_core::SimClock;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    ConversationOwnership, Storage, SubmissionStatus, TaskEnvelopeData, TaskEnvelopeState,
-    TaskOutcome, TaskStatus,
+    ConversationOwnership, Storage, SubmissionStatus, TaskEnvelopeState, TaskOutcome, TaskStatus,
 };
 use pcode_extension::{
     AssistantMessage, BoxFuture, ExtensionError, ExtensionHooks, HookContext, ModelInfo,
@@ -332,14 +331,12 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
             .expect("get comp")
             .expect("exists");
         assert_eq!(
-            rec.status,
+            rec.status(),
             TaskStatus::Sleeping,
             "retryable compaction error must sleep"
         );
-        let sleep_env = TaskEnvelopeData::from_record(&rec).expect("decode sleep env");
         assert_eq!(
-            sleep_env
-                .state
+            rec.envelope
                 .checkpoint()
                 .and_then(|c| c.get("phase"))
                 .and_then(JsonValue::as_str),
@@ -360,14 +357,13 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
             .expect("get comp done")
             .expect("exists");
         assert_eq!(
-            done.status,
+            done.status(),
             TaskStatus::Terminal,
             "retried compaction must settle Terminal"
         );
-        let done_env = TaskEnvelopeData::from_record(&done).expect("decode done env");
         assert!(
             matches!(
-                done_env.state,
+                done.envelope,
                 TaskEnvelopeState::Terminal {
                     outcome: TaskOutcome::Completed { .. }
                 }

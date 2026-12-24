@@ -218,6 +218,10 @@ async fn continue_drains_queued_inbox_and_read_only_mode_blocks_writes() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies task-owned conversation inherits parent sys.agent once and merges patch without later propagation"
+)]
 async fn task_owned_conversation_copies_owner_sys_agent_once_and_merges_patch() {
     TestEnv::run_multi_scenario(HarnessSettings::default(), |env| async move {
         let parent_cid = env
@@ -287,14 +291,16 @@ async fn task_owned_conversation_copies_owner_sys_agent_once_and_merges_patch() 
             .await
             .expect("update parent agent");
 
+        let child_addr = DocumentAddress::try_new(
+            pcode_harness_domain::DOC_AGENT,
+            DocumentScopeKey::Conversation(child_cid),
+            None,
+        )
+        .expect("valid sys.agent address");
         let child_agent_doc = env
             .harness
             .session()
-            .snapshot_doc(&DocumentAddress {
-                kind: pcode_harness_domain::DOC_AGENT.to_owned(),
-                scope: DocumentScopeKey::Conversation(child_cid),
-                key: None,
-            })
+            .snapshot_doc(&child_addr)
             .await
             .expect("read child agent doc")
             .expect("child agent doc exists");
@@ -381,11 +387,7 @@ async fn drain_inbox_with_write_returns_entry_id_and_rejects_empty_request_id() 
                 SubmitDraft::Write {
                     draft: pcode_durable_engine::EntryDraft {
                         kind: "app.model-note".to_owned(),
-                        model: Some(vec![
-                            ModelMessage::user_text("injected")
-                                .to_json()
-                                .expect("encode user msg"),
-                        ]),
+                        model: Some(vec![ModelMessage::user_text("injected")]),
                         data: None,
                         head: None,
                         edits: Vec::new(),
