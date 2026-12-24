@@ -114,6 +114,14 @@ pub trait Storage: Send + Sync {
         receive: &mut dyn FnMut(usize, Seq),
     ) -> Result<CommitOutcome, StorageError>;
 
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.commit(batches, receive)
+    }
+
     fn get_conversation(
         &self,
         id: ConversationId,
