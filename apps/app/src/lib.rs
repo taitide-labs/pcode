@@ -21,6 +21,3 @@ pub fn App() -> impl IntoElement {
     };
     app_window().id("main").content(content)
 }
-
-#[cfg(test)]
-mod tests;

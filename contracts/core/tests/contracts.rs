@@ -2,11 +2,12 @@ use pcode_contracts_core::{
     AbortReason, AbortScope, AssistantContentBlock, AssistantMessage, AssistantStopReason,
     BoxFuture, CancelSignal, CancelToken, ContextEdit, ContractError, ConversationId, Cursor,
     DocumentAddress, DocumentScopeKey, EntryDraft, EntryHead, EntryId, EntryPageQuery, EntryRecord,
-    JoinPolicy, ModelMessage, ModelToolDeclaration, OnAbortPolicy, Page, ScanOrder,
-    SelectionFilter, Seq, SignalKey, SignalMemoEntry, SignalSpec, SmallVec, SubmissionNotify,
-    SubmissionStatus, SystemMessage, TaskBlockedReason, TaskEnvelopeState, TaskId, TaskOutcome,
-    TaskOutcomeError, TaskRecord, TaskStatus, ToolExecutionMode, ToolResultContentBlock,
-    ToolResultMessage, UserContentBlock, WakeReason, WhenBusy, WhenIdle, signal_memo_key,
+    JoinPolicy, ModelCost, ModelMessage, ModelToolDeclaration, ModelUsage, OnAbortPolicy,
+    PICO_PER_USD, Page, PicoUsd, ScanOrder, SelectionFilter, Seq, SignalKey, SignalMemoEntry,
+    SignalSpec, SmallVec, SubmissionNotify, SubmissionStatus, SystemMessage, TaskBlockedReason,
+    TaskEnvelopeState, TaskId, TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus,
+    ToolCallBlock, ToolExecutionMode, ToolResultContentBlock, ToolResultMessage, UserContentBlock,
+    UserMessage, WakeReason, WhenBusy, WhenIdle, signal_memo_key,
 };
 use pcode_delta::{JsonObject, JsonValue};
 use serde_json::json;
@@ -939,5 +940,558 @@ fn query_notify_and_policy_enums_roundtrip_cleanly() {
         OnAbortPolicy::default(),
         OnAbortPolicy::Withdraw,
         "OnAbortPolicy default mismatch"
+    );
+}
+
+#[test]
+fn pico_usd_cost_and_usage_contracts_hold() {
+    assert!(PicoUsd::ZERO.is_zero(), "ZERO must report is_zero");
+    assert!(
+        !PicoUsd::from_pico(1).is_zero(),
+        "non-zero PicoUsd must not report is_zero"
+    );
+    assert_eq!(
+        PicoUsd::from_usd_f64(0.0),
+        Some(PicoUsd::ZERO),
+        "0.0 USD must map to ZERO"
+    );
+    assert_eq!(
+        PicoUsd::from_usd_f64(1.5),
+        Some(PicoUsd::from_pico(PICO_PER_USD + PICO_PER_USD / 2)),
+        "1.5 USD must scale accurately"
+    );
+    assert_eq!(
+        PicoUsd::from_usd_f64(0.000_025 / 1_000_000.0),
+        Some(PicoUsd::from_pico(25)),
+        "sub-nanodollar value must round to pico-USD"
+    );
+    for invalid in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.000_000_000_001,
+        -1.0,
+        2.0e7,
+        1.0e10,
+    ] {
+        assert_eq!(
+            PicoUsd::from_usd_f64(invalid),
+            None,
+            "from_usd_f64 must reject invalid value {invalid}"
+        );
+    }
+}
+
+#[test]
+fn model_cost_zero_and_add_assign_contracts_hold() {
+    let zero_cost = ModelCost::default();
+    assert!(zero_cost.is_zero(), "default ModelCost must be zero");
+    let zero_with_provider_flag = ModelCost {
+        total_from_provider: true,
+        ..ModelCost::default()
+    };
+    assert!(
+        zero_with_provider_flag.is_zero(),
+        "ModelCost::is_zero must ignore total_from_provider flag"
+    );
+
+    for (label, cost) in [
+        (
+            "input",
+            ModelCost {
+                input: PicoUsd::from_pico(1),
+                ..ModelCost::default()
+            },
+        ),
+        (
+            "output",
+            ModelCost {
+                output: PicoUsd::from_pico(1),
+                ..ModelCost::default()
+            },
+        ),
+        (
+            "cache_read",
+            ModelCost {
+                cache_read: PicoUsd::from_pico(1),
+                ..ModelCost::default()
+            },
+        ),
+        (
+            "cache_write",
+            ModelCost {
+                cache_write: PicoUsd::from_pico(1),
+                ..ModelCost::default()
+            },
+        ),
+        (
+            "total",
+            ModelCost {
+                total: PicoUsd::from_pico(1),
+                ..ModelCost::default()
+            },
+        ),
+    ] {
+        assert!(!cost.is_zero(), "cost with {label} must not be zero");
+        let usage = ModelUsage {
+            cost,
+            ..ModelUsage::default()
+        };
+        assert!(
+            !usage.is_empty(),
+            "usage with {label} cost must not be empty"
+        );
+    }
+
+    let mut acc = ModelCost::default();
+    let provider_cost = ModelCost {
+        input: PicoUsd::from_pico(10),
+        total: PicoUsd::from_pico(10),
+        total_from_provider: true,
+        ..ModelCost::default()
+    };
+    acc += provider_cost;
+    assert!(
+        acc.total_from_provider,
+        "adding provider-reported cost to default zero must preserve total_from_provider"
+    );
+    acc += ModelCost::default();
+    assert!(
+        acc.total_from_provider,
+        "adding default zero to provider-reported cost must preserve total_from_provider"
+    );
+    acc += ModelCost {
+        output: PicoUsd::from_pico(5),
+        total: PicoUsd::from_pico(5),
+        total_from_provider: false,
+        ..ModelCost::default()
+    };
+    assert!(
+        !acc.total_from_provider,
+        "mixing provider-reported and estimated non-zero costs must clear total_from_provider"
+    );
+}
+
+#[test]
+fn model_usage_is_empty_covers_tokens_and_optional_fields() {
+    let zero_with_provider_flag = ModelCost {
+        total_from_provider: true,
+        ..ModelCost::default()
+    };
+    assert!(
+        ModelUsage::default().is_empty(),
+        "default ModelUsage must be empty"
+    );
+    assert!(
+        ModelUsage {
+            cache_write_1h_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            cost: zero_with_provider_flag,
+            ..ModelUsage::default()
+        }
+        .is_empty(),
+        "ModelUsage with zero optional fields and provider flag must be empty"
+    );
+    for (label, usage) in [
+        (
+            "input_tokens",
+            ModelUsage {
+                input_tokens: 1,
+                ..ModelUsage::default()
+            },
+        ),
+        (
+            "output_tokens",
+            ModelUsage {
+                output_tokens: 1,
+                ..ModelUsage::default()
+            },
+        ),
+        (
+            "cache_read_tokens",
+            ModelUsage {
+                cache_read_tokens: 1,
+                ..ModelUsage::default()
+            },
+        ),
+        (
+            "cache_write_tokens",
+            ModelUsage {
+                cache_write_tokens: 1,
+                ..ModelUsage::default()
+            },
+        ),
+        (
+            "total_tokens",
+            ModelUsage {
+                total_tokens: 1,
+                ..ModelUsage::default()
+            },
+        ),
+        (
+            "cache_write_1h_tokens",
+            ModelUsage {
+                cache_write_1h_tokens: Some(1),
+                ..ModelUsage::default()
+            },
+        ),
+        (
+            "reasoning_tokens",
+            ModelUsage {
+                reasoning_tokens: Some(1),
+                ..ModelUsage::default()
+            },
+        ),
+    ] {
+        assert!(!usage.is_empty(), "usage with {label} must not be empty");
+    }
+}
+
+#[test]
+fn message_blocks_stop_reason_and_helpers_hold() {
+    for (raw, expected) in [
+        ("pending", AssistantStopReason::Pending),
+        ("stop", AssistantStopReason::Stop),
+        ("toolUse", AssistantStopReason::ToolUse),
+        ("length", AssistantStopReason::Length),
+        ("aborted", AssistantStopReason::Aborted),
+        ("error", AssistantStopReason::Error),
+        ("deferred", AssistantStopReason::Deferred),
+    ] {
+        assert_eq!(
+            AssistantStopReason::parse(raw),
+            Some(expected),
+            "AssistantStopReason::parse({raw}) mismatch"
+        );
+        assert_eq!(
+            expected.as_str(),
+            raw,
+            "AssistantStopReason::as_str mismatch for {raw}"
+        );
+    }
+    assert_eq!(
+        AssistantStopReason::parse("unknown"),
+        None,
+        "unknown stop reason must return None"
+    );
+
+    assert!(
+        AssistantStopReason::Aborted.is_excluded_from_context(),
+        "Aborted must be excluded from context"
+    );
+    assert!(
+        AssistantStopReason::Error.is_excluded_from_context(),
+        "Error must be excluded from context"
+    );
+    assert!(
+        AssistantStopReason::Deferred.is_excluded_from_context(),
+        "Deferred must be excluded from context"
+    );
+    assert!(
+        !AssistantStopReason::Stop.is_excluded_from_context(),
+        "Stop must not be excluded from context"
+    );
+    assert!(
+        !AssistantStopReason::Pending.is_excluded_from_context(),
+        "Pending must not be excluded from context"
+    );
+}
+
+#[test]
+fn message_content_blocks_and_assistant_predicates_hold() {
+    let user = UserMessage::text("hello");
+    assert_eq!(user.text_content(), "hello", "UserMessage::text_content");
+    assert_eq!(
+        UserContentBlock::text("hi").as_text(),
+        Some("hi"),
+        "UserContentBlock::as_text for text"
+    );
+    assert_eq!(
+        UserContentBlock::Image(pcode_contracts_core::ImageBlock {
+            data: "abc".to_owned(),
+            mime_type: "image/png".to_owned(),
+        })
+        .as_text(),
+        None,
+        "UserContentBlock::as_text for image must be None"
+    );
+
+    let tool_res = ToolResultMessage::text("call-1", "echo", "ok", false);
+    assert_eq!(
+        tool_res.text_content(),
+        "ok",
+        "ToolResultMessage::text_content"
+    );
+    assert_eq!(
+        ToolResultContentBlock::text("out").as_text(),
+        Some("out"),
+        "ToolResultContentBlock::as_text for text"
+    );
+    assert_eq!(
+        ToolResultContentBlock::Image(pcode_contracts_core::ImageBlock {
+            data: "abc".to_owned(),
+            mime_type: "image/png".to_owned(),
+        })
+        .as_text(),
+        None,
+        "ToolResultContentBlock::as_text for image must be None"
+    );
+}
+
+#[test]
+fn assistant_and_model_message_predicates_hold() {
+    let mut assistant = AssistantMessage {
+        model: "claude".to_owned(),
+        content: vec![
+            AssistantContentBlock::text("part1"),
+            AssistantContentBlock::ToolCall(ToolCallBlock {
+                id: "tc-1".to_owned(),
+                name: "ls".to_owned(),
+                namespace: None,
+                arguments: JsonObject::new(),
+                arguments_error: None,
+                thought_signature: None,
+            }),
+        ],
+        stop_reason: AssistantStopReason::Stop,
+        ..AssistantMessage::default()
+    };
+    assert_eq!(
+        assistant.text_content(),
+        "part1",
+        "AssistantMessage::text_content"
+    );
+    assert_eq!(
+        AssistantContentBlock::text("t").as_text(),
+        Some("t"),
+        "AssistantContentBlock::as_text for text"
+    );
+    assert_eq!(
+        AssistantContentBlock::ToolCall(ToolCallBlock {
+            id: "tc-1".to_owned(),
+            name: "ls".to_owned(),
+            namespace: None,
+            arguments: JsonObject::new(),
+            arguments_error: None,
+            thought_signature: None,
+        })
+        .as_text(),
+        None,
+        "AssistantContentBlock::as_text for tool call must be None"
+    );
+    assert!(assistant.has_tool_calls(), "assistant must have tool calls");
+    assert!(
+        assistant.has_model_identity(),
+        "non-empty model must have identity"
+    );
+    assert!(
+        !assistant.is_excluded_from_context(),
+        "valid assistant must not be excluded"
+    );
+
+    assistant.model = "   ".to_owned();
+    assert!(
+        !assistant.has_model_identity(),
+        "whitespace-only model must not have identity"
+    );
+    assert!(
+        assistant.is_excluded_from_context(),
+        "assistant without model identity must be excluded"
+    );
+    assistant.model = "claude".to_owned();
+    assistant.stop_reason = AssistantStopReason::Aborted;
+    assert!(
+        assistant.is_excluded_from_context(),
+        "aborted assistant must be excluded"
+    );
+    assistant.content.clear();
+    assert!(
+        !assistant.has_tool_calls(),
+        "empty content must not have tool calls"
+    );
+
+    let sys = ModelMessage::system_text("sys prompt");
+    assert!(sys.is_system(), "system_text must report is_system");
+    assert!(
+        !sys.is_pending_prompt(),
+        "system message is not pending prompt"
+    );
+    let sys_json = sys.to_json().expect("serialize system message");
+    assert_eq!(
+        sys_json.get("content").and_then(JsonValue::as_str),
+        Some("sys prompt"),
+        "system_text must serialize content"
+    );
+
+    let user_msg = ModelMessage::user_text("ask");
+    assert!(
+        user_msg.is_pending_prompt(),
+        "user message must be pending prompt"
+    );
+    assert!(!user_msg.is_system(), "user message is not system");
+}
+
+#[test]
+fn task_envelope_state_eq_ignoring_wake_covers_all_variants() {
+    let tid1 = TaskId::new(1).expect("non-zero task id 1");
+    let tid2 = TaskId::new(2).expect("non-zero task id 2");
+
+    let pending_a = TaskEnvelopeState::Pending {
+        checkpoint: json!({"v": 1}),
+        wake: Some(WakeReason::Time),
+    };
+    let pending_b = TaskEnvelopeState::Pending {
+        checkpoint: json!({"v": 1}),
+        wake: None,
+    };
+    let pending_diff = TaskEnvelopeState::Pending {
+        checkpoint: json!({"v": 2}),
+        wake: None,
+    };
+    assert!(
+        pending_a.eq_ignoring_wake(&pending_b),
+        "Pending must ignore wake difference"
+    );
+    assert!(
+        !pending_a.eq_ignoring_wake(&pending_diff),
+        "Pending must detect checkpoint difference"
+    );
+
+    let running_a = TaskEnvelopeState::Running {
+        checkpoint: json!({"v": 1}),
+        wake: Some(WakeReason::Expired),
+    };
+    let running_b = TaskEnvelopeState::Running {
+        checkpoint: json!({"v": 1}),
+        wake: None,
+    };
+    let running_diff = TaskEnvelopeState::Running {
+        checkpoint: json!({"v": 2}),
+        wake: None,
+    };
+    assert!(
+        running_a.eq_ignoring_wake(&running_b),
+        "Running must ignore wake difference"
+    );
+    assert!(
+        !running_a.eq_ignoring_wake(&running_diff),
+        "Running must detect checkpoint difference"
+    );
+    assert!(
+        !pending_a.eq_ignoring_wake(&running_a),
+        "Pending and Running must not be equal"
+    );
+
+    let waiting_a = TaskEnvelopeState::Waiting {
+        checkpoint: json!({"v": 1}),
+        on: SmallVec::from_slice(&[tid1]),
+        policy: JoinPolicy::Any,
+    };
+    let waiting_diff_cp = TaskEnvelopeState::Waiting {
+        checkpoint: json!({"v": 2}),
+        on: SmallVec::from_slice(&[tid1]),
+        policy: JoinPolicy::Any,
+    };
+    let waiting_diff_on = TaskEnvelopeState::Waiting {
+        checkpoint: json!({"v": 1}),
+        on: SmallVec::from_slice(&[tid2]),
+        policy: JoinPolicy::Any,
+    };
+    let waiting_diff_policy = TaskEnvelopeState::Waiting {
+        checkpoint: json!({"v": 1}),
+        on: SmallVec::from_slice(&[tid1]),
+        policy: JoinPolicy::AllSettled,
+    };
+    assert!(
+        waiting_a.eq_ignoring_wake(&waiting_a),
+        "Waiting must equal itself"
+    );
+    assert!(
+        !waiting_a.eq_ignoring_wake(&waiting_diff_cp),
+        "Waiting must detect checkpoint difference"
+    );
+    assert!(
+        !waiting_a.eq_ignoring_wake(&waiting_diff_on),
+        "Waiting must detect target difference"
+    );
+    assert!(
+        !waiting_a.eq_ignoring_wake(&waiting_diff_policy),
+        "Waiting must detect policy difference"
+    );
+}
+
+#[test]
+fn task_envelope_state_eq_ignoring_wake_covers_sleeping_completing_terminal() {
+    let sig1 = SignalKey::new("sig", "s1").expect("valid signal key 1");
+    let sig2 = SignalKey::new("sig", "s2").expect("valid signal key 2");
+
+    let sleep_a = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"v": 1}),
+        until: Some(10),
+        signals: vec![sig1.clone()],
+    };
+    let sleep_diff_cp = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"v": 2}),
+        until: Some(10),
+        signals: vec![sig1.clone()],
+    };
+    let sleep_diff_until = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"v": 1}),
+        until: Some(20),
+        signals: vec![sig1],
+    };
+    let sleep_diff_sig = TaskEnvelopeState::Sleeping {
+        checkpoint: json!({"v": 1}),
+        until: Some(10),
+        signals: vec![sig2],
+    };
+    assert!(
+        sleep_a.eq_ignoring_wake(&sleep_a),
+        "Sleeping must equal itself"
+    );
+    assert!(
+        !sleep_a.eq_ignoring_wake(&sleep_diff_cp),
+        "Sleeping must detect checkpoint difference"
+    );
+    assert!(
+        !sleep_a.eq_ignoring_wake(&sleep_diff_until),
+        "Sleeping must detect until difference"
+    );
+    assert!(
+        !sleep_a.eq_ignoring_wake(&sleep_diff_sig),
+        "Sleeping must detect signals difference"
+    );
+
+    let comp_a = TaskEnvelopeState::Completing {
+        outcome: TaskOutcome::Completed { result: json!(1) },
+    };
+    let comp_b = TaskEnvelopeState::Completing {
+        outcome: TaskOutcome::Completed { result: json!(2) },
+    };
+    let term_a = TaskEnvelopeState::Terminal {
+        outcome: TaskOutcome::Completed { result: json!(1) },
+    };
+    let term_b = TaskEnvelopeState::Terminal {
+        outcome: TaskOutcome::Completed { result: json!(2) },
+    };
+    assert!(
+        comp_a.eq_ignoring_wake(&comp_a),
+        "Completing must equal itself"
+    );
+    assert!(
+        !comp_a.eq_ignoring_wake(&comp_b),
+        "Completing must detect outcome difference"
+    );
+    assert!(
+        term_a.eq_ignoring_wake(&term_a),
+        "Terminal must equal itself"
+    );
+    assert!(
+        !term_a.eq_ignoring_wake(&term_b),
+        "Terminal must detect outcome difference"
+    );
+    assert!(
+        !comp_a.eq_ignoring_wake(&term_a),
+        "Completing and Terminal must not be equal"
     );
 }
