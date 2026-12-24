@@ -73,7 +73,11 @@ impl ExtensionHooks for FullHooksRecorder {
         Box::pin(async { Ok(()) })
     }
 
-    fn on_run_end(&self, end: &RunEnd, _ctx: &dyn RunEndContext) {
+    fn on_run_end<'a>(
+        &'a self,
+        end: &'a RunEnd,
+        _ctx: &'a dyn RunEndContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         if let Ok(mut g) = self.events.lock() {
             let tag = match end {
                 RunEnd::Answered { .. } => "Answered",
@@ -82,6 +86,7 @@ impl ExtensionHooks for FullHooksRecorder {
             };
             g.push(format!("on_run_end:{tag}"));
         }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -267,18 +272,20 @@ async fn compaction_retry_phase_and_layered_policy_override_work() {
             ..CompactionOverride::default()
         },
     );
-    let settings = HarnessSettings {
-        default_model: ModelRef::new("default", "small-ctx"),
-        model_compaction_overrides: overrides,
+    let mut settings = HarnessSettings {
+        default_model: ModelRef::try_new("default", "small-ctx").expect("valid ref"),
         ..HarnessSettings::default()
     };
+    settings.compaction.model_overrides = overrides;
     TestEnv::run_scenario(settings, |env| async move {
         let cid = env
             .harness
             .create_conversation(
                 ConversationOwnership::Ownerless,
                 Some(AgentPatch {
-                    model: FieldPatch::Set(ModelRef::new("default", "small-ctx")),
+                    model: FieldPatch::Set(
+                        ModelRef::try_new("default", "small-ctx").expect("valid ref"),
+                    ),
                     ..AgentPatch::default()
                 }),
             )

@@ -1,5 +1,6 @@
 ---
 source: backend/contexts/harness/adapters/tests/acceptance/snapshots.rs
+assertion_line: 57
 expression: view_json
 ---
 {
@@ -27,11 +28,11 @@ expression: view_json
           "cacheReadTokens": 0,
           "cacheWriteTokens": 0,
           "cost": {
-            "cacheRead": 0.0,
-            "cacheWrite": 0.0,
-            "input": 0.0,
-            "output": 0.0,
-            "total": 0.0
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "input": 0,
+            "output": 0,
+            "total": 0
           },
           "inputTokens": 12,
           "outputTokens": 6,
@@ -86,11 +87,11 @@ expression: view_json
             "cacheReadTokens": 0,
             "cacheWriteTokens": 0,
             "cost": {
-              "cacheRead": 0.0,
-              "cacheWrite": 0.0,
-              "input": 0.0,
-              "output": 0.0,
-              "total": 0.0
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0
             },
             "inputTokens": 12,
             "outputTokens": 6,

@@ -79,6 +79,12 @@ local all_steps = new Mapping {
     check = "ast-grep scan"
   }
 
+  ["matrix_coverage"] {
+    profiles = List("code", "!fix")
+    glob = List("**/spec.matrix.yaml", "**/tests/**/*.rs", ".config/check_matrix.py")
+    check = "python3 .config/check_matrix.py"
+  }
+
   ["cargo_shear"] {
     profiles = List("code")
     glob = cargo_manifests + List("**/*.rs")

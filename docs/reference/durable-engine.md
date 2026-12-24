@@ -13,7 +13,7 @@ flowchart TB
     ContractsCore["contracts/core: 零 I/O 纯值 DTO / ID / CancelToken / AbortScope"]
     Core["durable/core: 重导出纯 DTO + TaskEnvelopeState + Storage Port"]
     PlatformCore["backend/platform/core: Clock::sleep_until / SimClock / MonotonicCounter / WatchCancelHandle"]
-    Engine["durable/engine: Session 单写提交线 / Typestate Tx / Group Commit / DocumentWatch / 并发 TaskScheduler"]
+    Engine["durable/engine: 扁平合并提交线 / 纯同步 Typestate Tx / PublishedSnapshot / DocumentWatch / 统一有界调度核"]
     Sqlite["durable/sqlite: SqliteStorage 单一生产与 :memory: 适配器"]
 
     Core --> ContractsCore
@@ -24,8 +24,8 @@ flowchart TB
 
 - **纯 DTO 归属 `contracts/core`**：`EntryRecord`、`EntryDraft`、`EntryHead`、`ContextEdit`、`ScanOrder`、`EntryPageQuery`、`Cursor`、`Page`、`SubmissionStatus`、`TaskRecord`、`TaskStatus`、`AbortScope` 与 `CancelToken` 均由 `contracts/core` 唯一定义；`durable/core` 原样 `pub use` 并补充存储端口 Trait 与内部任务信封状态机，避免纯协议包反向依赖后端 Crate。
 - **`backend/platform/core` 基础原语**：提供带 `sleep_until(deadline_ms)` 的 `Clock` Trait（`SystemClock` 与虚拟时钟 `SimClock` 双实现）、基于 `checked_add(1)` 的 `MonotonicCounter`（拒绝以 `saturating_add` 掩盖单调序号溢出），以及基于 `tokio::sync::watch` 的 `WatchCancelHandle` / `WatchCancelSignal` 实现（驱动 `contracts/core` 的零 `tokio` `CancelToken`）。
-- **`durable/engine`**：承载单写提交线（`Session`）、消费式两阶段事务（[ADR-0002](/docs/adr/0002-two-phase-typestate-transaction.md)）、后台 `Deferred` 定时刷盘、文档增量观察（`DocumentWatch`）与双模六态任务调度器（`TaskScheduler`）。
-- **`durable/sqlite`**：单一 SQLite 存储适配器（[ADR-0005](/docs/adr/0005-single-sqlite-storage-backend.md)），生产使用文件数据库，测试与确定性仿真使用 `SQLite :memory:` 叠加薄故障注入装饰器。
+- **`durable/engine`**：承载单写扁平合并提交参与者（`Session`）、纯同步消费式两阶段事务（[ADR-0007](/docs/adr/0007-flat-combining-sync-typestate-commit-line.md)）、无锁只读快照与延迟流覆盖图层（`PublishedSnapshot` + `DeferredOverlay`）、后台 `Deferred` 定时刷盘、文档增量观察（`DocumentWatch`）与统一参数化有界任务调度器（[ADR-0008](/docs/adr/0008-unified-bounded-task-scheduler.md)）。
+- **`durable/sqlite`**：单一 SQLite 存储适配器（[ADR-0005](/docs/adr/0005-single-sqlite-storage-backend.md)），文件模式采用单写连接加多只读 WAL 连接池，`:memory:` 模式自动回退单连接；`tasks.status` 与 `submissions.status` 统一存为无引号小写枚举文本，并配备 `WITHOUT ROWID` 修订聚簇表与稀疏部分索引（`idx_entries_active_heads`、`idx_tasks_non_terminal`）。
 - **单写约束**：同一个 SQLite 数据库文件同一时刻仅允许一个活跃写 `Session` 实例；只读观察实例须以 `read_only: true` 打开。
 
 ---
@@ -56,30 +56,34 @@ flowchart TB
 - **空闲驱逐与任务退役**：未被观察且无未落盘暂存变更的文档空闲超过 `document_retention_ms`（默认 10 分钟，`0` 立即可驱逐）后卸载缓存。任务文档随任务进入 `Terminal` 原子退役（`Completing` 保持期间仍可读）。
 - **分叉原子复制**：分叉在单次提交内由存储层 `document.copy` 复制父文档——`Current` 取当前已提交值，`AsOf` 取包含分叉点条目 `E` 的那次提交最终态，`Initial` 不复制；同一事务内若既复制某源文档又修改或退役该源文档，提交必须拒绝。
 
-### 3.3 两阶段事务、Group Commit 与 RAII `FlusherGuard`
+### 3.3 扁平合并提交线、纯同步 Typestate 事务与只读分流
 
-核心纪律是 **Effect Sandwich**：一切外部 I/O 只在事务外执行，再通过极短的原子提交把状态变化落盘。
+核心纪律是 **Effect Sandwich** 与 **读写物理分流**：一切外部 I/O 严格留在事务之外；所有纯只读查询（`snapshot_doc`、`get_entry`、`scan_entries`、`conversation_view` 等）直连无锁 `PublishedSnapshot`（合并 `DeferredOverlay` 确保写后即读与延迟流零延迟可见）与 SQLite 只读 WAL 连接池，禁止借道写提交线。
 
 ```mermaid
 flowchart LR
     Effect["事务外执行外部 I/O"]
-    Read["ReadTx: 异步读 + KeyTouchGate + 预检"]
-    Write["WriteTx: 纯同步无 async 暂存写入"]
-    Line["Commit Line: Group Commit + FlusherGuard + 线序发布"]
+    Channel["有界写通道 (256)"]
+    Actor["Commit Actor 单写线程: 独占 WorkingSet"]
+    Read["ReadTx: 纯同步读 WorkingSet / 冷加载"]
+    Write["WriteTx: 纯同步暂存 TxStaging 写入"]
+    Snap["PublishedSnapshot + DeferredOverlay + WAL 只读池"]
 
-    Effect --> Read
+    Effect --> Channel
+    Channel --> Actor
+    Actor --> Read
     Read -->|"消费 self 转换"| Write
-    Write --> Line
+    Write -->|"批量落盘后原子替换"| Snap
 ```
 
-1. **决策串行、落盘重叠**：上一批 `Storage::commit` 在途时，后续事务回调可重叠运行并将准入结果合并为下一批 `Storage::commit([A, B, ...])`，每条提交保有独立 `Seq` 与历史切点。
-2. **`KeyTouchGate` 隔离未落盘键**：任意作业首次触及未发布提交写过的键时，等待该提交落盘并发布后再继续，确保绝不观察未落盘状态。
-3. **RAII `FlusherGuard` 与让出发布**：落盘后批内提交按严格线序逐条发布，在相邻两条发布间释放内部锁并调用 `tokio::task::yield_now()`；`FlusherGuard` 确保跨越让出期间 `flusher_running` 保持 `true`，并在正常结束、异常或互斥锁毒化路径下严格复位与唤醒等待者。
-4. **背压上限**：未交付结果的已准入作业上限为 `MAX_OUTSTANDING = 256`，超限时提交线背压暂停。
+1. **扁平合并与零锁热工作集**：写请求通过有界 `mpsc` 通道（上限 `MAX_OUTSTANDING = 256`）投递给常驻提交参与者线程。参与者一次性排空当前积压请求，在单线程独占的 `WorkingSet`（计数器、会话摘要、活跃非终态任务、热文档与地址索引）上按纯同步 `ReadTx -> WriteTx` 顺序执行；每笔请求先作用于局部 `TxStaging` 叠加层，若回调返回业务错误则直接丢弃，对 `WorkingSet` 与数据库零污染。
+2. **编译期彻底阻断事务内异步挂起**：`Session::commit` 仍返回 `Future` 不阻塞 Tokio 工作线程，但其事务闭包为纯同步 `FnOnce(ReadTx<'_>) -> Result<CommitDecision<R>, SessionError>`，在编译期同时禁止写后读与事务内任何 `.await` 外部 I/O（见 [ADR-0007](/docs/adr/0007-flat-combining-sync-typestate-commit-line.md)）。
+3. **快慢双路径落盘与前缀持久性**：整组已校验批次先走单事务无 `SAVEPOINT` 乐观快路径落盘并单次更新 `meta.last_seq`；仅当存储返回 `StorageRefusal` 时整组回滚并按逐批慢路径重放，提交并按线序发布前方合法前缀，再毒化剩余批次与实例。
+4. **净效果合并与线序发布**：同组内针对同一任务或提交的重复写入自动折叠；落盘成功后原子替换 `PublishedSnapshot`、向观察器按严格线序推送帧并唤醒全部回执。
 
 ### 3.4 `Deferred` 提交与 `Session` 级后台定时刷盘
 
-高频且崩溃丢失可接受的流式更新可显式标记 `Deferred { within_ms }`，严格限定**仅修改既有 `Latest + Initial` 会话文档**的提交。暂存增量在内存通过 `PendingOps` 先对观察者可见，同时在 `DeferredDoc` 记录 `deadline_ms`：
+高频且崩溃丢失可接受的流式更新可显式标记 `Deferred { within_ms }`，严格限定**仅修改既有 `Latest + Initial` 会话文档**的提交。暂存增量在内存通过 `PendingOps` 先同步写入 `DeferredOverlay` 对只读快照与观察者零延迟可见，同时记录 `deadline_ms`：
 
 - **归属 `Session` 层的后台定时器**：`ensure_deferred_timer` 在存在暂存文档且会话处于 `Open` 时启动单实例后台刷盘任务（配合 `DeferredTimerGuard`），基于注入的 `Clock::sleep_until(earliest_deadline)` 精确等待最早到期项，无需依赖 `TaskScheduler` 或 `on_wake`，在虚拟时钟 `SimClock::advance_ms()` 下 100% 确定性触发。
 - **刷盘条件**：1）`deadline_ms` 到期；2）任意常规提交触及该文档（含只读触及）；3）显式调用 `flush_deferred()`；4）调用 `close()`；5）触发缓存驱逐或版本重载。
@@ -102,13 +106,13 @@ stateDiagram-v2
 
 ### 3.6 存储契约与 `DocumentWatch`
 
-`Storage` 仅暴露单一写入口 `commit(batches, receive)`：以 `SAVEPOINT` 按序原子落盘每批，遇确定性 refusal 即回滚并提交此前合法前缀，释放存储连接锁后再同步调用 `receive(index, seq)`。只读查询经 `spawn_blocking` 卸载。SQLite 后端开启 `WAL` 与 `busy_timeout = 5000`，全部 `scan_*` 游标分页下推 SQL `WHERE`/`ORDER BY`/`LIMIT`，文档物化直接从最新 `is_base = 1` 修订起算。
+`Storage` 仅暴露单一写入口 `commit(batches, receive)`：正常路径采用零 `SAVEPOINT` 单事务批量执行并单次更新 `meta.last_seq`；遇确定性 refusal 时回滚并逐批重放合法前缀，释放存储连接锁后再同步调用 `receive(index, seq)`。文件模式 SQLite 后端开启 `WAL`、`synchronous = NORMAL`、`temp_store = MEMORY` 与 `busy_timeout = 5000`，以单写连接配合多只读 WAL 连接池服务并发只读；`:memory:` 模式自动回退单连接。全部 `scan_*` 游标分页下推 SQL `WHERE`/`ORDER BY`/`LIMIT`，活跃任务扫描携带与部分索引字面一致的 `WHERE status != 'terminal'` 谓词，文档物化基于 `WITHOUT ROWID` 聚簇修订表直接从最新 `is_base = 1` 修订起算。
 
-`DocumentWatch` 在提交线持锁期间原子捕获基线并登记订阅（零丢帧）；`start()` 前帧经 `PendingOps` 折叠缓冲；任务文档退役后交付退役帧并以 `Ended` 结束。
+`DocumentWatch` 从 `PublishedSnapshot`（含 `DeferredOverlay`）原子捕获基线并登记订阅（零丢帧）；`start()` 前帧经 `PendingOps` 折叠缓冲；任务文档退役后交付退役帧并以 `Ended` 结束。
 
 ---
 
-## 4. 六态持久任务、双模并发调度与信号机制
+## 4. 六态持久任务、统一有界调度核与信号机制
 
 ### 4.1 六态生命周期与 `TaskRuntime` 两阶段提交
 
@@ -127,15 +131,17 @@ stateDiagram-v2
     Pending --> Terminal: "abort 排空后 orphaned，或超重启上限 faulted"
 ```
 
-- **`TaskRuntime::commit_with_read`**：在既有 `commit` 之外新增两阶段事务入口，内部先完成 `ended`、`Terminal`/`Completing` 与 `abort_mode` 守卫，再将 `&ReadTx` 与当前 `&TaskRecord` 交给读闭包预读，最终消费转换至 `WriteTx` 原子写回状态与可选 `NextTaskState`（供上层 `ExtensionCommitBatch` 在零 TOCTOU 下单事务原子提交）。
+- **`TaskRuntime::commit_with_read`**：采用纯同步两阶段回调，内部先完成 `ended`、`Terminal`/`Completing` 与 `abort_mode` 守卫，再将 `&ReadTx` 与当前 `&TaskRecord` 交给读闭包预读，最终消费转换至 `WriteTx` 原子写回状态与可选 `NextTaskState`（供上层 `ExtensionCommitBatch` 在零 TOCTOU 下单事务原子提交）。
 - **实时 `CancelToken`**：每次任务调用均创建独立 `WatchCancelHandle` 并挂载在 `TaskRuntime::cancel_token()` 上；一旦收到 `abort_requested` 或调度器进入 `Closing`，立即广播取消信号毫秒级唤醒飞行中任务；调用结束时 `mark_ended()` 同步触发取消防止泄漏。
 
-### 4.2 双模 `TaskScheduler` 与并发驱动
+### 4.2 统一参数化有界 `TaskScheduler` 与 Panic 自愈
 
-`TaskScheduler` 提供严格互斥的两种运行模式，禁止混跑：
+`TaskScheduler` 将单步与并发执行统一为单一参数化核心（`step_up_to(limit)`，见 [ADR-0008](/docs/adr/0008-unified-bounded-task-scheduler.md)），并通过互斥模式守卫禁止混跑：
 
-1. **确定性单步模式（`step_once` / `run_until_idle`）**：供单元测试与确定性仿真按单步推进；若生产并发驱动正在运行，调用 `step_once()` 立即返回 `SchedulerModeConflict`。
-2. **生产并发驱动模式（`resume()`）**：启动后台驱动任务，通过 `Session::observe_commits()` 维护内存活任务镜像 `LiveMirror`（无需每轮全表扫描）；每轮在单次提交内批量原子预留所有就绪任务（含待中止、唤醒与到期任务），通过 `in_flight: BTreeMap<TaskId, InFlightInvocation>` 严格防重后投递至 `tokio::task::JoinSet` 并发执行；若存在活跃单步调用，调用 `resume()` 同样返回 `SchedulerModeConflict`。
+1. **确定性单步入口（`step_once` / `run_until_idle`）**：调用 `step_up_to(1)` 并等待该任务完成；若后台并发驱动正在运行，立即返回 `SchedulerModeConflict`。
+2. **生产并发驱动入口（`resume()`）**：循环调用 `step_up_to(max_concurrency)`，在单次提交内批量原子预留所有就绪任务并投递至 `tokio::task::JoinSet` 并发执行；若存在活跃单步调用，返回 `SchedulerModeConflict`。
+3. **有界活跃任务图（`ActiveTaskGraph`）**：通过 `Session::observe_commits()` 仅驻留非 `Terminal` 活跃任务，按所有权边维护普通活跃子工作引用计数；当最后一个子工作终结使计数归零时，在同一提交事务内直接将父任务从 `Completing` 推进至 `Terminal` 并退役任务文档，消除历史任务内存泄漏与冗余全表对账扫描。
+4. **Panic 隔离自愈**：`JoinSet` 强制维护 `tokio::task::Id -> TaskId` 映射；任务协程发生 Panic 栈展开被 `JoinError::is_panic()` 捕获后，自动提交 `TaskOutcome::Faulted` 结算事务、执行终态清理并上报 `ReportKind::TaskFaulted`，确保等待方绝不死锁。
 
 ### 4.3 严格四步无死锁 `close()`
 

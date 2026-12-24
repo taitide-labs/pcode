@@ -11,7 +11,7 @@ pub struct EntryContribution {
     pub messages: Vec<JsonValue>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DerivedContext {
     pub head: Option<EntryId>,
     pub messages: Vec<JsonValue>,
@@ -227,8 +227,7 @@ fn contribution_bounds(
     entry_id: EntryId,
 ) -> (usize, usize) {
     let mut start = idx;
-    while start > 0 {
-        let prev_idx = start.saturating_sub(1);
+    while let Some(prev_idx) = start.checked_sub(1) {
         if messages
             .get(prev_idx)
             .is_some_and(|m| m.entry_id == entry_id)
@@ -333,5 +332,137 @@ pub fn derive_context(visible_asc: &[EntryRecord]) -> DerivedContext {
         head: head_entry.map(|h| h.id),
         messages,
         contributions,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextWindowCache {
+    head_start: Option<EntryId>,
+    tail_id: Option<EntryId>,
+    active_entries: Vec<EntryRecord>,
+    derived: DerivedContext,
+}
+
+impl ContextWindowCache {
+    #[must_use]
+    pub fn from_active_entries(entries_asc: Vec<EntryRecord>) -> Self {
+        let head_start = entries_asc.iter().rev().find_map(|entry| entry.head);
+        let trimmed: Vec<EntryRecord> = match head_start {
+            Some(start) => entries_asc
+                .into_iter()
+                .filter(|entry| entry.id >= start)
+                .collect(),
+            None => entries_asc,
+        };
+        let tail_id = trimmed.last().map(|entry| entry.id);
+        let derived = derive_context(&trimmed);
+        Self {
+            head_start,
+            tail_id,
+            active_entries: trimmed,
+            derived,
+        }
+    }
+
+    #[must_use]
+    pub const fn head_start(&self) -> Option<EntryId> {
+        self.head_start
+    }
+
+    #[must_use]
+    pub const fn tail_id(&self) -> Option<EntryId> {
+        self.tail_id
+    }
+
+    #[must_use]
+    pub fn active_entries(&self) -> &[EntryRecord] {
+        &self.active_entries
+    }
+
+    #[must_use]
+    pub const fn derived(&self) -> &DerivedContext {
+        &self.derived
+    }
+
+    pub fn advance(&mut self, new_entries_asc: &[EntryRecord]) {
+        if new_entries_asc.is_empty() {
+            return;
+        }
+        let mut needs_full_recompute = false;
+        let mut appended = Vec::with_capacity(new_entries_asc.len());
+        for entry in new_entries_asc {
+            if self.tail_id.is_some_and(|tail| entry.id <= tail) {
+                continue;
+            }
+            if entry.head.is_some() || !entry.edits.is_empty() || entry.kind == ENTRY_SYSTEM {
+                needs_full_recompute = true;
+            }
+            appended.push(entry.clone());
+        }
+        if appended.is_empty() {
+            return;
+        }
+
+        let can_fast_append =
+            !needs_full_recompute
+                && !self.active_entries.is_empty()
+                && appended.iter().all(|entry| {
+                    entry.model.as_ref().is_none_or(|msgs| {
+                        msgs.iter().all(|m| {
+                            matches!(
+                                ParsedMessage::parse_role(m),
+                                MessageRole::User | MessageRole::Other
+                            ) || matches!(
+                                ParsedMessage::parse(m),
+                                ParsedMessage::Assistant {
+                                    has_model: true,
+                                    stop_reason: Some(reason),
+                                    ref tool_calls,
+                                } if !reason.is_excluded_from_context() && tool_calls.is_empty()
+                            )
+                        })
+                    })
+                })
+                && self.derived.messages.last().is_none_or(|last| {
+                    match ParsedMessage::parse(last) {
+                        ParsedMessage::Assistant { tool_calls, .. } => tool_calls.is_empty(),
+                        ParsedMessage::System
+                        | ParsedMessage::User
+                        | ParsedMessage::ToolResult { .. }
+                        | ParsedMessage::Other => true,
+                    }
+                });
+
+        self.tail_id = appended.last().map(|entry| entry.id);
+        if can_fast_append {
+            for entry in appended {
+                if let Some(ref msgs) = entry.model {
+                    let mut contrib_msgs = Vec::with_capacity(msgs.len());
+                    for msg in msgs {
+                        let parsed = ParsedMessage::parse(msg);
+                        if !parsed.is_excluded_assistant() {
+                            self.derived.messages.push(msg.clone());
+                            contrib_msgs.push(msg.clone());
+                        }
+                    }
+                    if !contrib_msgs.is_empty() {
+                        self.derived.contributions.push(EntryContribution {
+                            entry_id: entry.id,
+                            messages: contrib_msgs,
+                        });
+                    }
+                }
+                self.active_entries.push(entry);
+            }
+            return;
+        }
+
+        self.active_entries.extend(appended);
+        if let Some(new_head_start) = self.active_entries.iter().rev().find_map(|e| e.head) {
+            self.head_start = Some(new_head_start);
+            self.active_entries
+                .retain(|entry| entry.id >= new_head_start);
+        }
+        self.derived = derive_context(&self.active_entries);
     }
 }

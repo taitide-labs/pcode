@@ -72,7 +72,7 @@ async fn task_graph_wire_snapshot_exposes_blocked_reason_and_state() {
         let blocked_tid = env
             .harness
             .session()
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 tx.write(|w| {
                     w.create_task(
                         "ext.uninstalled",

@@ -11,7 +11,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use crate::schema::{
     corrupt_err, db_err, decode_conv_id, decode_doc_id, decode_entry_id, decode_json, decode_seq,
-    decode_sub_id, decode_task_id, encode_json, from_sql_u64, to_sql_i64,
+    decode_sub_id, decode_submission_status, decode_task_id, decode_task_status, encode_json,
+    from_sql_u64, to_sql_i64,
 };
 
 fn build_page<T, F>(mut items: Vec<T>, limit: usize, id_of: F) -> Page<T>
@@ -269,6 +270,25 @@ pub(super) fn scan_entries(
     Ok(build_page(items, limit, |e| e.id.get()))
 }
 
+pub(super) fn latest_active_head(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<EntryId>, StorageError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT head FROM entries
+             WHERE conversation_id = ?1 AND head IS NOT NULL
+             ORDER BY id DESC
+             LIMIT 1",
+        )
+        .map_err(db_err)?;
+    let raw: Option<i64> = stmt
+        .query_row(params![to_sql_i64(conversation_id.get())?], |r| r.get(0))
+        .optional()
+        .map_err(db_err)?;
+    raw.map(decode_entry_id).transpose()
+}
+
 fn row_to_task(row: &Row<'_>) -> Result<TaskRecord, StorageError> {
     let id = decode_task_id(row.get(0).map_err(db_err)?)?;
     let conversation_id = decode_conv_id(row.get(1).map_err(db_err)?)?;
@@ -291,7 +311,7 @@ fn row_to_task(row: &Row<'_>) -> Result<TaskRecord, StorageError> {
         version: u32::try_from(version_raw)
             .map_err(|err| corrupt_err(format!("invalid task version: {err}")))?,
         input: decode_json(input_json)?,
-        status: decode_json(status_json)?,
+        status: decode_task_status(status_json)?,
         state_data: decode_json(state_data_json)?,
         owner_task_id: owner_task_raw.map(decode_task_id).transpose()?,
         background: bg_raw != 0,
@@ -341,8 +361,11 @@ pub(super) fn scan_tasks(
         clauses.push(format!("kind = ?{}", bind.len()));
     }
     if let Some(status) = query.status {
-        bind.push(SqlValue::Text(encode_json(&status)?));
+        bind.push(SqlValue::Text(status.as_str().to_owned()));
         clauses.push(format!("status = ?{}", bind.len()));
+    }
+    if query.exclude_terminal {
+        clauses.push("status != 'terminal'".to_owned());
     }
     if let Some(abort) = query.abort_requested {
         bind.push(SqlValue::Integer(i64::from(abort)));
@@ -388,7 +411,7 @@ fn row_to_submission(row: &Row<'_>) -> Result<SubmissionRecord, StorageError> {
         conversation_id,
         request_id,
         kind,
-        status: decode_json(status_json)?,
+        status: decode_submission_status(status_json)?,
         data: decode_json(data_json)?,
     })
 }
@@ -449,7 +472,7 @@ pub(super) fn scan_submissions(
         clauses.push(format!("conversation_id = ?{}", bind.len()));
     }
     if let Some(status) = query.status {
-        bind.push(SqlValue::Text(encode_json(&status)?));
+        bind.push(SqlValue::Text(status.as_str().to_owned()));
         clauses.push(format!("status = ?{}", bind.len()));
     }
     push_cursor_clause(&mut clauses, &mut bind, query.order, cursor)?;

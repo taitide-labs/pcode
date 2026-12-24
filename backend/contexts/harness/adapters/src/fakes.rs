@@ -187,8 +187,8 @@ impl FakeModelProvider {
             return Err(ModelProviderError::Cancelled);
         }
         let synthetic_payload = json!({
-            "provider": request.model.provider,
-            "model": request.model.model_id,
+            "provider": request.model.provider(),
+            "model": request.model.model_id(),
             "messages": request.messages,
             "tools": request.tools,
             "maxTokens": request.max_tokens,
@@ -198,7 +198,7 @@ impl FakeModelProvider {
             "headers": request.headers,
             "samplingParams": request.sampling_params,
         });
-        let info = self.resolve_info(&request.model.provider, &request.model.model_id);
+        let info = self.resolve_info(request.model.provider(), request.model.model_id());
         let final_payload = match options.on_payload {
             Some(ref transform) => {
                 let fut = transform(&info, synthetic_payload);
@@ -264,13 +264,16 @@ fn normalize_response_identity(
         "fake-api".clone_into(&mut response.message.api);
     }
     if response.message.provider.is_empty() {
-        response
-            .message
-            .provider
-            .clone_from(&request.model.provider);
+        request
+            .model
+            .provider()
+            .clone_into(&mut response.message.provider);
     }
     if response.message.model.is_empty() {
-        response.message.model.clone_from(&request.model.model_id);
+        request
+            .model
+            .model_id()
+            .clone_into(&mut response.message.model);
     }
     response
 }
@@ -311,8 +314,8 @@ impl ModelProvider for FakeModelProvider {
                         .map(|resp| normalize_response_identity(resp, request))
                 }
                 None => Ok(default_ok_response(
-                    &request.model.provider,
-                    &request.model.model_id,
+                    request.model.provider(),
+                    request.model.model_id(),
                 )),
             }
         })
@@ -348,7 +351,7 @@ impl ModelProvider for FakeModelProvider {
                 t.outcome
                     .map(|resp| normalize_response_identity(resp, request))
             } else {
-                let resp = default_ok_response(&request.model.provider, &request.model.model_id);
+                let resp = default_ok_response(request.model.provider(), request.model.model_id());
                 let text = resp.message.text_content();
                 if !text.is_empty() {
                     sink(ModelStreamEvent::TextDelta { delta: text }).await;

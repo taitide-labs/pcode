@@ -56,7 +56,7 @@ pub async fn task_graph(
     session: &Session,
     registry: &TaskRegistry,
 ) -> Result<TaskGraph, HarnessError> {
-    let tasks = session.scan_all_tasks().await?;
+    let tasks = session.scan_active_tasks().await?;
     let convs = session.scan_all_conversations().await?;
 
     let mut owned_convs: BTreeMap<TaskId, Vec<ConversationId>> = BTreeMap::new();

@@ -316,7 +316,7 @@ impl<'a> ScopedTaskContext<'a> {
             }
             let tasks = self
                 .session
-                .scan_all_tasks()
+                .scan_active_tasks()
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))?;
             let convs = self
@@ -334,7 +334,7 @@ impl<'a> ScopedTaskContext<'a> {
             if !progressed {
                 let tasks_after = self
                     .session
-                    .scan_all_tasks()
+                    .scan_active_tasks()
                     .await
                     .map_err(|err| ExtensionError::execution(err.to_string()))?;
                 let convs_after = self
@@ -904,7 +904,7 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
 
     fn create_owned_conversation(
         &self,
-        agent_patch: Option<JsonObject>,
+        agent_patch: Option<AgentPatch>,
     ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>> {
         let session = self.session.clone();
         let owner = ConversationOwner {
@@ -912,13 +912,7 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
             task_id: self.runtime.task_id(),
         };
         Box::pin(async move {
-            let patch = agent_patch
-                .map(|obj| serde_json::from_value::<AgentPatch>(JsonValue::Object(obj)))
-                .transpose()
-                .map_err(|err| {
-                    ExtensionError::invalid_input(format!("invalid agent patch: {err}"))
-                })?;
-            commands::create_conversation(&session, ConversationOwnership::Task(owner), patch)
+            commands::create_conversation(&session, ConversationOwnership::Task(owner), agent_patch)
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))
         })
@@ -967,15 +961,11 @@ impl ToolExecutionContext for ScopedTaskContext<'_> {
     fn configure_agent(
         &self,
         conversation_id: ConversationId,
-        patch: JsonObject,
+        patch: AgentPatch,
     ) -> BoxFuture<'_, Result<(), ExtensionError>> {
         let session = self.session.clone();
         Box::pin(async move {
-            let parsed: AgentPatch =
-                serde_json::from_value(JsonValue::Object(patch)).map_err(|err| {
-                    ExtensionError::invalid_input(format!("invalid agent patch: {err}"))
-                })?;
-            commands::configure_agent(&session, conversation_id, parsed)
+            commands::configure_agent(&session, conversation_id, patch)
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))
         })

@@ -1,0 +1,44 @@
+schema_version: 1
+target: pcode-durable
+description: Durable 引擎与 SQLite 存储四层正交验收矩阵
+
+cases:
+  - id: DURABLE-L1-GROUP-COMMIT-NO-LOST-UPDATE
+    layer: L1
+    summary: 慢盘组提交在途窗口下并发修改同一任务与文档无脏读覆盖
+  - id: DURABLE-L1-PREFIX-REFUSAL-REPLAY
+    layer: L1
+    summary: 多批组提交中途遇存储拒绝时回滚并按序发布已落盘合法前缀后毒化
+  - id: DURABLE-L1-CRASH-COUNTDOWN-REOPEN
+    layer: L1
+    summary: 倒计时故障注入遍历底层存储切点后重开恢复与完整性校验通过
+  - id: DURABLE-L1-CANCEL-SAFETY-YIELD
+    layer: L1
+    summary: 公开异步入口在任意 Poll::Pending 挂起点丢弃后无锁与状态泄漏且后续可推进
+  - id: DURABLE-L1-SQLITE-PLAN-PARTIAL-INDEX
+    layer: L1
+    summary: EXPLAIN QUERY PLAN 断言活跃任务与活跃头查询命中部分索引且零意外全表扫描
+  - id: DURABLE-L1-LEGACY-CORPUS-REOPEN
+    layer: L1
+    summary: 历史冻结 SQLite 样本库重开读取、完整性检查与续跑兼容
+  - id: DURABLE-L2-READ-PATH-LOCKFREE-DEFERRED
+    layer: L2
+    summary: 纯只读快照合并 DeferredOverlay 满足写后即读线性化且不占用写提交线
+  - id: DURABLE-L2-WARM-CACHE-ZERO-SQL-READ
+    layer: L2
+    summary: 热缓存路径与流式 Deferred 窗口期底层存储读取次数严格为零
+  - id: DURABLE-L3-ACTIVE-TASK-GRAPH-BOUNDED
+    layer: L3
+    summary: 千轮终结任务后 ActiveTaskGraph 驻留节点归零且 Completing 同事务自动排空
+  - id: DURABLE-L3-STATERIGHT-PROTOCOL-MODEL
+    layer: L3
+    summary: Stateright 直接驱动生产纯状态转移函数验证前缀持久性与任务图安全/活性
+  - id: DURABLE-L3-REFMODEL-DIFFERENTIAL-PBT
+    layer: L3
+    summary: 有状态 proptest 差分对拍生产提交线与极简纯内存参考模型完全等价
+  - id: DURABLE-L4-PANIC-SELF-HEALING-FAULTED
+    layer: L4
+    summary: 并发任务处理器 Panic 后无人工干预自动收敛为 Faulted 并解除等待方阻塞
+  - id: DURABLE-L4-UNIFIED-SCHEDULER-MODE-CLOSE
+    layer: L4
+    summary: 统一参数化调度核互斥守卫与四步无死锁优雅关闭排空

@@ -354,11 +354,11 @@ proptest! {
 
     #[test]
     fn tracker_prepared_ops_reproduce_candidate(before in arb_json(), after in arb_json()) {
-        let mut tracker = track(before);
+        let mut tracker = track(before.clone());
         let mut change = tracker.begin_change();
         *change.state_mut() = after.clone();
         let prepared = change.prepare();
-        let replayed = apply_immutable(Some(prepared.base()), prepared.ops());
+        let replayed = apply_immutable(Some(&before), prepared.ops());
         prop_assert_eq!(replayed.ok(), Some(after.clone()));
         prop_assert_eq!(prepared.value(), &after);
         let adopted = tracker.adopt(prepared);

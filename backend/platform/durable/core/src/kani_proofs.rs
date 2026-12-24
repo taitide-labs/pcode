@@ -1,6 +1,9 @@
 use pcode_delta::Permutation;
 
-use crate::{ConversationDocPolicy, LatestForkPolicy, RewindableForkPolicy, Seq};
+use crate::{
+    ConversationDocPolicy, LatestForkPolicy, PrefixCommitOutcome, PrefixDurabilityState,
+    RewindableForkPolicy, Seq,
+};
 
 #[kani::proof]
 #[kani::unwind(5)]
@@ -53,5 +56,56 @@ fn verify_seq_next_strictly_monotonic_below_max() {
         };
         assert!(next > seq);
         assert_eq!(next.get(), raw + 1);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn verify_prefix_durability_group_equivalence() {
+    let b0: bool = kani::any();
+    let b1: bool = kani::any();
+    let b2: bool = kani::any();
+    let start_seq: u64 = kani::any();
+    kani::assume(start_seq <= u64::MAX - 4);
+
+    let mut group_state = PrefixDurabilityState {
+        durable_seq: start_seq,
+        poisoned: false,
+        published_count: 0,
+    };
+    let group_out = group_state.apply_group(&[b0, b1, b2]);
+
+    let mut step_state = PrefixDurabilityState {
+        durable_seq: start_seq,
+        poisoned: false,
+        published_count: 0,
+    };
+    let mut step_stored = 0usize;
+    let mut first_refused = None;
+    for (idx, &valid) in [b0, b1, b2].iter().enumerate() {
+        match step_state.apply_group(&[valid]) {
+            PrefixCommitOutcome::AllStored { stored } => step_stored += stored,
+            PrefixCommitOutcome::PrefixStoredAndPoisoned { .. } => {
+                first_refused = Some(idx);
+                break;
+            }
+        }
+    }
+
+    assert_eq!(group_state, step_state);
+    match first_refused {
+        None => assert_eq!(
+            group_out,
+            PrefixCommitOutcome::AllStored {
+                stored: step_stored
+            }
+        ),
+        Some(refused_at) => assert_eq!(
+            group_out,
+            PrefixCommitOutcome::PrefixStoredAndPoisoned {
+                stored: step_stored,
+                refused_at
+            }
+        ),
     }
 }

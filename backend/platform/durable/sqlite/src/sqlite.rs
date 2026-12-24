@@ -5,13 +5,49 @@ use pcode_durable_core::{
     StorageCounters, StorageError, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery,
     SubmissionRecord, TaskId, TaskQuery, TaskRecord,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+const READ_POOL_SIZE: usize = 4;
+
+#[derive(Debug)]
+struct ReadPool {
+    slots: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+}
+
+impl ReadPool {
+    fn open(path: &Path) -> Result<Self, StorageError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut slots = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let conn = Connection::open_with_flags(path, flags).map_err(schema::db_err)?;
+            schema::init_read_conn(&conn)?;
+            slots.push(Mutex::new(conn));
+        }
+        Ok(Self {
+            slots,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    fn lock_next(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let slot = self.slots.get(idx).ok_or_else(|| StorageError::Backend {
+            detail: "sqlite read pool is empty".to_owned(),
+        })?;
+        slot.lock().map_err(|err| StorageError::Backend {
+            detail: format!("sqlite read pool mutex poisoned: {err}"),
+        })
+    }
+}
 
 #[derive(Debug)]
 pub struct SqliteStorage {
-    conn: Mutex<Connection>,
+    write_conn: Mutex<Connection>,
+    read_pool: Option<ReadPool>,
 }
 
 impl SqliteStorage {
@@ -19,20 +55,24 @@ impl SqliteStorage {
         let conn = Connection::open_in_memory().map_err(schema::db_err)?;
         schema::init_schema(&conn, false)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            write_conn: Mutex::new(conn),
+            read_pool: None,
         })
     }
 
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let conn = Connection::open(path.as_ref()).map_err(schema::db_err)?;
+        let path_ref = path.as_ref();
+        let conn = Connection::open(path_ref).map_err(schema::db_err)?;
         schema::init_schema(&conn, true)?;
+        let read_pool = ReadPool::open(path_ref)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            write_conn: Mutex::new(conn),
+            read_pool: Some(read_pool),
         })
     }
 
     pub fn verify_integrity(&self) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_write_conn()?;
         let mut stmt = conn
             .prepare("PRAGMA integrity_check")
             .map_err(schema::db_err)?;
@@ -57,10 +97,17 @@ impl SqliteStorage {
         Ok(())
     }
 
-    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
-        self.conn.lock().map_err(|err| StorageError::Backend {
-            detail: format!("sqlite storage mutex poisoned: {err}"),
+    fn lock_write_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.write_conn.lock().map_err(|err| StorageError::Backend {
+            detail: format!("sqlite storage write mutex poisoned: {err}"),
         })
+    }
+
+    fn lock_read_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        match &self.read_pool {
+            Some(pool) => pool.lock_next(),
+            None => self.lock_write_conn(),
+        }
     }
 }
 
@@ -71,7 +118,7 @@ impl Storage for SqliteStorage {
         receive: &mut dyn FnMut(usize, Seq),
     ) -> Result<CommitOutcome, StorageError> {
         let result = {
-            let mut conn = self.lock_conn()?;
+            let mut conn = self.lock_write_conn()?;
             commit::commit_batches(&mut conn, batches)?
         };
         for (idx, seq) in &result.receipts {
@@ -92,7 +139,7 @@ impl Storage for SqliteStorage {
         &self,
         id: ConversationId,
     ) -> Result<Option<ConversationRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::get_conversation(&conn, id)
     }
 
@@ -102,17 +149,17 @@ impl Storage for SqliteStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<ConversationRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::scan_conversations(&conn, query, limit, cursor)
     }
 
     fn get_entry(&self, id: EntryId) -> Result<Option<EntryRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::get_entry(&conn, id)
     }
 
     fn get_entry_seq(&self, id: EntryId) -> Result<Option<Seq>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::get_entry_seq(&conn, id)
     }
 
@@ -122,12 +169,20 @@ impl Storage for SqliteStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<EntryRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::scan_entries(&conn, query, limit, cursor)
     }
 
+    fn latest_active_head(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<EntryId>, StorageError> {
+        let conn = self.lock_read_conn()?;
+        queries::latest_active_head(&conn, conversation_id)
+    }
+
     fn get_task(&self, id: TaskId) -> Result<Option<TaskRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::get_task(&conn, id)
     }
 
@@ -137,12 +192,12 @@ impl Storage for SqliteStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<TaskRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::scan_tasks(&conn, query, limit, cursor)
     }
 
     fn get_submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::get_submission(&conn, id)
     }
 
@@ -151,7 +206,7 @@ impl Storage for SqliteStorage {
         conversation_id: ConversationId,
         request_id: &str,
     ) -> Result<Option<SubmissionRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::get_submission_by_request_id(&conn, conversation_id, request_id)
     }
 
@@ -161,7 +216,7 @@ impl Storage for SqliteStorage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<SubmissionRecord>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::scan_submissions(&conn, query, limit, cursor)
     }
 
@@ -170,7 +225,7 @@ impl Storage for SqliteStorage {
         id: DocumentId,
         at: DocumentPoint,
     ) -> Result<Option<StoredDocument>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::get_document(&conn, id, at)
     }
 
@@ -179,17 +234,17 @@ impl Storage for SqliteStorage {
         address: &DocumentAddress,
         at: DocumentPoint,
     ) -> Result<Option<StoredDocument>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::find_document_by_address(&conn, address, at)
     }
 
     fn query_documents(&self, query: &DocumentQuery) -> Result<Vec<StoredDocument>, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         queries::query_documents(&conn, query)
     }
 
     fn next_counters(&self) -> Result<StorageCounters, StorageError> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_write_conn()?;
         queries::next_counters(&conn)
     }
 }

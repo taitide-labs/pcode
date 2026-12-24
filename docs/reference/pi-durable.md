@@ -19,7 +19,7 @@
 
 | 维度 | `pi-durable` 源码位置 | 本仓对应归属 |
 | --- | --- | --- |
-| 5 类持久记录与单写提交线（Group Commit、`KeyTouchGate`、`Deferred`、前缀落盘与毒化、分叉复制） | `src/session/` | `backend/platform/durable` 平台引擎 |
+| 5 类持久记录与单写提交线（组提交、`Deferred`、前缀落盘与毒化、分叉复制） | `src/session/` | `backend/platform/durable` 平台引擎 |
 | 六态结构化并发调度、`Completing` 写分离、最近取消祖先原因继承、非递归深链遗忘重加载 | `src/harness/scheduler.ts` | `backend/platform/durable` 平台引擎 |
 | 落在 `Task.memos` 的结构化信号、`Sleeping`、唤醒优先级与宿主 `Wake` | `src/signals.ts`、`src/harness/scheduler.ts` | `backend/platform/durable` 平台引擎 |
 | 提交幂等准入、3 个原子落位边界、纯展示写快路径、`onAbort`、`afterFailedRun` | `src/harness/submissions.ts`、`src/harness/inbox.ts` | `backend/contexts/harness` 编排子层 |
@@ -31,7 +31,8 @@
 
 | 决策点 | `pi-durable` 做法 | 本仓设计与依据 | 未来重估触发条件 |
 | --- | --- | --- | --- |
-| 事务回调形态 | 单闭包 `async (tx)` + 运行时 `ReadAfterWrite` 错误 | 两阶段消费式 Typestate `ReadTx → WriteTx`，在编译期拦截写后读、写期异步 I/O 与草稿逃逸（[ADR-0002](/docs/adr/0002-two-phase-typestate-transaction.md)） | 不回退；任何新增事务能力须显式归入读阶段或同步写阶段 |
+| 事务回调与提交线架构 | 单闭包 `async (tx)` + 运行时 `ReadAfterWrite` + 面向云端异步存储的 `KeyTouchGate` | 单写扁平合并提交参与者独占热工作集，对外暴露纯同步消费式 `ReadTx -> WriteTx`，只读查询分流至 `PublishedSnapshot` 与 SQLite 只读 WAL 连接池（[ADR-0007](/docs/adr/0007-flat-combining-sync-typestate-commit-line.md)） | 仅当引入高延迟远程存储后端且无法在单写者内存维持热工作集时重估 |
+| 成本与用量表示 | 浮点数值成本 | 定点皮美元 `PicoUsd(u64)`（[ADR-0009](/docs/adr/0009-fixed-point-pico-usd-model-cost.md)），消除低价缓存截断与浮点漂移并保持全消息树 `Eq` | 不回退 |
 | 扩展接入边界 | 同包内直接传 JS 扩展对象与闭包 | 独立纯协议包 `contracts/extension`，持久化只认 `(name, version)` 与严格 JSON（[ADR-0003](/docs/adr/0003-versioned-extension-contract.md)） | 不回退；上游新增工具/钩子能力时先映射为纯协议类型再落内核 |
 | 保留命名空间 | 品牌前缀 `pi.*` | 单一无品牌中性前缀 `sys.*` | 不回退；上游新增的 `pi.<name>` 统一映射为 `sys.<name>` |
 | 增量操作序列化标签 | 单字母元组码 `r`/`s`/`d`/`a`/`t`/`p`/`m` | 完整小写动词 `replace`/`set`/`delete`/`append`/`truncate`/`splice`/`permute`（[ADR-0001](/docs/adr/0001-shared-json-delta-contract.md)） | 仅当实测证明 SQLite JSON 增量体积构成真实瓶颈或需跨实现线级互通时重估 |

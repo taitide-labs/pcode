@@ -51,7 +51,7 @@ impl RunState {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveGenerationMessage {
     #[serde(default)]
@@ -267,7 +267,7 @@ pub struct CompactionFailure {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveState {
     #[serde(default, skip_serializing_if = "Option::is_none")]

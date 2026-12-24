@@ -1,12 +1,16 @@
 use pcode_contracts_core::{
-    ConversationId, EntryDraft, EntryId, EntryRecord, JoinPolicy, OnAbortPolicy, SelectionFilter,
-    SignalKey, SubmissionId, SubmissionNotify, SubmissionStatus, TaskBlockedReason, TaskId,
-    ToolExecutionMode, WhenBusy, WhenIdle,
+    ConversationId, EntryDraft, EntryId, EntryRecord, JoinPolicy, OnAbortPolicy, SignalKey,
+    SubmissionId, SubmissionNotify, SubmissionStatus, TaskBlockedReason, TaskId, ToolExecutionMode,
+    WhenBusy, WhenIdle,
 };
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::ConversationRecord;
+pub use pcode_extension::{
+    AgentPatch, AgentState, CompactionOverride, CompactionSettings, FieldPatch,
+    ResolvedCompactionPolicy,
+};
 use pcode_model::{ModelRef, ModelUsage, UserContentBlock};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use thiserror::Error;
@@ -97,91 +101,6 @@ impl RetrySettings {
         self.base_delay_ms
             .saturating_mul(factor)
             .min(self.max_delay_ms)
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompactionOverride {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reserve_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keep_recent_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub threshold_tokens: Option<usize>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResolvedCompactionPolicy {
-    pub enabled: bool,
-    pub reserve_tokens: usize,
-    pub keep_recent_tokens: usize,
-    pub background_tokens: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub threshold_tokens: Option<usize>,
-}
-
-const fn default_compaction_enabled() -> bool {
-    true
-}
-
-const fn default_reserve_tokens() -> usize {
-    16_384
-}
-
-const fn default_keep_recent_tokens() -> usize {
-    20_000
-}
-
-const fn default_background_tokens() -> usize {
-    0
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompactionSettings {
-    #[serde(default = "default_compaction_enabled")]
-    pub enabled: bool,
-    #[serde(default = "default_reserve_tokens")]
-    pub reserve_tokens: usize,
-    #[serde(default = "default_keep_recent_tokens")]
-    pub keep_recent_tokens: usize,
-    #[serde(default = "default_background_tokens")]
-    pub background_tokens: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub threshold_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub model_overrides: BTreeMap<String, CompactionOverride>,
-}
-
-impl Default for CompactionSettings {
-    fn default() -> Self {
-        Self {
-            enabled: default_compaction_enabled(),
-            reserve_tokens: default_reserve_tokens(),
-            keep_recent_tokens: default_keep_recent_tokens(),
-            background_tokens: default_background_tokens(),
-            threshold_tokens: None,
-            model_overrides: BTreeMap::new(),
-        }
-    }
-}
-
-impl CompactionSettings {
-    #[must_use]
-    pub const fn as_policy(&self) -> ResolvedCompactionPolicy {
-        ResolvedCompactionPolicy {
-            enabled: self.enabled,
-            reserve_tokens: self.reserve_tokens,
-            keep_recent_tokens: self.keep_recent_tokens,
-            background_tokens: self.background_tokens,
-            threshold_tokens: self.threshold_tokens,
-        }
     }
 }
 
@@ -285,112 +204,6 @@ pub struct ConversationAbortResult {
     pub aborted_tasks: Vec<TaskId>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extensions: Option<SelectionFilter>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<SelectionFilter>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_turns: Option<NonZeroU32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_level: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_tools: Option<SelectionFilter>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub added_tools: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction: Option<CompactionSettings>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum FieldPatch<T> {
-    #[default]
-    Unchanged,
-    Set(T),
-    Clear,
-}
-
-impl<T> FieldPatch<T> {
-    #[must_use]
-    pub const fn is_unchanged(&self) -> bool {
-        matches!(self, Self::Unchanged)
-    }
-
-    pub fn apply_clone(&self, target: &mut Option<T>)
-    where
-        T: Clone,
-    {
-        match self {
-            Self::Unchanged => {}
-            Self::Set(value) => *target = Some(value.clone()),
-            Self::Clear => *target = None,
-        }
-    }
-}
-
-impl<T: Serialize> Serialize for FieldPatch<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Unchanged | Self::Clear => serializer.serialize_none(),
-            Self::Set(value) => serializer.serialize_some(value),
-        }
-    }
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for FieldPatch<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Option::<T>::deserialize(deserializer)? {
-            Some(value) => Ok(Self::Set(value)),
-            None => Ok(Self::Clear),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPatch {
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub model: FieldPatch<ModelRef>,
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub extensions: FieldPatch<SelectionFilter>,
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub tools: FieldPatch<SelectionFilter>,
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub instructions: FieldPatch<String>,
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub max_turns: FieldPatch<NonZeroU32>,
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub cwd: FieldPatch<String>,
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub thinking_level: FieldPatch<String>,
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub model_tools: FieldPatch<SelectionFilter>,
-    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
-    pub compaction: FieldPatch<CompactionSettings>,
-}
-
-impl AgentPatch {
-    pub fn apply_to(&self, state: &mut AgentState) {
-        self.model.apply_clone(&mut state.model);
-        self.extensions.apply_clone(&mut state.extensions);
-        self.tools.apply_clone(&mut state.tools);
-        self.instructions.apply_clone(&mut state.instructions);
-        self.max_turns.apply_clone(&mut state.max_turns);
-        self.cwd.apply_clone(&mut state.cwd);
-        self.thinking_level.apply_clone(&mut state.thinking_level);
-        self.model_tools.apply_clone(&mut state.model_tools);
-        self.compaction.apply_clone(&mut state.compaction);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessSettings {
@@ -404,8 +217,6 @@ pub struct HarnessSettings {
     pub compaction: CompactionSettings,
     pub stream_persist_within_ms: u64,
     pub restart_limit: Option<u32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub model_compaction_overrides: BTreeMap<String, CompactionOverride>,
     #[serde(default)]
     pub read_only: bool,
     #[serde(default = "default_retention_ms")]
@@ -457,12 +268,7 @@ impl HarnessSettings {
                 policy.threshold_tokens = conv_policy.threshold_tokens;
             }
         }
-        if let Some(global_override) = self
-            .compaction
-            .model_overrides
-            .get(&model_key)
-            .or_else(|| self.model_compaction_overrides.get(&model_key))
-        {
+        if let Some(global_override) = self.compaction.model_overrides.get(&model_key) {
             apply_compaction_override(&mut policy, *global_override);
             if conv_disabled {
                 policy.enabled = false;
@@ -486,13 +292,12 @@ impl Default for HarnessSettings {
             follow_up_mode: QueueMode::OneAtATime,
             tool_execution_mode: ToolExecutionMode::Parallel,
             after_failed_run: AfterFailedRunPolicy::Keep,
-            default_model: ModelRef::new("default", "model"),
+            default_model: ModelRef::default(),
             default_max_turns: NonZeroU32::MIN.saturating_add(15),
             retry: RetrySettings::default(),
             compaction: CompactionSettings::default(),
             stream_persist_within_ms: 500,
             restart_limit: Some(5),
-            model_compaction_overrides: BTreeMap::new(),
             read_only: false,
             document_retention_ms: default_retention_ms(),
         }
@@ -596,7 +401,7 @@ pub struct ConversationView {
     pub docs: BTreeMap<String, JsonObject>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

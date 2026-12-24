@@ -1,146 +1,20 @@
-use pcode_backend_core::{MonotonicCounter, WatchCancelHandle};
+mod registry;
+
+use pcode_backend_core::WatchCancelHandle;
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{
-    BoxFuture, CancelToken, ConversationId, DocumentAddress, JoinPolicy, NextTaskState,
-    SessionError, SignalKey, SignalMemoEntry, SignalSpec, SignalState, StorageError,
-    TaskEnvelopeData, TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, WakeReason,
-    detect_wait_cycle, has_live_ordinary_owned_work,
+    ActiveTaskGraph, CancelToken, ConversationId, DocumentAddress, JoinPolicy, NextTaskState,
+    SessionError, SignalKey, SignalMemoEntry, SignalSpec, SignalState, TaskEnvelopeData,
+    TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, detect_wait_cycle,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use tokio::sync::Notify;
 
-use crate::{CommitOptions, Persistence, ReadTx, Session, WriteTx};
+use crate::scheduler::drain_completing_ancestors;
+use crate::{CommitOptions, Persistence, ReadTx, Session, TerminalCleanupFn, WriteTx};
 
-pub trait TaskHandler: Send + Sync {
-    fn kind(&self) -> &str;
-
-    fn version(&self) -> u32;
-
-    fn initial_checkpoint(&self, input: &JsonValue) -> Result<JsonValue, SessionError>;
-
-    fn migrate(
-        &self,
-        input: JsonValue,
-        checkpoint: JsonValue,
-        from_version: u32,
-    ) -> Result<(JsonValue, JsonValue), SessionError> {
-        drop((input, checkpoint));
-        Err(SessionError::InvalidTaskState {
-            detail: format!(
-                "task `{}` has no migrator from version {from_version} to {}",
-                self.kind(),
-                self.version()
-            ),
-        })
-    }
-
-    fn run_phase<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        checkpoint: &'a JsonValue,
-        wake: Option<&'a WakeReason>,
-        runtime: &'a TaskRuntime,
-    ) -> BoxFuture<'a, Result<(), SessionError>>;
-
-    fn run_abort<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        checkpoint: &'a JsonValue,
-        runtime: &'a TaskRuntime,
-    ) -> BoxFuture<'a, Result<(), SessionError>>;
-}
-
-#[derive(Default)]
-struct RegistryInner {
-    generation: MonotonicCounter,
-    handlers: BTreeMap<String, (u64, Arc<dyn TaskHandler>)>,
-}
-
-#[derive(Clone, Default)]
-pub struct TaskRegistry {
-    inner: Arc<RwLock<RegistryInner>>,
-    changed: Arc<Notify>,
-}
-
-impl std::fmt::Debug for TaskRegistry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self.inner.read().map_or(0, |g| g.handlers.len());
-        f.debug_struct("TaskRegistry")
-            .field("handler_count", &count)
-            .finish_non_exhaustive()
-    }
-}
-
-impl TaskRegistry {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn register(&self, handler: Arc<dyn TaskHandler>) -> Result<u64, SessionError> {
-        let generation = {
-            let mut guard = self.inner.write().map_err(|err| {
-                SessionError::Storage(StorageError::Backend {
-                    detail: format!("task registry lock poisoned: {err}"),
-                })
-            })?;
-            let generation =
-                guard
-                    .generation
-                    .next_id()
-                    .map_err(|err| SessionError::CounterOverflow {
-                        detail: format!("task registry generation overflow: {err}"),
-                    })?;
-            guard
-                .handlers
-                .insert(handler.kind().to_owned(), (generation, handler));
-            generation
-        };
-        self.changed.notify_waiters();
-        Ok(generation)
-    }
-
-    pub fn unregister(&self, kind: &str) -> Result<u64, SessionError> {
-        let generation = {
-            let mut guard = self.inner.write().map_err(|err| {
-                SessionError::Storage(StorageError::Backend {
-                    detail: format!("task registry lock poisoned: {err}"),
-                })
-            })?;
-            let generation =
-                guard
-                    .generation
-                    .next_id()
-                    .map_err(|err| SessionError::CounterOverflow {
-                        detail: format!("task registry generation overflow: {err}"),
-                    })?;
-            let _removed = guard.handlers.remove(kind);
-            generation
-        };
-        self.changed.notify_waiters();
-        Ok(generation)
-    }
-
-    #[must_use]
-    pub fn resolve(&self, kind: &str) -> Option<(u64, Arc<dyn TaskHandler>)> {
-        let guard = self.inner.read().ok()?;
-        guard
-            .handlers
-            .get(kind)
-            .map(|(def_gen, handler)| (*def_gen, Arc::clone(handler)))
-    }
-
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.inner.read().map_or(0, |g| g.generation.current())
-    }
-
-    pub(crate) fn change_notify(&self) -> Arc<Notify> {
-        Arc::clone(&self.changed)
-    }
-}
+pub use self::registry::{TaskHandler, TaskRegistry};
 
 pub struct TaskRuntime {
     session: Session,
@@ -150,6 +24,7 @@ pub struct TaskRuntime {
     ended: Arc<AtomicBool>,
     cancel_handle: WatchCancelHandle,
     cancel_token: CancelToken,
+    on_terminal_cleanup: Option<TerminalCleanupFn>,
 }
 
 impl std::fmt::Debug for TaskRuntime {
@@ -178,10 +53,10 @@ fn validate_waiting_state(
     let all_convs = w.collect_candidate_conversations()?;
     let by_id: BTreeMap<TaskId, &TaskRecord> = all_tasks.iter().map(|t| (t.id, t)).collect();
     for &target_id in on {
-        let Some(target) = by_id.get(&target_id) else {
-            return Err(SessionError::TaskNotFound { id: target_id });
-        };
-        if policy == JoinPolicy::FailFast && target.owner_task_id != Some(task_id) {
+        if let Some(target) = by_id.get(&target_id)
+            && policy == JoinPolicy::FailFast
+            && target.owner_task_id != Some(task_id)
+        {
             return Err(SessionError::InvalidTaskState {
                 detail: "failFast wait requires owning every target task".to_owned(),
             });
@@ -244,6 +119,7 @@ fn apply_next_task_state(
     abort_mode: bool,
     now_ms: u64,
     next: NextTaskState,
+    on_cleanup: Option<&TerminalCleanupFn>,
 ) -> Result<(), SessionError> {
     let Some(mut record) = w.candidate_task(task_id)? else {
         return Err(SessionError::TaskNotFound { id: task_id });
@@ -251,6 +127,7 @@ fn apply_next_task_state(
     let mut env = TaskEnvelopeData::from_record(&record)?;
     let prev_state = env.state.clone();
     let prev_wake = prev_state.wake().cloned();
+    let mut reached_terminal = false;
 
     match next {
         NextTaskState::Running { checkpoint } => {
@@ -292,20 +169,27 @@ fn apply_next_task_state(
         NextTaskState::Terminal { outcome } => {
             env.memos.clear();
             record.restarts = 0;
-            let all_tasks = w.collect_candidate_tasks()?;
-            let all_convs = w.collect_candidate_conversations()?;
-            if has_live_ordinary_owned_work(task_id, &all_tasks, &all_convs) {
+            let graph = ActiveTaskGraph::from_records(
+                w.collect_candidate_tasks()?,
+                w.collect_candidate_conversations()?,
+            );
+            if graph.has_live_ordinary_owned_work(task_id) {
                 env.state = TaskEnvelopeState::Completing { outcome };
             } else {
                 env.state = TaskEnvelopeState::Terminal { outcome };
                 record.ended_at = Some(now_ms);
                 let _retired = w.retire_task_docs(task_id)?;
+                reached_terminal = true;
             }
         }
     }
 
     env.write_into(&mut record)?;
-    w.upsert_task(record)
+    w.upsert_task(record)?;
+    if reached_terminal {
+        let _drained = drain_completing_ancestors(w, now_ms, on_cleanup)?;
+    }
+    Ok(())
 }
 
 impl TaskRuntime {
@@ -315,6 +199,7 @@ impl TaskRuntime {
         conversation_id: ConversationId,
         abort_mode: bool,
         cancel_handle: WatchCancelHandle,
+        on_terminal_cleanup: Option<TerminalCleanupFn>,
     ) -> Self {
         let cancel_token = cancel_handle.token();
         Self {
@@ -325,6 +210,7 @@ impl TaskRuntime {
             ended: Arc::new(AtomicBool::new(false)),
             cancel_handle,
             cancel_token,
+            on_terminal_cleanup,
         }
     }
 
@@ -379,7 +265,7 @@ impl TaskRuntime {
     where
         P: Send + 'static,
         R: Send + 'static,
-        RF: AsyncFnOnce(&ReadTx<'_>, &TaskRecord) -> Result<P, SessionError>,
+        RF: FnOnce(&ReadTx<'_>, &TaskRecord) -> Result<P, SessionError> + Send + 'static,
         WF: FnOnce(
                 &mut WriteTx<'_>,
                 &TaskRecord,
@@ -393,6 +279,7 @@ impl TaskRuntime {
         let abort_mode = self.abort_mode;
         let ended = Arc::clone(&self.ended);
         let now_ms = self.now_ms();
+        let on_cleanup = self.on_terminal_cleanup.clone();
 
         let effective_opts = CommitOptions {
             persistence: match options.persistence {
@@ -402,11 +289,11 @@ impl TaskRuntime {
         };
 
         self.session
-            .commit(effective_opts, async move |tx| {
+            .commit_with_storage_check(effective_opts, move |tx, storage| {
                 if ended.load(Ordering::SeqCst) {
                     return Err(SessionError::InvocationEnded);
                 }
-                let Some(current) = tx.task(task_id).await? else {
+                let Some(current) = tx.task(task_id)? else {
                     return Err(SessionError::TaskNotFound { id: task_id });
                 };
                 if matches!(
@@ -418,14 +305,46 @@ impl TaskRuntime {
                 if !abort_mode && current.abort_requested {
                     return Err(SessionError::InvocationEnded);
                 }
-                let prepared = read(&tx, &current).await?;
-                tx.write(move |w| {
-                    let (output, next_opt) = write(w, &current, prepared)?;
-                    if let Some(next_state) = next_opt {
-                        apply_next_task_state(w, task_id, abort_mode, now_ms, next_state)?;
+                let prepared = read(&tx, &current)?;
+                let mut writer = tx.into_write_tx();
+                let (output, next_opt) = write(&mut writer, &current, prepared)?;
+                if let Some(next_state) = next_opt {
+                    if let NextTaskState::Waiting { ref on, policy, .. } = next_state {
+                        for &target_id in on {
+                            if writer.candidate_task(target_id)?.is_none() {
+                                let Some(cold) = storage.get_task(target_id)? else {
+                                    return Err(SessionError::TaskNotFound { id: target_id });
+                                };
+                                if policy == JoinPolicy::FailFast
+                                    && cold.owner_task_id != Some(task_id)
+                                {
+                                    return Err(SessionError::InvalidTaskState {
+                                        detail: "failFast wait requires owning every target task"
+                                            .to_owned(),
+                                    });
+                                }
+                                if policy == JoinPolicy::FailFast
+                                    && cold.status == TaskStatus::Terminal
+                                    && TaskEnvelopeData::from_record(&cold)
+                                        .ok()
+                                        .and_then(|e| e.state.outcome().cloned())
+                                        .is_some_and(|o| !o.is_completed())
+                                {
+                                    writer.record_failed_terminal_wait_target(target_id);
+                                }
+                            }
+                        }
                     }
-                    Ok(output)
-                })
+                    apply_next_task_state(
+                        &mut writer,
+                        task_id,
+                        abort_mode,
+                        now_ms,
+                        next_state,
+                        on_cleanup.as_ref(),
+                    )?;
+                }
+                Ok(writer.finish(output))
             })
             .await
     }
@@ -438,7 +357,7 @@ impl TaskRuntime {
     {
         self.commit_with_read(
             options,
-            async move |_tx, _cur| Ok(()),
+            |_tx, _cur| Ok(()),
             move |w, cur, ()| {
                 let next = change(w, cur)?;
                 Ok(((), next))
@@ -468,11 +387,11 @@ impl TaskRuntime {
         let key = name.to_owned();
 
         self.session
-            .commit(CommitOptions::default(), async move |tx| {
+            .commit(CommitOptions::default(), move |tx| {
                 if ended.load(Ordering::SeqCst) {
                     return Err(SessionError::InvocationEnded);
                 }
-                let Some(mut record) = tx.task(task_id).await? else {
+                let Some(mut record) = tx.task(task_id)? else {
                     return Err(SessionError::TaskNotFound { id: task_id });
                 };
                 if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal)
@@ -570,8 +489,8 @@ impl TaskRuntime {
 
     pub async fn owned_tasks(&self) -> Result<Vec<TaskRecord>, SessionError> {
         self.ensure_live()?;
-        let all = self.session.scan_all_tasks().await?;
-        Ok(all
+        let active = self.session.scan_active_tasks().await?;
+        Ok(active
             .into_iter()
             .filter(|t| t.owner_task_id == Some(self.task_id) && t.status != TaskStatus::Terminal)
             .collect())
@@ -588,6 +507,5 @@ impl TaskRuntime {
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<TaskRegistry>();
     assert_send_sync::<TaskRuntime>();
 };

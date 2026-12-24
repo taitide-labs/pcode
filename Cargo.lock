@@ -2494,11 +2494,17 @@ name = "pcode-benches"
 version = "0.1.0"
 dependencies = [
  "divan",
+ "pcode-backend-core",
  "pcode-delta",
  "pcode-durable-core",
+ "pcode-durable-engine",
  "pcode-durable-sqlite",
+ "pcode-harness-adapters",
  "pcode-harness-domain",
+ "pcode-harness-public",
+ "pcode-model",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2539,6 +2545,7 @@ dependencies = [
 name = "pcode-durable-engine"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "pcode-backend-core",
  "pcode-delta",
  "pcode-durable-core",

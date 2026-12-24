@@ -1,0 +1,13 @@
+id: contracts-no-non-doc-comments
+language: rust
+severity: error
+message: "契约包仅允许编写公共接口 Rustdoc 文档注释（/// 与 //!），禁止编写实现行注释（//）或块注释（/* */）"
+files:
+  - "contracts/**/*.rs"
+rule:
+  any:
+    - kind: block_comment
+    - all:
+        - kind: line_comment
+        - not:
+            regex: "^//([/!][^/]|[/!]$)"

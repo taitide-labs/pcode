@@ -2,7 +2,7 @@ use pcode_contracts_core::{
     BoxFuture, ConversationId, DocumentAddress, EntryId, EntryPageQuery, EntryRecord, Page,
     SignalSpec, SignalState, TaskId,
 };
-use pcode_delta::{Change, JsonObject, JsonValue, Path, Segment};
+use pcode_delta::{Change, JsonObject, JsonValue, Op, apply};
 use pcode_durable_engine::{
     CommitOptions, JoinPolicy, NextTaskState, Persistence, Session, SessionError, TaskEnvelopeData,
     TaskOwnership, TaskRecord, TaskRuntime, TaskStatus,
@@ -10,19 +10,18 @@ use pcode_durable_engine::{
 use pcode_extension::{AgentSnapshot, ExtensionError, HookContext};
 use pcode_harness_domain::{
     AssistantStopReason, DOC_AGENT, DOC_LIVE, DOC_PROVIDER, GenerationCheckpoint,
-    LiveGenerationMessage, LiveState, ModelMessage, PrepareTrigger, ProviderState, derive_context,
-    live_doc_spec,
+    LiveGenerationMessage, LiveState, ModelMessage, PrepareTrigger, ProviderState,
+    apply_stream_event_with_ops, live_doc_spec, set_generation_message_with_ops,
 };
 use pcode_harness_public::{AgentState, CompactionReason, RunFailureReason};
 use pcode_model::{ModelRouter, ModelUsage};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::commands::spawn_compaction_in_tx;
 use crate::shared::doc_ops::{
-    conv_doc_addr, load_visible_entries, mutate_doc_in_tx, read_doc_typed,
-    scan_visible_entries_page,
+    conv_doc_addr, mutate_doc_in_tx, read_doc_typed, scan_visible_entries_page,
 };
 use crate::shared::model_types::{
     DeferredPollOutcome, ModelCallOptions, ModelInfo, ModelProviderError, ModelRef, ModelRequest,
@@ -110,8 +109,8 @@ impl HookContext for OwnedGenerationHookContext {
         let tid = self.task_id;
         Box::pin(async move {
             self.session
-                .commit(CommitOptions::default(), async move |tx| {
-                    let Some(mut record) = tx.task(tid).await? else {
+                .commit(CommitOptions::default(), move |tx| {
+                    let Some(mut record) = tx.task(tid)? else {
                         return Err(SessionError::TaskNotFound { id: tid });
                     };
                     if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal)
@@ -189,86 +188,91 @@ impl HookContext for OwnedGenerationHookContext {
     }
 }
 
-fn try_append_live_delta(
-    change: &mut Change<'_>,
-    block_type: &str,
-    field_key: &str,
-    delta: &str,
-) -> Result<bool, SessionError> {
-    let last_idx = change
-        .state()
-        .get("generationMessage")
-        .and_then(|gm| gm.get("blocks"))
-        .and_then(JsonValue::as_array)
-        .and_then(|blocks| {
-            let idx = blocks.len().checked_sub(1)?;
-            let last = blocks.get(idx)?;
-            let matches_type = last.get("type").and_then(JsonValue::as_str) == Some(block_type);
-            let has_str = last.get(field_key).and_then(JsonValue::as_str).is_some();
-            (matches_type && has_str).then_some(idx)
-        });
-    let Some(idx) = last_idx else {
-        return Ok(false);
-    };
-    let path = Path::from_segments(vec![
-        Segment::key("generationMessage")?,
-        Segment::key("blocks")?,
-        Segment::index(idx),
-        Segment::key(field_key)?,
-    ])
-    .into_non_empty()?;
-    change.append_text(&path, delta)?;
-    Ok(true)
+fn new_live_generation_message(
+    model: &ModelRef,
+    thinking_level: Option<&str>,
+) -> LiveGenerationMessage {
+    LiveGenerationMessage {
+        api: String::new(),
+        provider: model.provider().to_owned(),
+        model: model.model_id().to_owned(),
+        blocks: Vec::new(),
+        thinking_level: thinking_level.map(str::to_owned),
+        usage: ModelUsage::default(),
+        pending_tool_args: BTreeMap::default(),
+    }
+}
+
+fn apply_ops_to_change(change: &mut Change<'_>, ops: &[Op]) -> Result<(), SessionError> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let all_appends = ops.iter().all(|op| matches!(op, Op::AppendString { .. }));
+    if all_appends {
+        for op in ops {
+            if let Op::AppendString { path, text } = op {
+                change.append_text(path, text)?;
+            }
+        }
+        return Ok(());
+    }
+    let next_val = apply(Some(change.state().clone()), ops)?;
+    *change.state_mut() = next_val;
+    Ok(())
 }
 
 fn apply_stream_event_to_change(
     change: &mut Change<'_>,
+    local_live: &Mutex<Option<LiveState>>,
     event: &ModelStreamEvent,
     model: &ModelRef,
     thinking_level: Option<&str>,
 ) -> Result<(), SessionError> {
-    match event {
-        ModelStreamEvent::TextDelta { delta } => {
-            if delta.is_empty() {
-                return Ok(());
-            }
-            if try_append_live_delta(change, "text", "text", delta)? {
-                return Ok(());
-            }
-        }
-        ModelStreamEvent::ThinkingDelta { delta } => {
-            if delta.is_empty() {
-                return Ok(());
-            }
-            if try_append_live_delta(change, "thinking", "thinking", delta)? {
-                return Ok(());
-            }
-        }
-        ModelStreamEvent::ThinkingSignature { .. }
-        | ModelStreamEvent::ToolCallStart { .. }
-        | ModelStreamEvent::ToolCallDelta { .. }
-        | _ => {}
-    }
-
-    let mut msg = change
+    let has_live_msg = change
         .state()
         .get("generationMessage")
-        .and_then(|val| serde_json::from_value::<LiveGenerationMessage>(val.clone()).ok())
-        .unwrap_or_else(|| LiveGenerationMessage {
-            api: String::new(),
-            provider: model.provider.clone(),
-            model: model.model_id.clone(),
-            blocks: Vec::new(),
-            thinking_level: thinking_level.map(str::to_owned),
-            usage: ModelUsage::default(),
-            pending_tool_args: BTreeMap::default(),
-        });
+        .is_some_and(JsonValue::is_object);
+
+    if let Ok(mut guard) = local_live.lock() {
+        if has_live_msg
+            && let Some(ref mut cached_live) = *guard
+            && let Some(ops) = apply_stream_event_with_ops(cached_live, event)
+            && apply_ops_to_change(change, &ops).is_ok()
+        {
+            return Ok(());
+        }
+
+        let mut live = LiveState::default();
+        let mut msg = if has_live_msg {
+            change
+                .state()
+                .get("generationMessage")
+                .and_then(|val| serde_json::from_value::<LiveGenerationMessage>(val.clone()).ok())
+                .unwrap_or_else(|| new_live_generation_message(model, thinking_level))
+        } else {
+            new_live_generation_message(model, thinking_level)
+        };
+        msg.apply_stream_event(event);
+        if let Some(ops) = set_generation_message_with_ops(&mut live, Some(msg)) {
+            apply_ops_to_change(change, &ops)?;
+        }
+        *guard = Some(live);
+        return Ok(());
+    }
+
+    let mut live = LiveState::default();
+    let mut msg = if has_live_msg {
+        change
+            .state()
+            .get("generationMessage")
+            .and_then(|val| serde_json::from_value::<LiveGenerationMessage>(val.clone()).ok())
+            .unwrap_or_else(|| new_live_generation_message(model, thinking_level))
+    } else {
+        new_live_generation_message(model, thinking_level)
+    };
     msg.apply_stream_event(event);
-    let encoded = serde_json::to_value(&msg).map_err(|err| SessionError::InvalidTaskState {
-        detail: err.to_string(),
-    })?;
-    if let Some(root) = change.state_mut().as_object_mut() {
-        root.insert("generationMessage".to_owned(), encoded);
+    if let Some(ops) = set_generation_message_with_ops(&mut live, Some(msg)) {
+        apply_ops_to_change(change, &ops)?;
     }
     Ok(())
 }
@@ -282,26 +286,29 @@ fn build_stream_sink(
 ) -> ModelStreamSink {
     let live_addr = conv_doc_addr(cid, DOC_LIVE);
     let spec = live_doc_spec();
+    let local_live: Arc<Mutex<Option<LiveState>>> = Arc::new(Mutex::new(None));
     Arc::new(move |event: ModelStreamEvent| {
         let session = session.clone();
         let model = model.clone();
         let thinking = thinking_level.clone();
         let addr = live_addr.clone();
         let spec = spec.clone();
+        let local_live = Arc::clone(&local_live);
         Box::pin(async move {
             let _ignored = session
                 .commit(
                     CommitOptions {
                         persistence: Persistence::Deferred { within_ms },
                     },
-                    async move |tx| {
+                    move |tx| {
+                        let Some(doc_id) = tx.find_doc(&addr)?.map(|d| d.record.id) else {
+                            return Ok(tx.read_only(()));
+                        };
                         tx.write(move |w| {
-                            let Some(doc_id) = w.find_doc_id(&addr)? else {
-                                return Ok(());
-                            };
                             w.change_doc(doc_id, &spec, move |change| {
                                 apply_stream_event_to_change(
                                     change,
+                                    &local_live,
                                     &event,
                                     &model,
                                     thinking.as_deref(),
@@ -625,8 +632,7 @@ impl GenerationTaskHandler {
         let provider_state: ProviderState =
             read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
         let resolved = self.extensions.resolve_agent(&agent);
-        let visible = load_visible_entries(&self.session, cid, cutoff).await?;
-        let derived = derive_context(&visible);
+        let derived = self.context_cache.derived_at(cid, cutoff).await?;
 
         if !context_has_pending_prompt(&derived.messages) {
             return self

@@ -1,0 +1,47 @@
+schema_version: 1
+target: pcode-harness
+description: Harness 编排内核四层正交验收矩阵
+
+cases:
+  - id: HARNESS-L1-STREAM-ZERO-SQL-READS
+    layer: L1
+    summary: 流式响应与热缓存回合期间底层存储读取次数满足零读放大预算
+  - id: HARNESS-L1-COMPLEXITY-O1-SLOPE
+    layer: L1
+    summary: 历史深度 5000 与 100 的上下文准备读取操作比值维持常数级上界
+  - id: HARNESS-L1-TYPED-DELTA-ROUNDTRIP
+    layer: L1
+    summary: 内置文档强类型增量修改器严格满足删除前置与 Delta 往返等价律
+  - id: HARNESS-L2-TOOL-PREFIX-ORDER-PRESERVED
+    layer: L2
+    summary: 动态解锁字典序靠前延迟工具时既有模型工具声明前缀切片逐项不变
+  - id: HARNESS-L2-DEFERRED-CATALOG-HOT-RELOAD-PREFIX
+    layer: L2
+    summary: 动态注册新扩展追加字典序靠前延迟工具时 AgentSnapshot.deferred_tools 与提示词段保持注册顺序前缀不变
+  - id: HARNESS-L2-INBOX-ADMISSION-STATERIGHT
+    layer: L2
+    summary: Stateright 绑定生产准入纯函数验证多提交幂等、冲突与忙闲边界不变量
+  - id: HARNESS-L2-AGENT-PATCH-TYPED-CONTRACT
+    layer: L2
+    summary: 强类型 AgentPatch 跨扩展提交批与子会话继承且拒绝单独序列化 Unchanged
+  - id: HARNESS-L3-PREPARE-PROMPT-DIFF-THRESHOLD
+    layer: L3
+    summary: 阈值压缩计入待写系统提示增量且 sys.system 不重复填充 content 与 data
+  - id: HARNESS-L3-COMPACTION-LOCKED-MODEL-SUMMARY
+    layer: L3
+    summary: 压缩检查点锁定 Select 阶段模型与思考等级并以 summary 标签输出摘要
+  - id: HARNESS-L3-CONTEXT-CACHE-DIFFERENTIAL
+    layer: L3
+    summary: ContextWindowCache 增量派生输出与全量无状态 derive_context 字节级一致
+  - id: HARNESS-L4-ON-RUN-END-ALL-TERMINALS
+    layer: L4
+    summary: 异步 on_run_end 覆盖 Answered、Unanswered、Faulted 与 Orphaned 且错误路由至 Reporter
+  - id: HARNESS-L4-SCHEDULER-CLEANUP-AFTER-FAILED-RUN
+    layer: L4
+    summary: 调度器 Faulted/Orphaned 清理执行 after_failed_run 策略防止排队输入悬空
+  - id: HARNESS-L4-REGISTER-EXT-WAKES-PARKED-TOOL
+    layer: L4
+    summary: 动态 register_extension 唤醒挂起在 before_tool 门禁的工具任务
+  - id: HARNESS-L4-SEEDED-DST-UNIFIED-FAULT
+    layer: L4
+    summary: 基于统一调度核与严格 Reporter 预言机的多轮随机 Seeded DST 全不变量通过

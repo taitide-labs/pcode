@@ -1,5 +1,6 @@
 pub mod composition;
 pub mod fakes;
+mod run_end;
 pub mod upstreams;
 
 pub use composition::{

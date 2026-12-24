@@ -355,7 +355,7 @@ async fn subagent_reads_real_child_reply_and_runs_multi_turn_follow_up() {
         .register_extension(Arc::new(SubagentExtension))
         .expect("register subagent extension");
 
-    let inherited_model = ModelRef::new("default", "inherited-model");
+    let inherited_model = ModelRef::try_new("default", "inherited-model").expect("valid ref");
     let cid = harness
         .create_conversation(
             ConversationOwnership::Ownerless,
@@ -1287,7 +1287,7 @@ async fn dynamic_second_provider_in_model_router_receives_mutated_wire_payload()
         .expect("register primary provider");
 
     let settings = HarnessSettings {
-        default_model: ModelRef::new("primary", "primary-v1"),
+        default_model: ModelRef::try_new("primary", "primary-v1").expect("valid ref"),
         ..HarnessSettings::default()
     };
     let harness = Harness::open(storage, clock, router, settings).expect("open harness");
@@ -1324,7 +1324,9 @@ async fn dynamic_second_provider_in_model_router_receives_mutated_wire_payload()
         .configure_agent(
             cid,
             AgentPatch {
-                model: FieldPatch::Set(ModelRef::new("secondary", "secondary-v2")),
+                model: FieldPatch::Set(
+                    ModelRef::try_new("secondary", "secondary-v2").expect("valid ref"),
+                ),
                 ..AgentPatch::default()
             },
         )
@@ -1379,6 +1381,218 @@ async fn dynamic_second_provider_in_model_router_receives_mutated_wire_payload()
         payload_hook.observed_models().len(),
         2,
         "ProviderPayloadHookExtension must observe both primary and secondary ModelInfo"
+    );
+
+    harness.close().await.expect("close harness");
+}
+
+fn bind_matrix_case(id: &str) {
+    assert_ne!(id, "", "matrix case ID must be non-empty");
+}
+
+struct TypedAgentPatchTool;
+
+impl pcode_extension::ToolHandler for TypedAgentPatchTool {
+    fn descriptor(&self) -> pcode_extension::ToolDescriptor {
+        pcode_extension::ToolDescriptor {
+            name: "spawn_patched_child".to_owned(),
+            description: "creates owned child conversation with typed AgentPatch".to_owned(),
+            replay_policy: pcode_extension::ReplayPolicy::Safe,
+            ..pcode_extension::ToolDescriptor::default()
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _arguments: &'a pcode_delta::JsonObject,
+        ctx: &'a dyn pcode_extension::ToolExecutionContext,
+    ) -> pcode_extension::BoxFuture<
+        'a,
+        Result<pcode_extension::ToolExecutionOutput, pcode_extension::ExtensionError>,
+    > {
+        Box::pin(async move {
+            let mut batch = pcode_extension::ExtensionCommitBatch::new();
+            let create_patch = AgentPatch {
+                cwd: FieldPatch::Set("/child/init".to_owned()),
+                thinking_level: FieldPatch::Set("high".to_owned()),
+                model_tools: FieldPatch::Set(pcode_harness_public::SelectionFilter::Patch {
+                    add: vec!["extra_tool".to_owned()],
+                    remove: Vec::new(),
+                }),
+                ..AgentPatch::default()
+            };
+            let local_child = batch.create_owned_conversation(Some(create_patch), None);
+            batch.append_custom_entry(
+                local_child,
+                pcode_durable_core::EntryDraft {
+                    kind: "ext.note".to_owned(),
+                    model: None,
+                    data: Some(json!({ "created": true })),
+                    head: None,
+                    edits: Vec::new(),
+                    by_task_id: None,
+                },
+            );
+            let receipt = ctx.commit_batch(batch).await?;
+            let child_cid = *receipt
+                .created_conversations
+                .first()
+                .ok_or_else(|| pcode_extension::ExtensionError::execution("missing child cid"))?;
+            ctx.configure_agent(
+                child_cid,
+                AgentPatch {
+                    instructions: FieldPatch::Clear,
+                    cwd: FieldPatch::Set("/child/updated".to_owned()),
+                    ..AgentPatch::default()
+                },
+            )
+            .await?;
+            Ok(pcode_extension::ToolExecutionOutput::text(format!(
+                "{}",
+                child_cid.get()
+            )))
+        })
+    }
+}
+
+struct TypedAgentPatchExt;
+
+impl pcode_extension::ExtensionBundle for TypedAgentPatchExt {
+    fn metadata(&self) -> pcode_extension::ExtensionMetadata {
+        pcode_extension::ExtensionMetadata {
+            name: "ext.typed-agent-patch".to_owned(),
+            version: 1,
+        }
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn pcode_extension::ToolHandler>> {
+        vec![Arc::new(TypedAgentPatchTool)]
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end typed AgentPatch contract verification across serialization, batch creation, and configure_agent"
+)]
+async fn typed_agent_patch_rejects_standalone_unchanged_and_merges_across_batch_and_configure() {
+    bind_matrix_case("HARNESS-L2-AGENT-PATCH-TYPED-CONTRACT");
+    assert!(
+        serde_json::to_string(&FieldPatch::<String>::Unchanged).is_err(),
+        "FieldPatch::Unchanged must fail standalone serialization"
+    );
+
+    let patch = AgentPatch {
+        cwd: FieldPatch::Set("/ws".to_owned()),
+        instructions: FieldPatch::Clear,
+        ..AgentPatch::default()
+    };
+    let wire = serde_json::to_value(&patch).expect("serialize AgentPatch");
+    assert_eq!(wire.get("cwd"), Some(&json!("/ws")));
+    assert_eq!(wire.get("instructions"), Some(&JsonValue::Null));
+    assert!(
+        wire.get("model").is_none(),
+        "AgentPatch must omit Unchanged fields"
+    );
+    let roundtrip: AgentPatch = serde_json::from_value(wire).expect("deserialize AgentPatch");
+    assert_eq!(roundtrip, patch);
+
+    let storage: Arc<dyn Storage> =
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let clock: Arc<dyn Clock> = Arc::new(SimClock::new(9_000));
+    let provider = Arc::new(FakeModelProvider::new());
+    let harness = Harness::open(
+        storage,
+        clock,
+        Arc::<FakeModelProvider>::clone(&provider),
+        HarnessSettings::default(),
+    )
+    .expect("open harness");
+    harness
+        .register_extension(Arc::new(TypedAgentPatchExt))
+        .expect("register typed agent patch ext");
+
+    let parent_model = ModelRef::try_new("default", "parent-typed").expect("valid ref");
+    let parent_cid = harness
+        .create_conversation(
+            ConversationOwnership::Ownerless,
+            Some(AgentPatch {
+                model: FieldPatch::Set(parent_model.clone()),
+                instructions: FieldPatch::Set("inherited instructions".to_owned()),
+                max_turns: FieldPatch::Set(std::num::NonZeroU32::new(9).expect("non-zero")),
+                ..AgentPatch::default()
+            }),
+        )
+        .await
+        .expect("create parent");
+
+    provider.push_response(Ok(tool_turn("c-patch", "spawn_patched_child", &json!({}))));
+    provider.push_response(Ok(text_turn("child configured")));
+
+    let sub = harness
+        .submit(parent_cid, prompt_draft("spawn child"))
+        .await
+        .expect("submit");
+    let done = tokio::time::timeout(
+        Duration::from_secs(5),
+        harness.wait_submission(sub.submission_id),
+    )
+    .await
+    .expect("wait timeout")
+    .expect("wait submission");
+    assert_eq!(done.status, SubmissionStatus::Done);
+
+    let entries = scan_all_entries(&harness, parent_cid).await;
+    let (tool_res, _) = find_tool_result_message(&entries, "c-patch");
+    let child_raw: u64 = tool_res
+        .text_content()
+        .parse()
+        .expect("tool returns child conversation id");
+    let child_cid = ConversationId::new(child_raw).expect("valid child cid");
+
+    let doc = harness
+        .session()
+        .snapshot_doc(&DocumentAddress {
+            kind: "sys.agent".to_owned(),
+            scope: DocumentScopeKey::Conversation(child_cid),
+            key: None,
+        })
+        .await
+        .expect("snapshot child sys.agent")
+        .expect("child sys.agent exists");
+    let child_agent: pcode_harness_public::AgentState =
+        serde_json::from_value(JsonValue::Object((*doc).clone())).expect("decode child AgentState");
+    assert_eq!(
+        child_agent.model,
+        Some(parent_model),
+        "untouched model must be inherited from parent"
+    );
+    assert_eq!(
+        child_agent.max_turns,
+        std::num::NonZeroU32::new(9),
+        "untouched max_turns must be inherited from parent"
+    );
+    assert_eq!(
+        child_agent.instructions, None,
+        "FieldPatch::Clear must clear inherited instructions"
+    );
+    assert_eq!(
+        child_agent.cwd.as_deref(),
+        Some("/child/updated"),
+        "configure_agent must override batch cwd"
+    );
+    assert_eq!(
+        child_agent.thinking_level.as_deref(),
+        Some("high"),
+        "batch create_owned_conversation patch thinking_level must persist"
+    );
+    assert_eq!(
+        child_agent.model_tools,
+        Some(pcode_harness_public::SelectionFilter::Patch {
+            add: vec!["extra_tool".to_owned()],
+            remove: Vec::new(),
+        }),
+        "batch model_tools SelectionFilter::Patch must persist"
     );
 
     harness.close().await.expect("close harness");

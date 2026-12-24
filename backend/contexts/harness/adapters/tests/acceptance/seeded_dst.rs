@@ -290,10 +290,10 @@ async fn apply_dst_step(ctx: &mut DstStepCtx<'_>, cid: ConversationId, seed: u64
                 .configure_agent(
                     cid,
                     AgentPatch {
-                        model: FieldPatch::Set(ModelRef::new(
-                            "default",
-                            format!("model-{}", step % 3),
-                        )),
+                        model: FieldPatch::Set(
+                            ModelRef::try_new("default", format!("model-{}", step % 3))
+                                .expect("valid ref"),
+                        ),
                         ..AgentPatch::default()
                     },
                 )

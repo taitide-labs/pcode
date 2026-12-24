@@ -7,6 +7,7 @@ mod lifecycle_contracts;
 mod regressions;
 mod seeded_dst;
 mod snapshots;
+mod spec_matrix;
 mod submissions_inbox;
 mod support;
 mod tool_contracts;

@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+arc-swap = "1.9.5"
 pcode-backend-core.workspace = true
 pcode-delta.workspace = true
 pcode-durable-core.workspace = true

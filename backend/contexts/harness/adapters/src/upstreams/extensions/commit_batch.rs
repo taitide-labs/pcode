@@ -317,12 +317,6 @@ fn validate_single_op(
             agent_patch,
             initial_submit,
         } => {
-            let parsed_patch = agent_patch
-                .map(|obj| serde_json::from_value::<AgentPatch>(JsonValue::Object(obj)))
-                .transpose()
-                .map_err(|err| {
-                    ExtensionError::invalid_input(format!("invalid agent patch: {err}"))
-                })?;
             let local_target = BatchConversationTarget::Created(LocalConvRef(*created_count));
             let parsed_submit = initial_submit.map(convert_submit_draft).transpose()?;
             if let Some(ref submit_draft) = parsed_submit {
@@ -331,7 +325,7 @@ fn validate_single_op(
             *created_count = created_count.saturating_add(1);
             Ok(ValidatedOp::CreateOwnedConversation(Box::new(
                 CreateOwnedConvOp {
-                    agent_patch: parsed_patch,
+                    agent_patch: agent_patch.map(|boxed| *boxed),
                     initial_submit: parsed_submit,
                 },
             )))
@@ -690,17 +684,16 @@ pub(super) async fn execute_commit_batch(
     runtime
         .commit_with_read(
             CommitOptions::default(),
-            async move |read_tx, _cur| {
+            move |read_tx, _cur| {
                 for addr in &plan.doc_addrs {
-                    let _prefetched = read_tx.find_doc(addr).await?;
+                    let _prefetched = read_tx.find_doc(addr)?;
                 }
                 for tid in &plan.signal_tasks {
-                    let _prefetched = read_tx.task(*tid).await?;
+                    let _prefetched = read_tx.task(*tid)?;
                 }
                 let mut prepared = BTreeMap::new();
                 for (idx, cid, draft) in plan.existing_admits {
                     let p = prepare_admit(read_tx, &settings_read, cid, draft)
-                        .await
                         .map_err(map_harness_err_to_session)?;
                     prepared.insert(idx, p);
                 }

@@ -29,6 +29,7 @@ pub struct TaskQuery {
     pub conversation_id: Option<ConversationId>,
     pub kind: Option<String>,
     pub status: Option<TaskStatus>,
+    pub exclude_terminal: bool,
     pub abort_requested: Option<bool>,
     pub background: Option<bool>,
     pub order: ScanOrder,
@@ -75,6 +76,10 @@ pub enum StorageWrite {
     DocumentChange {
         id: DocumentId,
         content: DocumentContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev_idx: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prune_prior_revisions: bool,
     },
     DocumentRetire {
         id: DocumentId,
@@ -131,6 +136,34 @@ pub trait Storage: Send + Sync {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<EntryRecord>, StorageError>;
+
+    fn latest_active_head(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<EntryId>, StorageError> {
+        let mut cursor = None;
+        loop {
+            let page = self.scan_entries(
+                &EntryQuery {
+                    conversation_id,
+                    min_entry_id: None,
+                    max_entry_id: None,
+                    order: ScanOrder::Descending,
+                },
+                128,
+                cursor,
+            )?;
+            for entry in &page.items {
+                if let Some(head) = entry.head {
+                    return Ok(Some(head));
+                }
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(None),
+            }
+        }
+    }
 
     fn get_task(&self, id: TaskId) -> Result<Option<TaskRecord>, StorageError>;
 

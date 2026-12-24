@@ -189,7 +189,7 @@ async fn group_commit_refused_publishes_stored_prefix_and_poisons_session() {
         .expect("subscribe close");
 
     let first = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await;
@@ -203,7 +203,7 @@ async fn group_commit_refused_publishes_stored_prefix_and_poisons_session() {
     assert!(matches!(end, Err(WatchEnd::Failed { .. })));
 
     let subsequent = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await;
@@ -220,7 +220,7 @@ async fn storage_fatal_error_publishes_already_received_prefix_before_poisoning_
     let mut observer = session.observe_commits().expect("observe commits");
 
     let res = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await;
@@ -243,7 +243,7 @@ async fn storage_missing_stored_receipt_poisons_session() {
     let session =
         Session::open(storage, opts(Arc::new(SimClock::new(1_000)))).expect("open session");
     let res = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
         })
         .await;

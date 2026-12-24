@@ -59,17 +59,17 @@ impl ModelRouter {
     }
 
     pub fn resolve(&self, model: &ModelRef) -> Result<Arc<dyn ModelProvider>, ModelProviderError> {
-        self.provider(&model.provider)?
+        self.provider(model.provider())?
             .ok_or_else(|| ModelProviderError::ProviderNotFound {
-                provider: model.provider.clone(),
+                provider: model.provider().to_owned(),
             })
     }
 
     pub fn model_info(&self, model: &ModelRef) -> Result<Option<ModelInfo>, ModelProviderError> {
-        let Some(provider) = self.provider(&model.provider)? else {
+        let Some(provider) = self.provider(model.provider())? else {
             return Ok(None);
         };
-        Ok(provider.model_info(&model.model_id))
+        Ok(provider.model_info(model.model_id()))
     }
 
     pub fn registered_providers(&self) -> Result<Vec<String>, ModelProviderError> {
@@ -106,7 +106,7 @@ impl ModelRouter {
         handle: &DeferredHandle,
         options: &ModelCallOptions,
     ) -> Result<DeferredPollOutcome, ModelProviderError> {
-        let model = ModelRef::new(handle.provider.clone(), handle.model_id.clone());
+        let model = ModelRef::try_new(handle.provider.clone(), handle.model_id.clone())?;
         let provider = self.resolve(&model)?;
         provider.fetch_deferred(handle, options).await
     }
@@ -116,7 +116,7 @@ impl ModelRouter {
         handle: &DeferredHandle,
         options: &ModelCallOptions,
     ) -> Result<(), ModelProviderError> {
-        let model = ModelRef::new(handle.provider.clone(), handle.model_id.clone());
+        let model = ModelRef::try_new(handle.provider.clone(), handle.model_id.clone())?;
         let provider = self.resolve(&model)?;
         provider.cancel_deferred(handle, options).await
     }

@@ -178,7 +178,7 @@ async fn abandon_on_restart_waits_for_first_schedule_pass_and_exempts_parked_too
     .expect("open session");
 
     let (exempt_child, normal_ephemeral) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 let parked_cp = ToolCheckpoint::Parked {
@@ -293,7 +293,7 @@ async fn abort_task_resets_restart_count_so_abort_handler_can_clean_up() {
     .expect("open session");
 
     let tid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let cid = w.create_conversation(ConversationOwnership::Ownerless)?;
                 w.create_task(
@@ -314,8 +314,8 @@ async fn abort_task_resets_restart_count_so_abort_handler_can_clean_up() {
         .expect("seed task");
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
-            let mut rec = tx.task(tid).await?.expect("task exists");
+        .commit(CommitOptions::default(), move |tx| {
+            let mut rec = tx.task(tid)?.expect("task exists");
             rec.restarts = 4;
             tx.write(move |w| w.upsert_task(rec))
         })
@@ -360,7 +360,7 @@ async fn cleanup_scheduler_terminal_converts_partial_stream_and_accounts_usage()
 
     let gen_id = TaskId::new(999).expect("task id");
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 mutate_doc_in_tx::<LiveState, _, _>(w, cid, &live_doc_spec(), |live| {
                     live.run = Some(RunState::new_active(gen_id, Vec::new(), None));
@@ -408,7 +408,7 @@ async fn cleanup_scheduler_terminal_converts_partial_stream_and_accounts_usage()
     };
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| cleanup_scheduler_terminal(w, &faulted_task, &outcome))
         })
         .await

@@ -132,7 +132,7 @@ impl ToolExecutionContext for DummyToolCtx {
 
     fn create_owned_conversation(
         &self,
-        _agent_patch: Option<JsonObject>,
+        _agent_patch: Option<AgentPatch>,
     ) -> BoxFuture<'_, Result<ConversationId, ExtensionError>> {
         Box::pin(async { Err(ExtensionError::unsupported("stub")) })
     }
@@ -261,8 +261,8 @@ impl GenerationModelPort for ScriptedModel {
     fn model_info(&self, model: &ModelRef) -> Option<ModelInfo> {
         Some(ModelInfo {
             api: "test".to_owned(),
-            provider: model.provider.clone(),
-            model_id: model.model_id.clone(),
+            provider: model.provider().to_owned(),
+            model_id: model.model_id().to_owned(),
             context_window: 100_000,
             max_output_tokens: 4_096,
             supports_reasoning: true,
@@ -457,10 +457,15 @@ impl ExtensionHooks for LifecycleRecorderHook {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn on_run_end(&self, end: &RunEnd, _ctx: &dyn RunEndContext) {
+    fn on_run_end<'a>(
+        &'a self,
+        end: &'a RunEnd,
+        _ctx: &'a dyn RunEndContext,
+    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         if let Ok(mut guard) = self.run_ends.lock() {
             guard.push(end.clone());
         }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -898,7 +903,7 @@ async fn builtin_restart_limit_preserves_answered_finish_phase() {
         .expect("create conv");
 
     let (gen_id, answer_eid) = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 let ans = ModelMessage::assistant(AssistantMessage {
                     provider: "default".to_owned(),
@@ -1013,7 +1018,7 @@ async fn create_conversation_patch_inheritance_and_cascading_abort() {
     .expect("create parent");
 
     let owner_tid = session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 w.create_task(
                     "ext.parent_worker",
@@ -1067,7 +1072,7 @@ async fn create_conversation_patch_inheritance_and_cascading_abort() {
     );
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 mutate_doc_in_tx::<LiveState, _, _>(w, child_cid, &live_doc_spec(), |live| {
                     live.run = Some(RunState::new_active(owner_tid, Vec::new(), None));
@@ -1195,10 +1200,9 @@ async fn incremental_conversation_view_watch_trims_window_and_session_usage_sums
         };
         let settings_ref = settings.clone();
         let _outcome = session
-            .commit(CommitOptions::default(), async move |tx| {
-                let prepared = prepare_admit(&tx, &settings_ref, parent_cid, draft)
-                    .await
-                    .expect("prepare_admit");
+            .commit(CommitOptions::default(), move |tx| {
+                let prepared =
+                    prepare_admit(&tx, &settings_ref, parent_cid, draft).expect("prepare_admit");
                 tx.write(move |w| Ok(commit_admit(w, prepared).expect("commit_admit")))
             })
             .await
@@ -1231,7 +1235,7 @@ async fn incremental_conversation_view_watch_trims_window_and_session_usage_sums
     );
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
                 mutate_doc_in_tx::<UsageState, _, _>(
                     w,

@@ -209,7 +209,7 @@ async fn setup_compaction_slice(
         .expect("create conversation");
 
     session
-        .commit(CommitOptions::default(), async move |tx| {
+        .commit(CommitOptions::default(), move |tx| {
             tx.write(|w| {
                 let long_u1 = ModelMessage::user_text("U1 ".repeat(60));
                 let long_a1 = ModelMessage::assistant(AssistantMessage {
@@ -465,8 +465,8 @@ async fn compaction_builtin_restart_limit_writes_compaction_failure_and_fails_cl
         .await
         .expect("start compaction");
     session
-        .commit(CommitOptions::default(), async move |tx| {
-            let mut rec = tx.task(tid).await?.expect("compaction task exists");
+        .commit(CommitOptions::default(), move |tx| {
+            let mut rec = tx.task(tid)?.expect("compaction task exists");
             rec.restarts = 2;
             tx.write(move |w| w.upsert_task(rec))
         })

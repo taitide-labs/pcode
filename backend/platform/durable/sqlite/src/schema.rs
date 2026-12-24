@@ -1,5 +1,6 @@
 use pcode_durable_core::{
-    ConversationId, DocumentId, EntryId, Seq, StorageError, SubmissionId, TaskId,
+    ConversationId, DocumentId, EntryId, Seq, StorageError, SubmissionId, SubmissionStatus, TaskId,
+    TaskStatus,
 };
 use rusqlite::Connection;
 use serde::Serialize;
@@ -9,7 +10,7 @@ const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
-);
+) WITHOUT ROWID;
 INSERT OR IGNORE INTO meta (key, value) VALUES ('last_seq', 0);
 INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', 1);
 
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS entries (
     by_task_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_entries_conv_id ON entries (conversation_id, id);
+CREATE INDEX IF NOT EXISTS idx_entries_active_heads ON entries (conversation_id, id DESC) WHERE head IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY,
@@ -51,6 +53,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_conv_status ON tasks (conversation_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks (owner_task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_non_terminal ON tasks (id) WHERE status != 'terminal';
 
 CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY,
@@ -72,6 +75,7 @@ CREATE TABLE IF NOT EXISTS documents (
     retired_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_documents_addr ON documents (kind, scope_key_json, doc_key);
+CREATE INDEX IF NOT EXISTS idx_documents_scope ON documents (scope_key_json, id);
 
 CREATE TABLE IF NOT EXISTS document_revisions (
     doc_id INTEGER NOT NULL,
@@ -80,7 +84,7 @@ CREATE TABLE IF NOT EXISTS document_revisions (
     is_base INTEGER NOT NULL DEFAULT 0,
     content_json TEXT NOT NULL,
     PRIMARY KEY (doc_id, rev_idx)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_doc_revs_seq ON document_revisions (doc_id, seq, rev_idx);
 CREATE INDEX IF NOT EXISTS idx_doc_revs_base ON document_revisions (doc_id, is_base, seq, rev_idx);
 ";
@@ -88,11 +92,30 @@ CREATE INDEX IF NOT EXISTS idx_doc_revs_base ON document_revisions (doc_id, is_b
 pub(super) fn init_schema(conn: &Connection, wal: bool) -> Result<(), StorageError> {
     if wal {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;
+             PRAGMA mmap_size = 268435456;",
         )
         .map_err(db_err)?;
+    } else {
+        conn.execute_batch("PRAGMA temp_store = MEMORY;")
+            .map_err(db_err)?;
     }
     conn.execute_batch(SCHEMA_SQL).map_err(db_err)
+}
+
+pub(super) fn init_read_conn(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA query_only = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 268435456;",
+    )
+    .map_err(db_err)
 }
 
 #[expect(
@@ -145,6 +168,26 @@ pub(super) fn decode_doc_id(value: i64) -> Result<DocumentId, StorageError> {
 
 pub(super) fn decode_seq(value: i64) -> Result<Seq, StorageError> {
     Seq::new(from_sql_u64(value)?).ok_or_else(|| corrupt_err("zero seq in storage"))
+}
+
+pub(super) fn decode_task_status(raw: &str) -> Result<TaskStatus, StorageError> {
+    if let Some(status) = TaskStatus::parse(raw) {
+        return Ok(status);
+    }
+    raw.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .and_then(TaskStatus::parse)
+        .ok_or_else(|| corrupt_err(format!("invalid task status in storage: {raw}")))
+}
+
+pub(super) fn decode_submission_status(raw: &str) -> Result<SubmissionStatus, StorageError> {
+    if let Some(status) = SubmissionStatus::parse(raw) {
+        return Ok(status);
+    }
+    raw.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .and_then(SubmissionStatus::parse)
+        .ok_or_else(|| corrupt_err(format!("invalid submission status in storage: {raw}")))
 }
 
 pub(super) fn encode_json<T: Serialize>(value: &T) -> Result<String, StorageError> {

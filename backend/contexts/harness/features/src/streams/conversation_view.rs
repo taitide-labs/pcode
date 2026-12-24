@@ -154,7 +154,7 @@ impl ConversationViewWatch {
                         changed = true;
                     }
                 }
-                StorageWrite::DocumentChange { id, content } => {
+                StorageWrite::DocumentChange { id, content, .. } => {
                     if self.apply_doc_change(id, content) {
                         changed = true;
                     }
@@ -184,8 +184,8 @@ pub async fn watch_conversation_view(
 ) -> Result<ConversationViewWatch, HarnessError> {
     let validated = ValidatedWindow::try_from(window)?;
     let (loaded, commits) = session
-        .read_and_observe_commits(async move |tx| {
-            load_conversation_view_in_read_tx(tx, conversation_id, validated).await
+        .read_and_observe_commits(move |tx| {
+            load_conversation_view_in_read_tx(tx, conversation_id, validated)
         })
         .await?;
 

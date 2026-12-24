@@ -1,3 +1,4 @@
+use crate::run_end::{RunEndContextFactory, RunEndDispatcher};
 use crate::upstreams::ExtensionRegistry;
 use crate::upstreams::model::{IntoModelRouter, ModelPortAdapter, ModelRouter};
 use pcode_backend_core::Clock;
@@ -6,18 +7,18 @@ use pcode_delta::JsonValue;
 use pcode_durable_engine::{
     ConversationId, ConversationOwnership, DocumentWatch, EntryId, OnWakeFn, SchedulerOptions,
     Session, SessionError, SessionOptions, SignalDeliveryResult, SignalSpec, Storage, StorageWrite,
-    SubmissionId, SubmissionRecord, SubmissionStatus, TaskId, TaskOutcome, TaskRecord,
-    TaskRegistry, TaskScheduler, Wake, WatchEnd,
+    SubmissionId, SubmissionRecord, SubmissionStatus, TaskFaultedFn, TaskId, TaskOutcome,
+    TaskRecord, TaskRegistry, TaskScheduler, TaskStatus, Wake, WatchEnd,
 };
 use pcode_extension::{ExtensionBundle, HarnessReport};
 use pcode_harness_domain::{
     BuiltinTaskKind, DerivedContext, HarnessError, ToolCheckpoint, UsageState,
 };
 use pcode_harness_features::{
-    CompactionExtensionPort, CompactionModelPort, CompactionTaskHandler, GenerationExtensionPort,
-    GenerationModelPort, GenerationTaskHandler, Reporter, ToolExtensionPort, ToolTaskHandler,
-    cleanup_scheduler_terminal, commands, is_tool_abandon_exempt, queries,
-    scheduler_limits_restarts, streams,
+    CompactionExtensionPort, CompactionModelPort, CompactionTaskHandler, ContextCache,
+    GenerationExtensionPort, GenerationModelPort, GenerationTaskHandler, Reporter, ResolveHooksFn,
+    RunEndPort, ToolExtensionPort, ToolTaskHandler, commands, is_tool_abandon_exempt,
+    make_scheduler_terminal_cleanup, queries, scheduler_limits_restarts, streams,
 };
 use pcode_harness_public::{
     AgentPatch, AgentState, CompactionReason, ConversationAbortResult, ConversationView,
@@ -53,6 +54,9 @@ pub struct Harness {
     models: ModelRouter,
     settings: HarnessSettings,
     reporter: Reporter,
+    context_cache: ContextCache,
+    run_end: RunEndDispatcher,
+    last_woken_ext_gen: Arc<tokio::sync::Mutex<u64>>,
 }
 
 impl std::fmt::Debug for Harness {
@@ -62,6 +66,8 @@ impl std::fmt::Debug for Harness {
             .field("extensions", &self.extensions)
             .field("models", &self.models)
             .field("reporter", &self.reporter)
+            .field("context_cache", &self.context_cache)
+            .field("run_end", &self.run_end)
             .finish_non_exhaustive()
     }
 }
@@ -69,6 +75,21 @@ impl std::fmt::Debug for Harness {
 fn is_tool_parked_at_gate(task: &TaskRecord, checkpoint: &JsonValue) -> bool {
     BuiltinTaskKind::parse(&task.kind) == Some(BuiltinTaskKind::Tool)
         && ToolCheckpoint::from_json(checkpoint).is_ok_and(|cp| cp.is_gate_parked())
+}
+
+fn build_task_faulted_callback(reporter: Reporter, run_end: RunEndDispatcher) -> TaskFaultedFn {
+    Arc::new(move |task, outcome| {
+        let message = match outcome {
+            TaskOutcome::Faulted { error } => error.message.clone(),
+            TaskOutcome::Orphaned { reason } => reason.clone(),
+            TaskOutcome::Completed { .. }
+            | TaskOutcome::Failed { .. }
+            | TaskOutcome::Aborted { .. }
+            | _ => "task faulted".to_owned(),
+        };
+        reporter.emit_task_faulted(Some(task.conversation_id), Some(task.id), message);
+        run_end.spawn_staged(task.id);
+    })
 }
 
 impl Harness {
@@ -94,7 +115,7 @@ impl Harness {
         settings: HarnessSettings,
         host: HarnessHostOptions,
     ) -> Result<Self, HarnessError> {
-        let model_router = models.into_model_router(&settings.default_model.provider)?;
+        let model_router = models.into_model_router(settings.default_model.provider())?;
         let reporter = Reporter::new(host.on_report);
         let session = Session::open(
             storage,
@@ -105,6 +126,7 @@ impl Harness {
                 default_persist_within_ms: settings.stream_persist_within_ms,
             },
         )?;
+        let context_cache = ContextCache::new(session.clone());
         let task_registry = TaskRegistry::new();
         let extensions = ExtensionRegistry::new(
             session.clone(),
@@ -113,6 +135,12 @@ impl Harness {
             Some(model_router.clone()),
             reporter.clone(),
         );
+
+        let ext_for_ctx = extensions.clone();
+        let ctx_factory: RunEndContextFactory =
+            Arc::new(move |cid| GenerationExtensionPort::run_end_context(&ext_for_ctx, cid));
+        let run_end = RunEndDispatcher::new(session.clone(), reporter.clone(), ctx_factory);
+
         let model_adapter = Arc::new(ModelPortAdapter::new(model_router.clone()));
         let gen_model: Arc<dyn GenerationModelPort> =
             Arc::<ModelPortAdapter>::clone(&model_adapter);
@@ -121,27 +149,44 @@ impl Harness {
         let tool_ext: Arc<dyn ToolExtensionPort> = Arc::new(extensions.clone());
         let comp_ext: Arc<dyn CompactionExtensionPort> = Arc::new(extensions.clone());
 
-        let _gen_gen = task_registry.register(Arc::new(GenerationTaskHandler::new(
-            session.clone(),
-            gen_model,
-            gen_ext,
-            settings.clone(),
-            reporter.clone(),
-        )))?;
+        let run_end_port: Arc<dyn RunEndPort> = Arc::new(run_end.clone());
+
+        let _gen_gen = task_registry.register(Arc::new(
+            GenerationTaskHandler::new(
+                session.clone(),
+                gen_model,
+                gen_ext,
+                settings.clone(),
+                reporter.clone(),
+            )
+            .with_context_cache(context_cache.clone())
+            .with_run_end(Arc::clone(&run_end_port)),
+        ))?;
         let _tool_gen = task_registry.register(Arc::new(ToolTaskHandler::new(
             session.clone(),
             tool_ext,
             settings.clone(),
             reporter.clone(),
         )))?;
-        let _comp_gen = task_registry.register(Arc::new(CompactionTaskHandler::new(
-            session.clone(),
-            comp_model,
-            comp_ext,
-            settings.clone(),
-            reporter.clone(),
-        )))?;
+        let _comp_gen = task_registry.register(Arc::new(
+            CompactionTaskHandler::new(
+                session.clone(),
+                comp_model,
+                comp_ext,
+                settings.clone(),
+                reporter.clone(),
+            )
+            .with_context_cache(context_cache.clone()),
+        ))?;
 
+        let ext_for_cleanup = extensions.clone();
+        let resolve_hooks: ResolveHooksFn =
+            Arc::new(move |agent| ext_for_cleanup.resolve_agent(agent).hooks);
+        let cleanup_fn =
+            make_scheduler_terminal_cleanup(settings.clone(), resolve_hooks, run_end_port);
+        let on_task_faulted = build_task_faulted_callback(reporter.clone(), run_end.clone());
+
+        let default_sched_opts = SchedulerOptions::default();
         let scheduler = TaskScheduler::new(
             session.clone(),
             task_registry,
@@ -149,11 +194,14 @@ impl Harness {
                 restart_limit: settings.restart_limit,
                 limits_restarts: Some(Arc::new(scheduler_limits_restarts)),
                 on_wake: host.on_wake,
-                on_terminal_cleanup: Some(Arc::new(cleanup_scheduler_terminal)),
+                on_terminal_cleanup: Some(cleanup_fn),
                 is_abandon_exempt: Some(Arc::new(is_tool_abandon_exempt)),
+                on_task_faulted: Some(on_task_faulted),
+                max_concurrency: default_sched_opts.max_concurrency,
             },
         );
         extensions.attach_scheduler(scheduler.clone());
+        let initial_ext_gen = extensions.generation();
 
         Ok(Self {
             session,
@@ -162,6 +210,9 @@ impl Harness {
             models: model_router,
             settings,
             reporter,
+            context_cache,
+            run_end,
+            last_woken_ext_gen: Arc::new(tokio::sync::Mutex::new(initial_ext_gen)),
         })
     }
 
@@ -170,6 +221,32 @@ impl Harness {
             return Err(HarnessError::Session(SessionError::ReadOnlySession));
         }
         Ok(())
+    }
+
+    async fn flush_pending_gate_wakes(&self) -> Result<usize, HarnessError> {
+        if self.session.is_read_only() {
+            return Ok(0);
+        }
+        let mut last_gen = self.last_woken_ext_gen.lock().await;
+        let current_gen = self.extensions.generation();
+        if *last_gen >= current_gen {
+            return Ok(0);
+        }
+        let has_sleeping = self
+            .session
+            .scan_active_tasks()
+            .await?
+            .iter()
+            .any(|t| t.status == TaskStatus::Sleeping && !t.abort_requested);
+        let woken = if has_sleeping {
+            self.scheduler
+                .wake_sleeping_tasks(is_tool_parked_at_gate)
+                .await?
+        } else {
+            0
+        };
+        *last_gen = current_gen;
+        Ok(woken)
     }
 
     #[must_use]
@@ -198,6 +275,7 @@ impl Harness {
         &self,
         submission_id: SubmissionId,
     ) -> Result<SubmissionRecord, HarnessError> {
+        let _woken = self.flush_pending_gate_wakes().await?;
         let mut commits = self.session.observe_commits()?;
         let Some(rec) = self.session.get_submission(submission_id).await? else {
             return Err(HarnessError::Session(SessionError::SubmissionNotFound {
@@ -250,6 +328,14 @@ impl Harness {
 
     pub fn register_extension(&self, bundle: Arc<dyn ExtensionBundle>) -> Result<(), HarnessError> {
         self.extensions.register(bundle)?;
+        if !self.session.is_read_only()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let harness = self.clone();
+            let _join = handle.spawn(async move {
+                let _ignored = harness.flush_pending_gate_wakes().await;
+            });
+        }
         Ok(())
     }
 
@@ -259,19 +345,13 @@ impl Harness {
     ) -> Result<usize, HarnessError> {
         self.ensure_writable()?;
         self.extensions.register(bundle)?;
-        Ok(self
-            .scheduler()
-            .wake_sleeping_tasks(is_tool_parked_at_gate)
-            .await?)
+        self.flush_pending_gate_wakes().await
     }
 
     pub async fn unregister_extension(&self, name: &str) -> Result<usize, HarnessError> {
         self.ensure_writable()?;
         self.extensions.unregister(name);
-        Ok(self
-            .scheduler()
-            .wake_sleeping_tasks(is_tool_parked_at_gate)
-            .await?)
+        self.flush_pending_gate_wakes().await
     }
 
     #[must_use]
@@ -293,6 +373,8 @@ impl Harness {
             .scheduler()
             .wake_sleeping_tasks(is_tool_parked_at_gate)
             .await?;
+        let mut last_gen = self.last_woken_ext_gen.lock().await;
+        *last_gen = self.extensions.generation();
         Ok(())
     }
 
@@ -361,7 +443,10 @@ impl Harness {
         conversation_id: ConversationId,
         scope: AbortScope,
     ) -> Result<(), HarnessError> {
-        commands::wait_for_conversation_idle(&self.scheduler, conversation_id, scope).await
+        let _woken = self.flush_pending_gate_wakes().await?;
+        commands::wait_for_conversation_idle(&self.scheduler, conversation_id, scope).await?;
+        self.run_end.drain_conversation(conversation_id).await;
+        Ok(())
     }
 
     pub async fn wait_for_session_idle(&self) -> Result<(), HarnessError> {
@@ -373,7 +458,10 @@ impl Harness {
         &self,
         scope: AbortScope,
     ) -> Result<(), HarnessError> {
-        commands::wait_for_session_idle(&self.scheduler, scope).await
+        let _woken = self.flush_pending_gate_wakes().await?;
+        commands::wait_for_session_idle(&self.scheduler, scope).await?;
+        self.run_end.drain_all().await;
+        Ok(())
     }
 
     pub async fn compact(
@@ -411,10 +499,14 @@ impl Harness {
 
     pub async fn run_until_idle(&self) -> Result<(), HarnessError> {
         self.ensure_writable()?;
-        Ok(self.scheduler.run_until_idle().await?)
+        let _woken = self.flush_pending_gate_wakes().await?;
+        self.scheduler.run_until_idle().await?;
+        self.run_end.drain_all().await;
+        Ok(())
     }
 
     pub async fn wait_for_task(&self, task_id: TaskId) -> Result<TaskOutcome, HarnessError> {
+        let _woken = self.flush_pending_gate_wakes().await?;
         Ok(self.scheduler.wait_for_task(task_id).await?)
     }
 
@@ -425,6 +517,7 @@ impl Harness {
                 at: None,
             });
         }
+        let _woken = self.flush_pending_gate_wakes().await?;
         Ok(self.scheduler.wake().await?)
     }
 
@@ -468,7 +561,7 @@ impl Harness {
         conversation_id: ConversationId,
         at: Option<EntryId>,
     ) -> Result<DerivedContext, HarnessError> {
-        queries::derived_context(&self.session, conversation_id, at).await
+        queries::derived_context_cached(&self.context_cache, conversation_id, at).await
     }
 
     pub async fn usage(&self, conversation_id: ConversationId) -> Result<UsageState, HarnessError> {
@@ -480,7 +573,10 @@ impl Harness {
     }
 
     pub async fn close(&self) -> Result<(), HarnessError> {
+        self.run_end.drain_all().await;
+        self.run_end.cancel();
         let res = self.scheduler.close().await;
+        self.run_end.drain_all().await;
         self.extensions.detach_scheduler();
         res?;
         Ok(())

@@ -8,30 +8,40 @@ use pcode_extension::{BeforeCompactDecision, BeforeCompactInput};
 use pcode_harness_domain::{
     AssistantStopReason, CompactionCheckpoint, CompactionFailure, CompactionRetry,
     CompactionTaskInput, DOC_AGENT, DOC_PROVIDER, ENTRY_COMPACTION, LiveState, ModelMessage,
-    ModelUsage, ProviderState, TASK_COMPACTION, derive_context, extract_summary_source_text,
-    is_stale_head_write, live_doc_spec, messages_before_cut, select_compaction_range,
+    ModelUsage, ProviderState, TASK_COMPACTION, extract_summary_source_text, is_stale_head_write,
+    live_doc_spec, messages_before_cut, select_compaction_range, wrap_compaction_summary,
 };
 use pcode_harness_public::{
     AgentState, CompactionReason, CompactionResult, HarnessSettings, SubmitDraft,
 };
-use pcode_model::CacheRetention;
+use pcode_model::{CacheRetention, ModelRef};
 use serde_json::json;
 use std::sync::Arc;
 
 use crate::commands::{commit_admit, prepare_admit};
+use crate::shared::context_cache::ContextCache;
 use crate::shared::doc_ops::{
-    encode_model_message, load_visible_entries, mutate_doc_in_tx, read_doc_typed,
-    record_model_usage_in_tx,
+    encode_model_message, mutate_doc_in_tx, read_doc_typed, record_model_usage_in_tx,
 };
 use crate::shared::model_types::{ModelCallOptions, ModelProviderError, ModelRequest, Reporter};
 
 use super::types::{CompactionExtensionPort, CompactionModelPort};
+
+struct SummarizeTransition {
+    tail: EntryId,
+    first_kept: EntryId,
+    attempt: u32,
+    model: ModelRef,
+    thinking_level: Option<String>,
+}
 
 struct CompactionRetryRequest {
     tail: EntryId,
     first_kept: EntryId,
     attempt: u32,
     detail: String,
+    model: ModelRef,
+    thinking_level: Option<String>,
 }
 
 pub struct CompactionTaskHandler {
@@ -40,6 +50,7 @@ pub struct CompactionTaskHandler {
     extensions: Arc<dyn CompactionExtensionPort>,
     settings: HarnessSettings,
     reporter: Reporter,
+    context_cache: ContextCache,
 }
 
 impl std::fmt::Debug for CompactionTaskHandler {
@@ -55,6 +66,14 @@ fn encode_result(res: &CompactionResult) -> JsonValue {
     serde_json::to_value(res).unwrap_or_else(|_| json!({}))
 }
 
+fn resolve_locked_model(locked: ModelRef, fallback: &ModelRef) -> ModelRef {
+    if locked.provider().trim().is_empty() || locked.model_id().trim().is_empty() {
+        fallback.clone()
+    } else {
+        locked
+    }
+}
+
 impl CompactionTaskHandler {
     #[must_use]
     pub fn new(
@@ -64,13 +83,21 @@ impl CompactionTaskHandler {
         settings: HarnessSettings,
         reporter: Reporter,
     ) -> Self {
+        let context_cache = ContextCache::new(session.clone());
         Self {
             session,
             provider,
             extensions,
             settings,
             reporter,
+            context_cache,
         }
+    }
+
+    #[must_use]
+    pub fn with_context_cache(mut self, context_cache: ContextCache) -> Self {
+        self.context_cache = context_cache;
+        self
     }
 
     fn is_cut_off(&self, task: &TaskRecord) -> bool {
@@ -234,9 +261,8 @@ impl CompactionTaskHandler {
         runtime
             .commit_with_read(
                 CommitOptions::default(),
-                async move |tx, _cur| {
+                move |tx, _cur| {
                     prepare_admit(tx, &settings, cid, write_submit)
-                        .await
                         .map(|p| p.with_now_ms(now_ms))
                         .map_err(|err| SessionError::InvalidTaskState {
                             detail: err.to_string(),
@@ -288,14 +314,14 @@ impl CompactionTaskHandler {
             instructions: None,
         });
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let model = agent
+        let locked_model = agent
             .model
             .clone()
             .unwrap_or_else(|| self.settings.default_model.clone());
-        let policy = self.settings.resolve_compaction(&agent, &model);
+        let locked_thinking_level = agent.thinking_level.clone();
+        let policy = self.settings.resolve_compaction(&agent, &locked_model);
 
-        let visible = load_visible_entries(&self.session, cid, None).await?;
-        let derived = derive_context(&visible);
+        let (active_entries, derived) = self.context_cache.active_context(cid).await?;
         let Some(selection) = select_compaction_range(&derived, policy.keep_recent_tokens) else {
             return self
                 .complete_and_cleanup(
@@ -311,7 +337,7 @@ impl CompactionTaskHandler {
                 .await;
         };
 
-        let entries: Vec<EntryRecord> = visible
+        let entries: Vec<EntryRecord> = active_entries
             .iter()
             .filter(|entry| entry.id < selection.first_kept)
             .cloned()
@@ -349,6 +375,30 @@ impl CompactionTaskHandler {
             }
         }
 
+        self.finish_select_decision(
+            task,
+            decision,
+            SummarizeTransition {
+                tail: selection.tail,
+                first_kept: selection.first_kept,
+                attempt: 1,
+                model: locked_model,
+                thinking_level: locked_thinking_level,
+            },
+            runtime,
+        )
+        .await
+    }
+
+    async fn finish_select_decision(
+        &self,
+        task: &TaskRecord,
+        decision: Option<BeforeCompactDecision>,
+        transition: SummarizeTransition,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
+        let cid = task.conversation_id;
+        let tid = task.id;
         match decision {
             Some(BeforeCompactDecision::Decline) => {
                 self.complete_and_cleanup(
@@ -364,22 +414,23 @@ impl CompactionTaskHandler {
                 .await
             }
             Some(BeforeCompactDecision::Summary { summary }) => {
-                self.place_summary(task, selection.first_kept, summary, None, runtime)
+                self.place_summary(task, transition.first_kept, summary, None, runtime)
                     .await
             }
             None | Some(_) => {
                 let next_cp = CompactionCheckpoint::Summarize {
-                    tail: selection.tail,
-                    first_kept: selection.first_kept,
-                    attempt: 1,
+                    tail: transition.tail,
+                    first_kept: transition.first_kept,
+                    attempt: transition.attempt,
+                    model: transition.model,
+                    thinking_level: transition.thinking_level,
                 }
                 .to_json()?;
+                let next = Some(NextTaskState::Running {
+                    checkpoint: next_cp,
+                });
                 runtime
-                    .commit(CommitOptions::default(), move |_w, _cur| {
-                        Ok(Some(NextTaskState::Running {
-                            checkpoint: next_cp,
-                        }))
-                    })
+                    .commit(CommitOptions::default(), move |_w, _cur| Ok(next))
                     .await
             }
         }
@@ -405,6 +456,8 @@ impl CompactionTaskHandler {
             attempt: next_attempt,
             until,
             error: retry.detail.clone(),
+            model: retry.model,
+            thinking_level: retry.thinking_level,
         }
         .to_json()?;
         let detail = retry.detail;
@@ -435,13 +488,12 @@ impl CompactionTaskHandler {
         cid: ConversationId,
         instructions: Option<String>,
         to_summarize: &[JsonValue],
+        locked_model: ModelRef,
+        locked_thinking_level: Option<String>,
     ) -> Result<(String, ModelRequest), SessionError> {
-        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
         let provider_state: ProviderState =
             read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
-        let model = agent
-            .model
-            .unwrap_or_else(|| self.settings.default_model.clone());
+        let model = resolve_locked_model(locked_model, &self.settings.default_model);
         let prompt = instructions.unwrap_or_else(|| {
             "Summarize the earlier conversation concisely while preserving key facts.".to_owned()
         });
@@ -455,16 +507,14 @@ impl CompactionTaskHandler {
         let mut request = ModelRequest::new(model, messages);
         request.cache_retention = Some(CacheRetention::None);
         request.session_id = provider_state.session_id;
-        request.thinking_level = agent.thinking_level;
+        request.thinking_level = locked_thinking_level;
         Ok((model_key, request))
     }
 
     async fn run_summarize(
         &self,
         task: &TaskRecord,
-        tail: EntryId,
-        first_kept: EntryId,
-        attempt: u32,
+        transition: SummarizeTransition,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
@@ -473,9 +523,11 @@ impl CompactionTaskHandler {
             reason: CompactionReason::Manual,
             instructions: None,
         });
-        let visible_at_tail = load_visible_entries(&self.session, cid, Some(tail)).await?;
-        let derived_at_tail = derive_context(&visible_at_tail);
-        let to_summarize = messages_before_cut(&derived_at_tail, first_kept);
+        let derived_at_tail = self
+            .context_cache
+            .derived_at(cid, Some(transition.tail))
+            .await?;
+        let to_summarize = messages_before_cut(&derived_at_tail, transition.first_kept);
         if to_summarize.is_empty() {
             return self
                 .complete_and_cleanup(
@@ -491,8 +543,15 @@ impl CompactionTaskHandler {
                 .await;
         }
 
+        let effective_model = resolve_locked_model(transition.model, &self.settings.default_model);
         let (model_key, request) = self
-            .build_compaction_request(cid, input.instructions, &to_summarize)
+            .build_compaction_request(
+                cid,
+                input.instructions,
+                &to_summarize,
+                effective_model.clone(),
+                transition.thinking_level.clone(),
+            )
             .await?;
         let options = ModelCallOptions {
             cancel: runtime.cancel_token(),
@@ -504,17 +563,19 @@ impl CompactionTaskHandler {
                 return Err(SessionError::InvocationEnded);
             }
             Err(ModelProviderError::Retryable { detail })
-                if attempt <= self.settings.retry.max_retries =>
+                if transition.attempt <= self.settings.retry.max_retries =>
             {
                 return self
                     .schedule_compaction_retry(
                         cid,
                         tid,
                         CompactionRetryRequest {
-                            tail,
-                            first_kept,
-                            attempt,
+                            tail: transition.tail,
+                            first_kept: transition.first_kept,
+                            attempt: transition.attempt,
                             detail,
+                            model: effective_model,
+                            thinking_level: transition.thinking_level,
                         },
                         runtime,
                     )
@@ -527,6 +588,26 @@ impl CompactionTaskHandler {
             }
         };
 
+        self.finalize_summarize_response(
+            task,
+            input.reason,
+            transition.first_kept,
+            model_key,
+            response,
+            runtime,
+        )
+        .await
+    }
+
+    async fn finalize_summarize_response(
+        &self,
+        task: &TaskRecord,
+        reason: CompactionReason,
+        first_kept: EntryId,
+        model_key: String,
+        response: crate::shared::model_types::ModelResponse,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
         let usage_key =
             if !response.message.provider.is_empty() && !response.message.model.is_empty() {
                 format!("{}/{}", response.message.provider, response.message.model)
@@ -541,9 +622,9 @@ impl CompactionTaskHandler {
         {
             return self
                 .fail_and_cleanup(
-                    cid,
-                    tid,
-                    input.reason,
+                    task.conversation_id,
+                    task.id,
+                    reason,
                     format!(
                         "compaction summary rejected: stop_reason={:?}, empty={}",
                         response.message.stop_reason,
@@ -555,24 +636,25 @@ impl CompactionTaskHandler {
                 .await;
         }
 
-        self.place_summary(task, first_kept, summary_text, Some(usage_tuple), runtime)
+        let wrapped = wrap_compaction_summary(&summary_text);
+        self.place_summary(task, first_kept, wrapped, Some(usage_tuple), runtime)
             .await
     }
 
     async fn run_retry(
         &self,
         task: &TaskRecord,
-        tail: EntryId,
-        first_kept: EntryId,
-        attempt: u32,
+        transition: SummarizeTransition,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
         let cp = CompactionCheckpoint::Summarize {
-            tail,
-            first_kept,
-            attempt,
+            tail: transition.tail,
+            first_kept: transition.first_kept,
+            attempt: transition.attempt,
+            model: transition.model,
+            thinking_level: transition.thinking_level,
         }
         .to_json()?;
         runtime
@@ -638,18 +720,42 @@ impl TaskHandler for CompactionTaskHandler {
                     tail,
                     first_kept,
                     attempt,
+                    model,
+                    thinking_level,
                 } => {
-                    self.run_summarize(task, tail, first_kept, attempt, runtime)
-                        .await
+                    self.run_summarize(
+                        task,
+                        SummarizeTransition {
+                            tail,
+                            first_kept,
+                            attempt,
+                            model,
+                            thinking_level,
+                        },
+                        runtime,
+                    )
+                    .await
                 }
                 CompactionCheckpoint::Retry {
                     tail,
                     first_kept,
                     attempt,
+                    model,
+                    thinking_level,
                     ..
                 } => {
-                    self.run_retry(task, tail, first_kept, attempt, runtime)
-                        .await
+                    self.run_retry(
+                        task,
+                        SummarizeTransition {
+                            tail,
+                            first_kept,
+                            attempt,
+                            model,
+                            thinking_level,
+                        },
+                        runtime,
+                    )
+                    .await
                 }
             }
         })

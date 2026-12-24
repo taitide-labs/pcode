@@ -51,7 +51,7 @@ flowchart LR
 持久化消息、收件箱输入与模型流式事件共享同一套四块内容模型（`Text`、`Thinking`、`Image`、`ToolCall`），并在类型层按消息角色禁止非法块混装：
 
 - **深度思考连贯性**：`ThinkingBlock` 完整保留厂商返回的不透明签名（`thinking_signature`）与安全审查标记（`redacted`），确保多轮工具调用期间推理状态无缝续接。
-- **线性增量流式写入**：流式响应到达时，内核按 `ModelStreamEvent` 将文本与思考增量经 `pcode-delta` 的 `Change::append_text` 直接追加到实时文档目标块路径，避免长回复下逐块整串拷贝带来的 $O(N^2)$ 开销；终端和 UI 通过增量 `ConversationView` 订阅流高效消费最新窗口。
+- **线性增量流式写入**：流式响应到达时，内核按 `ModelStreamEvent` 通过强类型内置文档修改器直接更新 `sys.live` 并发射精确 `Op::AppendString`，避免长回复下逐块整串拷贝与整树差分开销；终端和 UI 通过无锁只读快照与增量 `ConversationView` 订阅流高效消费最新窗口。
 
 ## 相关参考
 

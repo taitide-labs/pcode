@@ -74,7 +74,10 @@ async fn sim_clock_sleep_until_wakes_deterministically_on_advance_and_set() {
         "later waiter must still sleep"
     );
 
-    clock.set_ms(4_000);
+    let after_backward = clock.advance_to_ms(500);
+    assert_eq!(after_backward, 2_000, "advance_to_ms must remain monotonic");
+
+    clock.advance_to_ms(4_000);
     t2.await.expect("second waiter joins");
     assert!(woke_second.load(Ordering::SeqCst));
 }

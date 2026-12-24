@@ -1,6 +1,6 @@
 # 持久事务采用两阶段消费式 Typestate 回调
 
-Status: accepted
+Status: superseded by [0007-flat-combining-sync-typestate-commit-line.md](./0007-flat-combining-sync-typestate-commit-line.md)
 
 提交线事务 API 采用两阶段消费式 Typestate：事务先以异步 `ReadTx<'tx>` 执行按键读取（经过 `KeyTouchGate` 等待、`admit` 与 `signal` 预检），再消费自身转换为纯同步无 `async` 的 `WriteTx<'tx>` 执行所有写入，并借生命周期 `'tx` 限制句柄与文档草稿不可逃逸回调。
 

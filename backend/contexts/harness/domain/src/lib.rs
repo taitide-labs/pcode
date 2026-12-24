@@ -4,10 +4,13 @@ mod context;
 mod docs;
 mod error;
 mod inbox;
+#[cfg(kani)]
+mod kani_proofs;
 mod live;
 mod messages;
 mod primitives;
 mod prompt;
+mod typed_delta;
 
 pub use checkpoints::{
     CompactionCheckpoint, CompactionTaskInput, GenerationCheckpoint, GenerationTaskResult,
@@ -16,10 +19,11 @@ pub use checkpoints::{
 pub use compaction::{
     CompactionSelection, ThresholdCompactionDecision, background_compaction_threshold,
     blocking_compaction_threshold, estimate_context_tokens, estimate_message_tokens,
-    evaluate_threshold_compaction, extract_summary_source_text, messages_before_cut,
-    select_compaction_range, should_trigger_threshold_compaction,
+    evaluate_threshold_compaction, evaluate_threshold_compaction_with_extra_tokens,
+    extract_summary_source_text, messages_before_cut, select_compaction_range,
+    should_trigger_threshold_compaction, wrap_compaction_summary,
 };
-pub use context::{DerivedContext, EntryContribution, derive_context};
+pub use context::{ContextWindowCache, DerivedContext, EntryContribution, derive_context};
 pub use docs::{
     DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_NESTED_CALL, DOC_PROVIDER, DOC_USAGE, ENTRY_ASSISTANT,
     ENTRY_COMPACTION, ENTRY_RESET, ENTRY_SYSTEM, ENTRY_TOOL_RESULT, ENTRY_USER,
@@ -52,4 +56,7 @@ pub use primitives::{
 pub use prompt::{
     INSTRUCTIONS_SECTION_KEY, PromptDiff, compute_system_prompt_diff, order_sections,
     plan_system_prompt_diff, replay_sections,
+};
+pub use typed_delta::{
+    apply_stream_event_with_ops, diff_json_objects, set_generation_message_with_ops,
 };

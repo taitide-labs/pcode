@@ -2,6 +2,7 @@ use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{EntryId, SessionError, TaskId, WakeReason};
 use pcode_extension::ToolControl;
 use pcode_harness_public::CompactionReason;
+use pcode_model::ModelRef;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +206,10 @@ pub enum CompactionCheckpoint {
         first_kept: EntryId,
         #[serde(default)]
         attempt: u32,
+        #[serde(default)]
+        model: ModelRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_level: Option<String>,
     },
     Retry {
         tail: EntryId,
@@ -213,6 +218,10 @@ pub enum CompactionCheckpoint {
         attempt: u32,
         until: u64,
         error: String,
+        #[serde(default)]
+        model: ModelRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_level: Option<String>,
     },
 }
 

@@ -18,6 +18,7 @@ pub enum ContractError {
     InvalidSignalPayload { detail: String },
 }
 
+/// Six-state lifecycle for durable structured-concurrency tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[expect(
@@ -25,12 +26,47 @@ pub enum ContractError {
     reason = "closed six-state durable task lifecycle"
 )]
 pub enum TaskStatus {
+    /// Ready to be reserved and executed by the scheduler.
     Pending,
+    /// Currently reserved and executing in flight.
     Running,
+    /// Suspended awaiting one or more target tasks under a [`JoinPolicy`].
     Waiting,
+    /// Suspended awaiting a deadline and/or structured signals.
     Sleeping,
+    /// Terminal outcome decided, draining owned foreground child work.
     Completing,
+    /// Finished permanently; task documents have been retired.
     Terminal,
+}
+
+impl TaskStatus {
+    /// Returns the canonical unquoted lowercase storage representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Sleeping => "sleeping",
+            Self::Completing => "completing",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    /// Parses the canonical unquoted lowercase storage representation.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "waiting" => Some(Self::Waiting),
+            "sleeping" => Some(Self::Sleeping),
+            "completing" => Some(Self::Completing),
+            "terminal" => Some(Self::Terminal),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
