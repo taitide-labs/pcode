@@ -1,7 +1,7 @@
 use pcode_contracts_core::{
-    AbortScope, BoxFuture, CancelToken, ConversationId, DocumentAddress, EntryId, EntryPageQuery,
-    EntryRecord, Page, SignalSpec, SignalState, SubmissionId, TaskId, TaskOutcome, TaskRecord,
-    WakeReason,
+    AbortScope, BoxFuture, CancelToken, ConversationId, ConversationRecord, DocumentAddress,
+    EntryId, EntryPageQuery, EntryRecord, Page, SignalSpec, SignalState, SubmissionId, TaskId,
+    TaskOutcome, TaskRecord, WakeReason,
 };
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_model::{AssistantMessage, ModelInfo, ModelMessage, ModelRouter};
@@ -13,7 +13,8 @@ use crate::{
     ExtensionCommitReceipt, ExtensionError, ExtensionMetadata, ExtensionNamespace,
     ExtensionSubmitDraft, ExtensionTaskStep, HookTaskRequest, NestedToolOutcome, NestedToolRequest,
     OutputSkip, OutputWindow, PromptInput, RetainedOutput, RunEnd, RunSummary, ToolDescriptor,
-    ToolDiagnostic, ToolExecutionOutput, ToolHookCall, ToolSubjectOutcome, YieldHookDecision,
+    ToolDiagnostic, ToolExecutionContext, ToolExecutionOutput, ToolHookCall, ToolSubjectOutcome,
+    ToolWrapper, YieldHookDecision,
 };
 
 pub trait HookContext: Send + Sync {
@@ -22,6 +23,14 @@ pub trait HookContext: Send + Sync {
     fn task_id(&self) -> TaskId;
 
     fn now_ms(&self) -> u64;
+
+    fn cancel_token(&self) -> CancelToken {
+        CancelToken::never()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_token().is_cancelled()
+    }
 
     fn read_signal<'a>(
         &'a self,
@@ -82,20 +91,14 @@ pub trait RunEndContext: Send + Sync {
     }
 }
 
-pub trait ToolExecutionContext: HookContext {
+/// Host capability surface exposed to [`ToolWrapper`] layers and forwarded through
+/// [`ToolExecutionContext`] to leaf [`ToolHandler`] implementations.
+pub trait ToolWrapContext: HookContext {
     fn call_id(&self) -> &str;
 
     fn wake(&self) -> Option<&WakeReason>;
 
     fn checkpoint(&self) -> Option<&JsonValue>;
-
-    fn cancel_token(&self) -> CancelToken {
-        CancelToken::never()
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancel_token().is_cancelled()
-    }
 
     fn output_window(&self) -> Option<OutputWindow> {
         None
@@ -226,7 +229,11 @@ pub trait ToolExecutionContext: HookContext {
         &'a self,
         _ids: &'a [TaskId],
     ) -> BoxFuture<'a, Result<Vec<TaskOutcome>, ExtensionError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "task_outcomes is not supported in this context",
+            ))
+        })
     }
 
     fn execute_tool(
@@ -243,14 +250,6 @@ pub trait ToolExecutionContext: HookContext {
 }
 
 pub trait ExtensionTaskRuntime: HookContext {
-    fn cancel_token(&self) -> CancelToken {
-        CancelToken::never()
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancel_token().is_cancelled()
-    }
-
     fn memo_get<'a>(
         &'a self,
         name: &'a str,
@@ -332,13 +331,13 @@ pub trait ToolHandler: Send + Sync {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>>;
 
     fn cancel<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a dyn ToolWrapContext,
     ) -> BoxFuture<'a, Result<(), ExtensionError>> {
         Box::pin(async { Ok(()) })
     }
@@ -367,6 +366,14 @@ pub trait PromptSectionHandler: Send + Sync {
 }
 
 pub trait ExtensionHooks: Send + Sync {
+    /// Synchronously produces an atomic initialization batch when a new conversation is created.
+    fn on_conversation_created(
+        &self,
+        _record: &ConversationRecord,
+    ) -> Result<ExtensionCommitBatch, ExtensionError> {
+        Ok(ExtensionCommitBatch::new())
+    }
+
     fn before_request<'a>(
         &'a self,
         messages: Vec<ModelMessage>,
@@ -478,8 +485,8 @@ pub trait ExtensionBundle: Send + Sync {
         Vec::new()
     }
 
-    fn wrap_tool(&self, tool: Arc<dyn ToolHandler>) -> Arc<dyn ToolHandler> {
-        tool
+    fn wrap_tool(&self, _descriptor: &ToolDescriptor) -> Option<Arc<dyn ToolWrapper>> {
+        None
     }
 
     fn wrap_section(

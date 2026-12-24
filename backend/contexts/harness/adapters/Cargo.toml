@@ -13,6 +13,7 @@ name = "acceptance"
 path = "tests/acceptance/root.rs"
 
 [dependencies]
+jsonschema.workspace = true
 pcode-backend-core.workspace = true
 pcode-contracts-core.workspace = true
 pcode-delta.workspace = true

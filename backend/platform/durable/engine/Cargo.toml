@@ -13,6 +13,7 @@ arc-swap = "1.9.5"
 pcode-backend-core.workspace = true
 pcode-delta.workspace = true
 pcode-durable-core.workspace = true
+rpds = { version = "1.2.1", default-features = false }
 serde_json.workspace = true
 tokio.workspace = true
 

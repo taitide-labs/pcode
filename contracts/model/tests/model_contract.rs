@@ -4,7 +4,7 @@ use pcode_model::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, CacheRetention, DeferredHandle,
     ModelCallOptions, ModelCost, ModelInfo, ModelInputModality, ModelMessage, ModelProvider,
     ModelProviderError, ModelRef, ModelRequest, ModelResponse, ModelRouter, ModelStreamEvent,
-    ModelToolDeclaration, ModelUsage, ParsedMessage, PicoUsd, SystemMessage, ThinkingBlock,
+    ModelToolDeclaration, ModelUsage, PicoUsd, SystemMessage, ThinkingBlock, ToolCallBlock,
     ToolResultContentBlock, ToolResultMessage, UserContentBlock,
 };
 use serde_json::json;
@@ -172,16 +172,15 @@ fn model_messages_roundtrip_all_four_block_types_and_preserve_order() {
 }
 
 #[test]
-fn parsed_message_excludes_assistant_without_model_identity_or_failed_stop_reason() {
+fn assistant_message_excludes_missing_model_identity_or_failed_stop_reason() {
     let missing_model = AssistantMessage {
         model: String::new(),
         stop_reason: AssistantStopReason::Stop,
         ..AssistantMessage::default()
     };
-    assert!(missing_model.is_excluded_from_context());
     assert!(
-        ParsedMessage::from_message(&ModelMessage::assistant(missing_model))
-            .is_excluded_assistant()
+        missing_model.is_excluded_from_context(),
+        "empty model identity must be excluded from context"
     );
 
     let aborted = AssistantMessage {
@@ -189,16 +188,40 @@ fn parsed_message_excludes_assistant_without_model_identity_or_failed_stop_reaso
         stop_reason: AssistantStopReason::Aborted,
         ..AssistantMessage::default()
     };
-    assert!(aborted.is_excluded_from_context());
-    assert!(ParsedMessage::from_message(&ModelMessage::assistant(aborted)).is_excluded_assistant());
+    assert!(
+        aborted.is_excluded_from_context(),
+        "Aborted stop reason must be excluded from context"
+    );
+
+    let error_msg = AssistantMessage {
+        model: "claude-sonnet".to_owned(),
+        stop_reason: AssistantStopReason::Error,
+        ..AssistantMessage::default()
+    };
+    assert!(
+        error_msg.is_excluded_from_context(),
+        "Error stop reason must be excluded from context"
+    );
+
+    let deferred = AssistantMessage {
+        model: "claude-sonnet".to_owned(),
+        stop_reason: AssistantStopReason::Deferred,
+        ..AssistantMessage::default()
+    };
+    assert!(
+        deferred.is_excluded_from_context(),
+        "Deferred stop reason must be excluded from context"
+    );
 
     let valid = AssistantMessage {
         model: "claude-sonnet".to_owned(),
         stop_reason: AssistantStopReason::Stop,
         ..AssistantMessage::default()
     };
-    assert!(!valid.is_excluded_from_context());
-    assert!(!ParsedMessage::from_message(&ModelMessage::assistant(valid)).is_excluded_assistant());
+    assert!(
+        !valid.is_excluded_from_context(),
+        "valid model with Stop reason must stay in context"
+    );
 }
 
 #[test]
@@ -320,6 +343,30 @@ fn stub_model_info() -> ModelInfo {
     }
 }
 
+fn recording_sink(events: &Arc<Mutex<Vec<ModelStreamEvent>>>) -> pcode_model::ModelStreamSink {
+    let sink_events = Arc::clone(events);
+    Arc::new(move |ev| {
+        let sink_events = Arc::clone(&sink_events);
+        Box::pin(async move {
+            if let Ok(mut guard) = sink_events.lock() {
+                guard.push(ev);
+            }
+        })
+    })
+}
+
+fn stub_provider(
+    info: ModelInfo,
+    tag: &str,
+    captured: &Arc<Mutex<Option<JsonValue>>>,
+) -> Arc<StubProvider> {
+    Arc::new(StubProvider {
+        info,
+        tag: tag.to_owned(),
+        captured_payload: Arc::clone(captured),
+    })
+}
+
 #[tokio::test]
 async fn model_router_supports_dynamic_register_override_streaming_and_on_payload() {
     assert_send_sync::<ModelRouter>();
@@ -329,37 +376,25 @@ async fn model_router_supports_dynamic_register_override_streaming_and_on_payloa
     let model_ref = info.model_ref().expect("valid model_ref");
     let captured = Arc::new(Mutex::new(None));
 
-    let v1 = Arc::new(StubProvider {
-        info: info.clone(),
-        tag: "v1".to_owned(),
-        captured_payload: Arc::clone(&captured),
-    });
-    assert!(
-        router
-            .register("anthropic", v1)
-            .expect("register v1")
-            .is_none()
-    );
+    let prev = router
+        .register("anthropic", stub_provider(info.clone(), "v1", &captured))
+        .expect("register v1");
+    assert!(prev.is_none(), "initial register must return None");
     assert_eq!(
         router.model_info(&model_ref).expect("model_info"),
-        Some(info.clone())
+        Some(info.clone()),
+        "registered model_info mismatch"
     );
-
-    let v2 = Arc::new(StubProvider {
-        info,
-        tag: "v2".to_owned(),
-        captured_payload: Arc::clone(&captured),
-    });
+    let replaced = router
+        .register("anthropic", stub_provider(info, "v2", &captured))
+        .expect("override with v2");
     assert!(
-        router
-            .register("anthropic", v2)
-            .expect("override with v2")
-            .is_some()
+        replaced.is_some(),
+        "override register must return previous provider"
     );
 
     let mut req = ModelRequest::new(model_ref.clone(), vec![ModelMessage::user_text("hi")]);
     req.cache_retention = Some(CacheRetention::Short);
-
     let opts = ModelCallOptions {
         cancel: CancelToken::never(),
         on_payload: Some(Arc::new(|model_info, mut payload| {
@@ -374,24 +409,16 @@ async fn model_router_supports_dynamic_register_override_streaming_and_on_payloa
     };
 
     let events = Arc::new(Mutex::new(Vec::new()));
-    let sink_events = Arc::clone(&events);
     let response = router
-        .complete_streaming(
-            &req,
-            &opts,
-            Arc::new(move |ev| {
-                let sink_events = Arc::clone(&sink_events);
-                Box::pin(async move {
-                    if let Ok(mut guard) = sink_events.lock() {
-                        guard.push(ev);
-                    }
-                })
-            }),
-        )
+        .complete_streaming(&req, &opts, recording_sink(&events))
         .await
         .expect("streaming completion succeeds");
 
-    assert_eq!(response.message.text_content(), "reply-from-v2");
+    assert_eq!(
+        response.message.text_content(),
+        "reply-from-v2",
+        "override provider must handle request"
+    );
     let observed_payload = captured
         .lock()
         .expect("lock captured payload")
@@ -401,32 +428,39 @@ async fn model_router_supports_dynamic_register_override_streaming_and_on_payloa
         observed_payload
             .get("injectedApi")
             .and_then(JsonValue::as_str),
-        Some("anthropic-messages")
+        Some("anthropic-messages"),
+        "on_payload transform must mutate wire payload"
     );
-
-    let recorded_events = events.lock().expect("lock events").clone();
     assert_eq!(
-        recorded_events,
+        events.lock().expect("lock events").clone(),
         vec![
             ModelStreamEvent::ThinkingDelta {
+                content_index: 0,
                 delta: "reasoning step".to_owned()
             },
+            ModelStreamEvent::ThinkingEnd { content_index: 0 },
             ModelStreamEvent::TextDelta {
+                content_index: 1,
                 delta: "reply-from-v2".to_owned()
             },
-        ]
+            ModelStreamEvent::TextEnd { content_index: 1 },
+        ],
+        "default complete_streaming must emit indexed delta and end events"
     );
-
     assert!(
         router
             .unregister("anthropic")
             .expect("unregister")
-            .is_some()
+            .is_some(),
+        "unregister must return removed provider"
     );
-    assert!(matches!(
-        router.resolve(&model_ref),
-        Err(ModelProviderError::ProviderNotFound { .. })
-    ));
+    assert!(
+        matches!(
+            router.resolve(&model_ref),
+            Err(ModelProviderError::ProviderNotFound { .. })
+        ),
+        "unregistered provider must fail resolve"
+    );
 }
 
 struct EmptyTextProvider(ModelInfo);
@@ -534,43 +568,291 @@ fn message_block_and_predicate_helpers_are_exact() {
 }
 
 #[test]
-fn parsed_message_and_pico_usd_arithmetic_handle_boundaries() {
-    let raw_asst_empty_model = json!({
-        "role": "assistant",
-        "model": "",
-        "stopReason": "stop",
-        "content": [{"type": "toolCall", "id": "id1", "name": "n1"}]
-    });
-    assert!(ParsedMessage::parse(&raw_asst_empty_model).is_excluded_assistant());
-    let raw_asst_non_tool = json!({
-        "role": "assistant",
-        "model": "claude",
-        "stopReason": "stop",
-        "content": [{"type": "text", "text": "hello"}]
-    });
-    assert!(!ParsedMessage::parse(&raw_asst_non_tool).is_excluded_assistant());
-    if let ParsedMessage::Assistant { tool_calls, .. } = ParsedMessage::parse(&raw_asst_non_tool) {
-        assert_eq!(tool_calls, []);
-    } else {
-        panic!("expected assistant");
-    }
-
+fn pico_usd_arithmetic_and_model_ref_qualified_name_handle_boundaries() {
     let mref = ModelRef::parse("openai/gpt-5").expect("valid ref");
-    assert_eq!(mref.qualified_name(), "openai/gpt-5");
+    assert_eq!(
+        mref.qualified_name(),
+        "openai/gpt-5",
+        "qualified name mismatch"
+    );
 
-    assert_eq!(PicoUsd::from_usd_f64(f64::NAN), None);
-    assert_eq!(PicoUsd::from_usd_f64(-1.0), None);
-    assert_eq!(PicoUsd::from_usd_f64(f64::INFINITY), None);
-    assert_eq!(PicoUsd::from_usd_f64(1e20), None);
+    assert_eq!(
+        PicoUsd::from_usd_f64(f64::NAN),
+        None,
+        "NaN must be rejected"
+    );
+    assert_eq!(
+        PicoUsd::from_usd_f64(-1.0),
+        None,
+        "negative USD must be rejected"
+    );
+    assert_eq!(
+        PicoUsd::from_usd_f64(f64::INFINITY),
+        None,
+        "infinity must be rejected"
+    );
+    assert_eq!(
+        PicoUsd::from_usd_f64(1e20),
+        None,
+        "overflow USD must be rejected"
+    );
     assert_eq!(
         PicoUsd::from_usd_f64(1.5),
-        Some(PicoUsd::from_pico(1_500_000_000_000))
+        Some(PicoUsd::from_pico(1_500_000_000_000)),
+        "1.5 USD conversion mismatch"
     );
     let a = PicoUsd::from_pico(10);
     let b = PicoUsd::from_pico(25);
-    assert_eq!(a.checked_add(b), Some(PicoUsd::from_pico(35)));
-    assert_eq!(PicoUsd::from_pico(u64::MAX).checked_add(a), None);
-    assert_eq!(a + b, PicoUsd::from_pico(35));
+    assert_eq!(
+        a.checked_add(b),
+        Some(PicoUsd::from_pico(35)),
+        "checked_add sum mismatch"
+    );
+    assert_eq!(
+        PicoUsd::from_pico(u64::MAX).checked_add(a),
+        None,
+        "checked_add must return None on overflow"
+    );
+    assert_eq!(a + b, PicoUsd::from_pico(35), "Add sum mismatch");
+}
+
+struct MixedBlocksProvider {
+    info: ModelInfo,
+    content: Vec<AssistantContentBlock>,
+}
+
+impl ModelProvider for MixedBlocksProvider {
+    fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+        (model_id == self.info.model_id).then(|| self.info.clone())
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _options: &'a ModelCallOptions,
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
+        let content = self.content.clone();
+        Box::pin(async move {
+            Ok(ModelResponse {
+                message: AssistantMessage {
+                    api: self.info.api.clone(),
+                    provider: self.info.provider.clone(),
+                    model: self.info.model_id.clone(),
+                    content,
+                    stop_reason: AssistantStopReason::ToolUse,
+                    ..AssistantMessage::default()
+                },
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn complete_streaming_default_fallback_emits_indexed_events_for_mixed_blocks() {
+    let info = stub_model_info();
+    let mut tool_args = JsonObject::new();
+    tool_args.insert("path".to_owned(), json!("src/lib.rs"));
+    tool_args.insert("line".to_owned(), json!(42));
+    tool_args.insert("nested".to_owned(), json!({ "recursive": true }));
+
+    let provider = MixedBlocksProvider {
+        info: info.clone(),
+        content: vec![
+            AssistantContentBlock::text("let me check"),
+            AssistantContentBlock::Thinking(ThinkingBlock {
+                thinking: "need to read file".to_owned(),
+                thinking_signature: Some("sig-abc".to_owned()),
+                redacted: false,
+            }),
+            AssistantContentBlock::ToolCall(ToolCallBlock::new(
+                "call-99",
+                "read_file",
+                tool_args.clone(),
+            )),
+        ],
+    };
+
+    let req = ModelRequest::new(
+        info.model_ref().expect("valid ref"),
+        vec![ModelMessage::user_text("inspect")],
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _resp = provider
+        .complete_streaming(&req, &ModelCallOptions::default(), recording_sink(&events))
+        .await
+        .expect("default complete_streaming succeeds");
+
+    let recorded = events.lock().expect("lock events").clone();
+    assert_eq!(recorded.len(), 8, "expected 8 events for 3 mixed blocks");
+    assert_eq!(
+        recorded.get(0..6),
+        Some(
+            [
+                ModelStreamEvent::TextDelta {
+                    content_index: 0,
+                    delta: "let me check".to_owned(),
+                },
+                ModelStreamEvent::TextEnd { content_index: 0 },
+                ModelStreamEvent::ThinkingDelta {
+                    content_index: 1,
+                    delta: "need to read file".to_owned(),
+                },
+                ModelStreamEvent::ThinkingSignature {
+                    content_index: 1,
+                    signature: "sig-abc".to_owned(),
+                },
+                ModelStreamEvent::ThinkingEnd { content_index: 1 },
+                ModelStreamEvent::ToolCallStart {
+                    content_index: 2,
+                    id: "call-99".to_owned(),
+                    name: "read_file".to_owned(),
+                },
+            ]
+            .as_slice()
+        ),
+        "events 0..6 must match indexed text, thinking, and tool call start sequence"
+    );
+    match recorded.get(6) {
+        Some(ModelStreamEvent::ToolCallDelta {
+            content_index,
+            id,
+            arguments_delta,
+        }) => {
+            assert_eq!(*content_index, 2, "ToolCallDelta content_index mismatch");
+            assert_eq!(id, "call-99", "ToolCallDelta id mismatch");
+            let parsed_args: JsonObject =
+                serde_json::from_str(arguments_delta).expect("arguments_delta must be valid JSON");
+            assert_eq!(
+                parsed_args, tool_args,
+                "ToolCallDelta JSON must match call.arguments"
+            );
+        }
+        other => panic!("expected ToolCallDelta at event 6, got {other:?}"),
+    }
+    assert_eq!(
+        recorded.get(7),
+        Some(&ModelStreamEvent::ToolCallEnd {
+            content_index: 2,
+            id: "call-99".to_owned(),
+        }),
+        "event 7 must be ToolCallEnd at index 2"
+    );
+}
+
+#[tokio::test]
+async fn complete_streaming_skips_empty_thinking_delta_but_emits_signature_and_end() {
+    let info = stub_model_info();
+    let provider = MixedBlocksProvider {
+        info: info.clone(),
+        content: vec![AssistantContentBlock::Thinking(ThinkingBlock {
+            thinking: String::new(),
+            thinking_signature: Some("redacted-sig".to_owned()),
+            redacted: true,
+        })],
+    };
+    let req = ModelRequest::new(
+        info.model_ref().expect("valid ref"),
+        vec![ModelMessage::user_text("think")],
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev_sink = Arc::clone(&events);
+    let _resp = provider
+        .complete_streaming(
+            &req,
+            &ModelCallOptions::default(),
+            Arc::new(move |ev| {
+                let ev_sink = Arc::clone(&ev_sink);
+                Box::pin(async move {
+                    if let Ok(mut guard) = ev_sink.lock() {
+                        guard.push(ev);
+                    }
+                })
+            }),
+        )
+        .await
+        .expect("streaming redacted thinking succeeds");
+
+    assert_eq!(
+        events.lock().expect("lock events").clone(),
+        vec![
+            ModelStreamEvent::ThinkingSignature {
+                content_index: 0,
+                signature: "redacted-sig".to_owned(),
+            },
+            ModelStreamEvent::ThinkingEnd { content_index: 0 },
+        ],
+        "empty thinking must skip ThinkingDelta while preserving signature and end"
+    );
+}
+
+#[test]
+fn model_stream_event_roundtrips_all_eight_variants() {
+    let variants = [
+        (
+            ModelStreamEvent::TextDelta {
+                content_index: 0,
+                delta: "hi".to_owned(),
+            },
+            "textDelta",
+        ),
+        (ModelStreamEvent::TextEnd { content_index: 0 }, "textEnd"),
+        (
+            ModelStreamEvent::ThinkingDelta {
+                content_index: 1,
+                delta: "plan".to_owned(),
+            },
+            "thinkingDelta",
+        ),
+        (
+            ModelStreamEvent::ThinkingSignature {
+                content_index: 1,
+                signature: "sig".to_owned(),
+            },
+            "thinkingSignature",
+        ),
+        (
+            ModelStreamEvent::ThinkingEnd { content_index: 1 },
+            "thinkingEnd",
+        ),
+        (
+            ModelStreamEvent::ToolCallStart {
+                content_index: 2,
+                id: "c1".to_owned(),
+                name: "bash".to_owned(),
+            },
+            "toolCallStart",
+        ),
+        (
+            ModelStreamEvent::ToolCallDelta {
+                content_index: 2,
+                id: "c1".to_owned(),
+                arguments_delta: r#"{"cmd":"pwd"}"#.to_owned(),
+            },
+            "toolCallDelta",
+        ),
+        (
+            ModelStreamEvent::ToolCallEnd {
+                content_index: 2,
+                id: "c1".to_owned(),
+            },
+            "toolCallEnd",
+        ),
+    ];
+
+    for (event, expected_tag) in variants {
+        let encoded = serde_json::to_value(&event).expect("serialize ModelStreamEvent");
+        assert_eq!(
+            encoded.get("type").and_then(JsonValue::as_str),
+            Some(expected_tag),
+            "ModelStreamEvent wire type tag mismatch for {expected_tag}"
+        );
+        let decoded: ModelStreamEvent =
+            serde_json::from_value(encoded).expect("deserialize ModelStreamEvent");
+        assert_eq!(
+            decoded, event,
+            "ModelStreamEvent serde roundtrip mismatch for {expected_tag}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -605,7 +887,11 @@ async fn router_lists_providers_skips_empty_stream_chunks_and_errors_on_missing_
         )
         .await
         .expect("stream empty text");
-    assert_eq!(events.lock().expect("lock").len(), 0);
+    assert_eq!(
+        events.lock().expect("lock").clone(),
+        vec![ModelStreamEvent::TextEnd { content_index: 0 }],
+        "empty text block must skip TextDelta and still emit TextEnd"
+    );
 
     let missing_handle = DeferredHandle {
         provider: "missing".to_owned(),

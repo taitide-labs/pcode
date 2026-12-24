@@ -1,7 +1,47 @@
+mod serde_arc_memos;
+
 use pcode_delta::JsonValue;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use crate::{ConversationId, EntryId, TaskId, TaskStatus};
+use crate::{
+    AbortReason, ContractError, ConversationId, EntryId, ModelMessage, SignalMemoEntry, TaskId,
+    TaskStatus, signal_memo_key, task::TaskEnvelopeState,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationParent {
+    pub conversation_id: ConversationId,
+    pub at: EntryId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationOwner {
+    pub conversation_id: ConversationId,
+    pub task_id: TaskId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-way conversation ownership: ownerless or task-owned"
+)]
+pub enum ConversationOwnership {
+    Ownerless,
+    Task(ConversationOwner),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRecord {
+    pub id: ConversationId,
+    pub parent: Option<ConversationParent>,
+    pub owner: Option<ConversationOwner>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
@@ -12,7 +52,7 @@ pub enum ContextEdit {
     },
     Replace {
         target: EntryId,
-        messages: Vec<JsonValue>,
+        messages: Vec<ModelMessage>,
     },
 }
 
@@ -22,7 +62,7 @@ pub struct EntryRecord {
     pub id: EntryId,
     pub conversation_id: ConversationId,
     pub kind: String,
-    pub model: Option<Vec<JsonValue>>,
+    pub model: Option<Vec<ModelMessage>>,
     pub data: Option<JsonValue>,
     pub head: Option<EntryId>,
     pub edits: Vec<ContextEdit>,
@@ -44,7 +84,7 @@ pub enum EntryHead {
 #[serde(rename_all = "camelCase")]
 pub struct EntryDraft {
     pub kind: String,
-    pub model: Option<Vec<JsonValue>>,
+    pub model: Option<Vec<ModelMessage>>,
     pub data: Option<JsonValue>,
     pub head: Option<EntryHead>,
     pub edits: Vec<ContextEdit>,
@@ -147,6 +187,7 @@ pub struct SubmissionNotify {
     pub key: String,
 }
 
+/// Durable persisted state record for a structured-concurrency task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
@@ -155,12 +196,62 @@ pub struct TaskRecord {
     pub kind: String,
     pub version: u32,
     pub input: JsonValue,
-    pub status: TaskStatus,
-    pub state_data: JsonValue,
+    pub envelope: TaskEnvelopeState,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_arc_memos"
+    )]
+    pub memos: Arc<BTreeMap<String, JsonValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<AbortReason>,
+    #[serde(default)]
+    pub abandon_on_restart: bool,
     pub owner_task_id: Option<TaskId>,
     pub background: bool,
     pub abort_requested: bool,
     pub restarts: u32,
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
+}
+
+impl TaskRecord {
+    /// Returns the coarse [`TaskStatus`] derived from [`Self::envelope`].
+    #[must_use]
+    pub const fn status(&self) -> TaskStatus {
+        self.envelope.status()
+    }
+
+    /// Reads and decodes a structured signal memo entry for `(signal, key)` if present.
+    pub fn get_signal_memo(
+        &self,
+        signal: &str,
+        key: &str,
+    ) -> Result<Option<SignalMemoEntry>, ContractError> {
+        let memo_key = signal_memo_key(signal, key);
+        let Some(raw) = self.memos.get(&memo_key) else {
+            return Ok(None);
+        };
+        SignalMemoEntry::deserialize(raw).map(Some).map_err(|err| {
+            ContractError::InvalidSignalPayload {
+                detail: format!("invalid signal memo `{memo_key}`: {err}"),
+            }
+        })
+    }
+
+    /// Encodes and stores a structured signal memo entry for `(signal, key)`.
+    pub fn set_signal_memo(
+        &mut self,
+        signal: &str,
+        key: &str,
+        entry: &SignalMemoEntry,
+    ) -> Result<(), ContractError> {
+        let memo_key = signal_memo_key(signal, key);
+        let encoded =
+            serde_json::to_value(entry).map_err(|err| ContractError::InvalidSignalPayload {
+                detail: err.to_string(),
+            })?;
+        Arc::make_mut(&mut self.memos).insert(memo_key, encoded);
+        Ok(())
+    }
 }

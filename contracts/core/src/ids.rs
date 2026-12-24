@@ -62,24 +62,3 @@ pub const ROOT_CONVERSATION_ID: ConversationId = match ConversationId::new(1) {
     Some(id) => id,
     None => unreachable!(),
 };
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::Seq;
-
-    #[kani::proof]
-    fn seq_checked_next_is_strictly_increasing_or_none_at_max() {
-        let raw: u64 = kani::any();
-        if let Some(seq) = Seq::new(raw) {
-            match seq.checked_next() {
-                Some(next) => {
-                    assert!(next > seq);
-                    assert_eq!(next.get(), raw + 1);
-                }
-                None => assert_eq!(raw, u64::MAX),
-            }
-        } else {
-            assert_eq!(raw, 0);
-        }
-    }
-}

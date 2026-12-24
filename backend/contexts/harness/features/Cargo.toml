@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+jsonschema.workspace = true
 pcode-contracts-core.workspace = true
 pcode-delta.workspace = true
 pcode-durable-engine.workspace = true

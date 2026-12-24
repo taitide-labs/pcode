@@ -234,11 +234,38 @@ impl fmt::Debug for ModelCallOptions {
 #[serde(tag = "type", rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum ModelStreamEvent {
-    TextDelta { delta: String },
-    ThinkingDelta { delta: String },
-    ThinkingSignature { signature: String },
-    ToolCallStart { id: String, name: String },
-    ToolCallDelta { id: String, arguments_delta: String },
+    TextDelta {
+        content_index: usize,
+        delta: String,
+    },
+    TextEnd {
+        content_index: usize,
+    },
+    ThinkingDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ThinkingSignature {
+        content_index: usize,
+        signature: String,
+    },
+    ThinkingEnd {
+        content_index: usize,
+    },
+    ToolCallStart {
+        content_index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallDelta {
+        content_index: usize,
+        id: String,
+        arguments_delta: String,
+    },
+    ToolCallEnd {
+        content_index: usize,
+        id: String,
+    },
 }
 
 pub type ModelStreamSink = Arc<dyn Fn(ModelStreamEvent) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -282,36 +309,62 @@ pub trait ModelProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
         Box::pin(async move {
             let response = self.complete(request, options).await?;
-            for block in &response.message.content {
+            for (content_index, block) in response.message.content.iter().enumerate() {
                 match block {
-                    AssistantContentBlock::Text(text) if !text.text.is_empty() => {
-                        sink(ModelStreamEvent::TextDelta {
-                            delta: text.text.clone(),
-                        })
-                        .await;
+                    AssistantContentBlock::Text(text) => {
+                        if !text.text.is_empty() {
+                            sink(ModelStreamEvent::TextDelta {
+                                content_index,
+                                delta: text.text.clone(),
+                            })
+                            .await;
+                        }
+                        sink(ModelStreamEvent::TextEnd { content_index }).await;
                     }
                     AssistantContentBlock::Thinking(thinking) => {
                         if !thinking.thinking.is_empty() {
                             sink(ModelStreamEvent::ThinkingDelta {
+                                content_index,
                                 delta: thinking.thinking.clone(),
                             })
                             .await;
                         }
                         if let Some(ref signature) = thinking.thinking_signature {
                             sink(ModelStreamEvent::ThinkingSignature {
+                                content_index,
                                 signature: signature.clone(),
                             })
                             .await;
                         }
+                        sink(ModelStreamEvent::ThinkingEnd { content_index }).await;
                     }
                     AssistantContentBlock::ToolCall(call) => {
                         sink(ModelStreamEvent::ToolCallStart {
+                            content_index,
                             id: call.id.clone(),
                             name: call.name.clone(),
                         })
                         .await;
+                        let arguments_delta =
+                            serde_json::to_string(&call.arguments).map_err(|err| {
+                                ModelProviderError::fatal(format!(
+                                    "failed to serialize tool call `{}` arguments: {err}",
+                                    call.name
+                                ))
+                            })?;
+                        sink(ModelStreamEvent::ToolCallDelta {
+                            content_index,
+                            id: call.id.clone(),
+                            arguments_delta,
+                        })
+                        .await;
+                        sink(ModelStreamEvent::ToolCallEnd {
+                            content_index,
+                            id: call.id.clone(),
+                        })
+                        .await;
                     }
-                    AssistantContentBlock::Text(_) => {}
+                    _ => {}
                 }
             }
             Ok(response)
