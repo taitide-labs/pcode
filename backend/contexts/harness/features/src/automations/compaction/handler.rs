@@ -130,7 +130,7 @@ impl CompactionTaskHandler {
         let resolved = self.extensions.resolve_agent(&agent);
         let mut decision = None;
         if !resolved.hooks.is_empty() {
-            let (active_entries, _derived) = self.context_cache.active_context(cid).await?;
+            let active_entries = self.context_cache.active_entries(cid).await?;
             let entries: Vec<EntryRecord> = active_entries
                 .into_iter()
                 .filter(|entry| entry.id < selection.first_kept)

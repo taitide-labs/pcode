@@ -1337,7 +1337,7 @@ async fn wrap_tool_forwards_park_ticket_and_precompiles_json_schemas_fail_fast()
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "seeds 5000 pairs of typed messages, warms cache, and verifies zero entry scans and SQLite integrity"
+    reason = "seeds 5000 pairs, warms cache, and verifies zero entry scans and SQLite integrity (heap byte budget enforced by benches/benches/e2e_harness_bench.rs)"
 )]
 async fn turn_depth_5000_warm_cache_performs_zero_entry_scans_and_keeps_integrity() {
     bind_matrix_case("HARNESS-L1-TURN-DEPTH-5000-HEAP-BUDGET");

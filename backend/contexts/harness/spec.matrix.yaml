@@ -47,7 +47,7 @@ cases:
     summary: 基于统一调度核与严格 Reporter 预言机的多轮随机 Seeded DST 全不变量通过
   - id: HARNESS-L1-TURN-DEPTH-5000-HEAP-BUDGET
     layer: L1
-    summary: 深度 5000 热缓存回合共享上下文零深拷贝且单轮堆分配受限于个位数 MB 预算
+    summary: 深度 5000 热缓存回合零底层条目读与完整性守卫（单轮堆分配字节红线由 benches/e2e_harness_bench.rs 承担）
   - id: HARNESS-L2-EXT-WRITE-OPS-COMPLETE
     layer: L2
     summary: 12 项 ExtensionWriteOp 完整原子执行且 ForkConversation 与 CreateOwnedConversation 共用 LocalConvRef 空间

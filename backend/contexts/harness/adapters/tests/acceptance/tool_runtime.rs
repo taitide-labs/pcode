@@ -4,7 +4,7 @@ use pcode_durable_engine::ConversationOwnership;
 use pcode_extension::{
     BeforeToolDecision, BoxFuture, ExtensionBundle, ExtensionError, ExtensionHooks,
     ExtensionMetadata, HookContext, ReplayPolicy, SignalSpec, ToolDescriptor, ToolExecutionContext,
-    ToolExecutionOutput, ToolHandler, ToolHookCall, ToolWrapContext,
+    ToolExecutionOutput, ToolHandler, ToolHookCall,
 };
 use pcode_harness_domain::ToolCallBlock;
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, ToolExecutionMode, WhenBusy};

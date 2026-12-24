@@ -383,9 +383,6 @@ impl StreamingJsonParser {
 
     fn finish_object_key(&mut self) -> Result<(), DeltaError> {
         let key = mem::take(&mut self.token_buf);
-        if key.is_empty() {
-            return Err(invalid_streaming_json("empty object key is not permitted"));
-        }
         let path_key = PathKey::try_new(key)?;
         self.path_suffix.push(Segment::Key(path_key));
         self.set_top_frame(Frame::Object(ObjExpect::Colon))

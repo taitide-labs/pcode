@@ -635,11 +635,35 @@ fn execute_tool_chain_forwards_park_ticket_through_outer_wrapper() {
     );
     match park_out {
         ToolExecutionOutput::Park(ticket) => {
+            assert_eq!(ticket.call_id(), "c-park", "ticket.call_id() mismatch");
             assert_eq!(ticket.park(), &sleep_park, "ticket.park() mismatch");
             assert_eq!(
-                ticket.into_park(),
+                ticket
+                    .into_park_for_call("c-park")
+                    .expect("matching call_id must unpack"),
                 sleep_park,
-                "ticket.into_park() mismatch"
+                "ticket.into_park_for_call() mismatch"
+            );
+        }
+        ToolExecutionOutput::Result { .. } => panic!("expected Park(ticket) output"),
+    }
+
+    let mismatched_out = poll_ready(execute_tool_chain(
+        leaf.as_ref(),
+        &wrappers,
+        &park_args,
+        &ctx,
+    ))
+    .expect("park future resolves synchronously")
+    .expect("park chain succeeds");
+    match mismatched_out {
+        ToolExecutionOutput::Park(ticket) => {
+            let err = ticket
+                .into_park_for_call("c-other")
+                .expect_err("mismatched call_id must be rejected");
+            assert!(
+                err.to_string().contains("c-park") && err.to_string().contains("c-other"),
+                "mismatch error should identify both call_ids, got: {err}"
             );
         }
         ToolExecutionOutput::Result { .. } => panic!("expected Park(ticket) output"),

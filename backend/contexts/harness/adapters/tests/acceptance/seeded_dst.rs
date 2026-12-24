@@ -12,9 +12,9 @@ use pcode_contracts_core::AbortScope;
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{ConversationId, ConversationOwnership, EntryDraft, Storage};
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, HookContext, NestedToolOutcome,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, NestedToolOutcome,
     NestedToolRequest, ReplayPolicy, ToolDescriptor, ToolExecutionContext, ToolExecutionOutput,
-    ToolHandler, ToolPark, ToolWrapContext,
+    ToolHandler, ToolPark,
 };
 use pcode_harness_adapters::{FakeModelProvider, Harness};
 use pcode_harness_public::{

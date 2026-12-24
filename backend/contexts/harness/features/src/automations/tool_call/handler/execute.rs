@@ -125,6 +125,37 @@ async fn commit_tool_park(
         .await
 }
 
+fn invalid_park_ticket_output(
+    handler: &ToolTaskHandler,
+    cid: ConversationId,
+    tid: TaskId,
+    call_id: &str,
+    err: &pcode_extension::ExtensionError,
+) -> (ToolExecutionOutput, ToolInvokeOutcome) {
+    let msg = err.to_string();
+    handler.reporter.emit_extension_error(
+        Some(cid),
+        Some(tid),
+        Some(call_id.to_owned()),
+        msg.clone(),
+    );
+    (
+        ToolExecutionOutput::Result {
+            output: Some(vec![ToolResultContentBlock::text(msg.clone())]),
+            structured_output: None,
+            details: None,
+            diagnostics: vec![ToolDiagnostic::error(
+                msg,
+                Some("invalid_park_ticket".to_owned()),
+            )],
+            usage: None,
+            is_error: true,
+            control: ToolControl::default(),
+        },
+        ToolInvokeOutcome::Failed,
+    )
+}
+
 async fn invoke_tool_handler(
     tool: &Arc<ResolvedTool>,
     args: &JsonObject,
@@ -367,36 +398,38 @@ pub(super) async fn execute_committed_intent(
     );
 
     let (output, invoke_outcome) = invoke_tool_handler(&tool, &args, &*ctx).await;
-    match output {
-        ToolExecutionOutput::Park(ticket) => {
-            commit_tool_park(cid, tid, tool_name, args, ticket.into_park(), runtime).await
-        }
-        result_out @ ToolExecutionOutput::Result { .. } => {
-            let payload = build_executed_payload(
-                &handler.session,
-                ExecutedPayloadInput {
-                    cid,
-                    tid,
-                    call_id,
-                    tool_name,
-                    arguments: args,
-                    parent,
-                    ctx: &*ctx,
-                    output: result_out,
-                    invoke_outcome,
-                },
-            )
-            .await?;
-            commit_tool_result(
-                handler,
-                task,
-                &input,
-                &resolved,
-                Some(&tool),
-                payload,
-                runtime,
-            )
-            .await
-        }
-    }
+    let (result_out, invoke_outcome) = match output {
+        ToolExecutionOutput::Park(ticket) => match ticket.into_park_for_call(&call_id) {
+            Ok(park) => {
+                return commit_tool_park(cid, tid, tool_name, args, park, runtime).await;
+            }
+            Err(err) => invalid_park_ticket_output(handler, cid, tid, &call_id, &err),
+        },
+        result_out @ ToolExecutionOutput::Result { .. } => (result_out, invoke_outcome),
+    };
+    let payload = build_executed_payload(
+        &handler.session,
+        ExecutedPayloadInput {
+            cid,
+            tid,
+            call_id,
+            tool_name,
+            arguments: args,
+            parent,
+            ctx: &*ctx,
+            output: result_out,
+            invoke_outcome,
+        },
+    )
+    .await?;
+    commit_tool_result(
+        handler,
+        task,
+        &input,
+        &resolved,
+        Some(&tool),
+        payload,
+        runtime,
+    )
+    .await
 }

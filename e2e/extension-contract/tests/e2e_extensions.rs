@@ -1414,7 +1414,6 @@ impl pcode_extension::ToolHandler for TypedAgentPatchTool {
         'a,
         Result<pcode_extension::ToolExecutionOutput, pcode_extension::ExtensionError>,
     > {
-        use pcode_extension::ToolWrapContext as _;
         Box::pin(async move {
             let mut batch = pcode_extension::ExtensionCommitBatch::new();
             let create_patch = AgentPatch {

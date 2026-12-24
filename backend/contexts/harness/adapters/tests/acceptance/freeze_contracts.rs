@@ -15,8 +15,8 @@ use pcode_extension::{
     ExtensionTaskHandler, ExtensionTaskRuntime, ExtensionTaskStep, HarnessReport, HookContext,
     NestedToolOutcome, NestedToolRequest, OnAbortPolicy, PromptInput, PromptSectionHandler,
     ReplayPolicy, ReportKind, SignalSpec, ToolDescriptor, ToolExecutionContext,
-    ToolExecutionOutput, ToolHandler, ToolHookCall, ToolSubjectOutcome, ToolWrapContext,
-    ToolWrapper, UserContentBlock, WhenBusy, WhenIdle,
+    ToolExecutionOutput, ToolHandler, ToolHookCall, ToolSubjectOutcome, ToolWrapper,
+    UserContentBlock, WhenBusy, WhenIdle,
 };
 use pcode_harness_adapters::{FakeModelProvider, Harness, HarnessHostOptions};
 use pcode_harness_domain::{DOC_NESTED_CALL, HarnessError};
