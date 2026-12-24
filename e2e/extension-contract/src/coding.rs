@@ -47,7 +47,7 @@ impl ToolHandler for ReadFileTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let path = arguments
             .get("path")
@@ -108,7 +108,7 @@ impl ToolHandler for WriteFileTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let path = arguments
             .get("path")

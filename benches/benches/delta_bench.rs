@@ -67,8 +67,9 @@ fn diff_and_apply_large_live_doc(bencher: divan::Bencher<'_, '_>, tool_slots: us
 
 #[divan::bench(args = [50, 200], sample_count = 10, sample_size = 1)]
 fn delta_streaming_tool_call_args(bencher: divan::Bencher<'_, '_>, chunks: usize) {
-    let mut events = Vec::with_capacity(chunks.saturating_add(1));
+    let mut events = Vec::with_capacity(chunks.saturating_add(2));
     events.push(ModelStreamEvent::ToolCallStart {
+        content_index: 0,
         id: "call-1".to_owned(),
         name: "write_file".to_owned(),
     });
@@ -80,21 +81,26 @@ fn delta_streaming_tool_call_args(bencher: divan::Bencher<'_, '_>, chunks: usize
             ""
         };
         events.push(ModelStreamEvent::ToolCallDelta {
+            content_index: 0,
             id: "call-1".to_owned(),
             arguments_delta: format!(
                 "{prefix}\"field_{i}\":\"payload chunk value {i} with representative content\"{suffix}"
             ),
         });
     }
+    events.push(ModelStreamEvent::ToolCallEnd {
+        content_index: 0,
+        id: "call-1".to_owned(),
+    });
 
     bencher
         .with_inputs(|| LiveState {
-            generation_message: Some(LiveGenerationMessage {
-                api: "fake-api".to_owned(),
-                provider: "fake-provider".to_owned(),
-                model: "bench-model".to_owned(),
-                ..LiveGenerationMessage::default()
-            }),
+            generation_message: Some(LiveGenerationMessage::new(
+                "fake-api",
+                "fake-provider",
+                "bench-model",
+                None,
+            )),
             ..LiveState::default()
         })
         .bench_values(|mut live| {

@@ -1,9 +1,10 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
-    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, ExtensionNamespace, JoinPolicy,
-    NestedToolExecutionResult, NestedToolOutcome, NestedToolRequest, ReplayPolicy, TaskId,
-    TaskOutcome, ToolCaller, ToolControl, ToolDescriptor, ToolExecutionContext,
-    ToolExecutionOutput, ToolHandler, ToolPark, ToolSubjectOutcome,
+    BoxFuture, ExtensionBundle, ExtensionError, ExtensionMetadata, ExtensionNamespace, HookContext,
+    JoinPolicy, NestedToolExecutionResult, NestedToolOutcome, NestedToolRequest, NextTool,
+    ReplayPolicy, TaskId, TaskOutcome, ToolCaller, ToolControl, ToolDescriptor,
+    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark, ToolSubjectOutcome,
+    ToolWrapContext, ToolWrapper,
 };
 use pcode_model::ToolResultContentBlock;
 use serde_json::json;
@@ -57,7 +58,7 @@ impl ToolHandler for HiddenMcpTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let id = arguments.get("id").and_then(JsonValue::as_u64).unwrap_or(0);
         Box::pin(async move {
@@ -95,7 +96,7 @@ impl ToolHandler for DeferredDeployTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async { Ok(ToolExecutionOutput::text("deployed-v1")) })
     }
@@ -117,7 +118,7 @@ impl ToolHandler for DeferredAuditTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async { Ok(ToolExecutionOutput::text("audit-ok")) })
     }
@@ -143,7 +144,7 @@ impl ToolHandler for ToolSearchTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         let query = arguments
             .get("query")
@@ -217,7 +218,7 @@ impl ToolHandler for BatchOrchestratorTool {
     fn execute<'a>(
         &'a self,
         _arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async move {
             let mut args1 = JsonObject::new();
@@ -274,11 +275,11 @@ impl ToolHandler for BatchOrchestratorTool {
                 .await?;
             match async_out {
                 NestedToolOutcome::Handle { task_id } => {
-                    Ok(ToolExecutionOutput::Park(ToolPark::Wait {
+                    Ok(ToolExecutionOutput::Park(ctx.park(ToolPark::Wait {
                         checkpoint: json!({ "asyncTaskId": task_id.get() }),
                         on: vec![task_id],
                         policy: JoinPolicy::AllSettled,
-                    }))
+                    })))
                 }
                 NestedToolOutcome::Completed(res) => Ok(ToolExecutionOutput::text(format!(
                     "{first_text};inline={}",
@@ -290,42 +291,18 @@ impl ToolHandler for BatchOrchestratorTool {
 }
 
 struct CountingToolWrapper {
-    inner: Arc<dyn ToolHandler>,
     counter: Arc<AtomicUsize>,
 }
 
-impl ToolHandler for CountingToolWrapper {
-    fn descriptor(&self) -> ToolDescriptor {
-        self.inner.descriptor()
-    }
-
-    fn prepare_arguments(&self, raw: JsonObject) -> JsonObject {
-        self.inner.prepare_arguments(raw)
-    }
-
+impl ToolWrapper for CountingToolWrapper {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a dyn ToolWrapContext,
+        next: &'a dyn NextTool,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         self.counter.fetch_add(1, Ordering::SeqCst);
-        self.inner.execute(arguments, ctx)
-    }
-
-    fn cancel<'a>(
-        &'a self,
-        arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
-    ) -> BoxFuture<'a, Result<(), ExtensionError>> {
-        self.inner.cancel(arguments, ctx)
-    }
-
-    fn subject(
-        &self,
-        arguments: &JsonObject,
-        outcome: Option<&ToolSubjectOutcome>,
-    ) -> Option<JsonObject> {
-        self.inner.subject(arguments, outcome)
+        next.execute(arguments, ctx)
     }
 }
 
@@ -356,10 +333,9 @@ impl ExtensionBundle for CompositeMcpExtension {
         ]
     }
 
-    fn wrap_tool(&self, tool: Arc<dyn ToolHandler>) -> Arc<dyn ToolHandler> {
-        Arc::new(CountingToolWrapper {
-            inner: tool,
+    fn wrap_tool(&self, _descriptor: &ToolDescriptor) -> Option<Arc<dyn ToolWrapper>> {
+        Some(Arc::new(CountingToolWrapper {
             counter: Arc::clone(&self.wrapped_invocations),
-        })
+        }))
     }
 }

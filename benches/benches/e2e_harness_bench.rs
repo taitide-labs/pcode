@@ -8,9 +8,8 @@ use pcode_delta::JsonValue;
 use pcode_durable_engine::{
     BoxFuture, CommitOptions, ConversationId, ConversationRecord, EntryDraft, NextTaskState,
     ROOT_CONVERSATION_ID, SchedulerOptions, Session, SessionError, SessionOptions, Storage,
-    StorageWrite, TaskCreateOptions, TaskEnvelopeData, TaskEnvelopeState, TaskHandler, TaskId,
-    TaskOutcome, TaskOwnership, TaskRecord, TaskRegistry, TaskRuntime, TaskScheduler, TaskStatus,
-    WakeReason,
+    StorageWrite, TaskCreateOptions, TaskEnvelopeState, TaskHandler, TaskId, TaskOutcome,
+    TaskOwnership, TaskRecord, TaskRegistry, TaskRuntime, TaskScheduler, WakeReason,
 };
 use pcode_durable_sqlite::SqliteStorage;
 use pcode_harness_adapters::{FakeModelProvider, Harness};
@@ -141,9 +140,7 @@ fn seed_history_pairs(
     let model = settings.default_model.model_id().to_owned();
     let mut drafts = Vec::with_capacity(pair_count.saturating_mul(2));
     for i in 0..pair_count {
-        let user_msg = ModelMessage::user_text(format!("user turn {i}"))
-            .to_json()
-            .expect("encode user msg");
+        let user_msg = ModelMessage::user_text(format!("user turn {i}"));
         drafts.push(EntryDraft {
             kind: ENTRY_USER.to_owned(),
             model: Some(vec![user_msg]),
@@ -159,9 +156,7 @@ fn seed_history_pairs(
             content: vec![AssistantContentBlock::text(format!("assistant turn {i}"))],
             stop_reason: AssistantStopReason::Stop,
             ..AssistantMessage::default()
-        })
-        .to_json()
-        .expect("encode assistant msg");
+        });
         drafts.push(EntryDraft {
             kind: ENTRY_ASSISTANT.to_owned(),
             model: Some(vec![assistant_msg]),
@@ -299,24 +294,21 @@ fn setup_terminal_tasks_session(terminal_count: usize) -> (Runtime, Session, Tas
     });
     for i in 0..terminal_count {
         let tid = TaskId::new(u64::try_from(i.saturating_add(2)).expect("u64")).expect("tid");
-        let env = TaskEnvelopeData {
-            state: TaskEnvelopeState::Terminal {
-                outcome: TaskOutcome::Completed {
-                    result: json!({ "i": i }),
-                },
+        let envelope = TaskEnvelopeState::Terminal {
+            outcome: TaskOutcome::Completed {
+                result: json!({ "i": i }),
             },
-            memos: BTreeMap::new(),
-            abort_reason: None,
-            abandon_on_restart: false,
         };
-        let mut record = TaskRecord {
+        let record = TaskRecord {
             id: tid,
             conversation_id: cid,
             kind: "bench.instant".to_owned(),
             version: 1,
             input: json!({}),
-            status: TaskStatus::Terminal,
-            state_data: JsonValue::Null,
+            envelope,
+            memos: Arc::new(BTreeMap::new()),
+            abort_reason: None,
+            abandon_on_restart: false,
             owner_task_id: None,
             background: false,
             abort_requested: false,
@@ -324,11 +316,10 @@ fn setup_terminal_tasks_session(terminal_count: usize) -> (Runtime, Session, Tas
             started_at: Some(1_000),
             ended_at: Some(1_001),
         };
-        env.write_into(&mut record).expect("encode terminal task");
         writes.push(StorageWrite::Task { value: record });
     }
     let _outcome = sqlite
-        .commit(&[writes], &mut |_, _| {})
+        .commit(&[writes.as_slice()], &mut |_, _| {})
         .expect("seed terminal tasks");
 
     let storage: Arc<dyn Storage> = Arc::new(sqlite);

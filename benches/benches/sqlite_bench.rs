@@ -8,8 +8,8 @@ use pcode_delta::{JsonObject, NonEmptyPath, Op, Segment};
 use pcode_durable_core::{
     ConversationDocPolicy, ConversationId, ConversationRecord, DocumentContent, DocumentCreate,
     DocumentId, DocumentPoint, DocumentScope, DocumentScopeKind, DocumentSpec, EntryDraft, EntryId,
-    EntryQuery, EntryRecord, LatestForkPolicy, ROOT_CONVERSATION_ID, ScanOrder, Storage,
-    StorageWrite,
+    EntryQuery, EntryRecord, LatestForkPolicy, ModelMessage, ROOT_CONVERSATION_ID, ScanOrder,
+    Storage, StorageWrite,
 };
 use pcode_durable_engine::{CommitOptions, Persistence, Session, SessionOptions};
 use pcode_durable_sqlite::SqliteStorage;
@@ -78,14 +78,14 @@ fn sqlite_group_commit_entries(bencher: divan::Bencher<'_, '_>, batch_count: usi
     bencher
         .with_inputs(|| {
             let storage = SqliteStorage::open_in_memory().expect("open sqlite");
-            let init = vec![vec![StorageWrite::Conversation {
+            let init = [StorageWrite::Conversation {
                 value: ConversationRecord {
                     id: cid,
                     parent: None,
                     owner: None,
                 },
-            }]];
-            let _outcome = storage.commit(&init, &mut |_, _| {}).expect("seed conv");
+            }];
+            let _outcome = storage.commit(&[&init], &mut |_, _| {}).expect("seed conv");
             let batches: Vec<Vec<StorageWrite>> = (0..batch_count)
                 .map(|i| {
                     let eid = EntryId::new(u64::try_from(i + 2).expect("u64")).expect("eid");
@@ -94,7 +94,7 @@ fn sqlite_group_commit_entries(bencher: divan::Bencher<'_, '_>, batch_count: usi
                             id: eid,
                             conversation_id: cid,
                             kind: "sys.user".to_owned(),
-                            model: Some(vec![json!({ "role": "user", "content": "bench" })]),
+                            model: Some(vec![ModelMessage::user_text("bench")]),
                             data: None,
                             head: None,
                             edits: Vec::new(),
@@ -106,9 +106,8 @@ fn sqlite_group_commit_entries(bencher: divan::Bencher<'_, '_>, batch_count: usi
             (storage, batches)
         })
         .bench_values(|(storage, batches)| {
-            storage
-                .commit(&batches, &mut |_, _| {})
-                .expect("commit batch")
+            let refs: Vec<&[StorageWrite]> = batches.iter().map(Vec::as_slice).collect();
+            storage.commit(&refs, &mut |_, _| {}).expect("commit batch")
         });
 }
 
@@ -119,7 +118,7 @@ fn sqlite_materialize_doc_after_revisions(bencher: divan::Bencher<'_, '_>, revis
     let storage = SqliteStorage::open_in_memory().expect("open sqlite");
     let mut initial = JsonObject::new();
     initial.insert("text".to_owned(), json!(""));
-    let init = vec![vec![
+    let init = [
         StorageWrite::Conversation {
             value: ConversationRecord {
                 id: cid,
@@ -144,8 +143,8 @@ fn sqlite_materialize_doc_after_revisions(bencher: divan::Bencher<'_, '_>, revis
                 value: initial,
             },
         },
-    ]];
-    let _outcome = storage.commit(&init, &mut |_, _| {}).expect("seed doc");
+    ];
+    let _outcome = storage.commit(&[&init], &mut |_, _| {}).expect("seed doc");
 
     let path = NonEmptyPath::single(Segment::key("text").expect("key"));
     for i in 0..revisions {
@@ -165,13 +164,15 @@ fn sqlite_materialize_doc_after_revisions(bencher: divan::Bencher<'_, '_>, revis
                 }],
             }
         };
-        let batch = vec![vec![StorageWrite::DocumentChange {
+        let batch = [StorageWrite::DocumentChange {
             id: did,
             content,
             rev_idx: None,
             prune_prior_revisions: false,
-        }]];
-        let _outcome = storage.commit(&batch, &mut |_, _| {}).expect("commit rev");
+        }];
+        let _outcome = storage
+            .commit(&[&batch], &mut |_, _| {})
+            .expect("commit rev");
     }
 
     bencher.bench(|| {
@@ -199,7 +200,7 @@ fn sqlite_scan_entries_with_sql_pushdown(bencher: divan::Bencher<'_, '_>, total_
                 id: eid,
                 conversation_id: cid,
                 kind: "sys.user".to_owned(),
-                model: Some(vec![json!({ "role": "user", "content": "msg" })]),
+                model: Some(vec![ModelMessage::user_text("msg")]),
                 data: None,
                 head: None,
                 edits: Vec::new(),
@@ -207,7 +208,9 @@ fn sqlite_scan_entries_with_sql_pushdown(bencher: divan::Bencher<'_, '_>, total_
             },
         });
     }
-    let _outcome = storage.commit(&[writes], &mut |_, _| {}).expect("seed");
+    let _outcome = storage
+        .commit(&[writes.as_slice()], &mut |_, _| {})
+        .expect("seed");
 
     let query = EntryQuery {
         conversation_id: cid,
@@ -251,9 +254,7 @@ fn open_seeded_wal_session(
                 id: eid,
                 conversation_id: cid,
                 kind: "sys.user".to_owned(),
-                model: Some(vec![
-                    json!({ "role": "user", "content": format!("seed {i}") }),
-                ]),
+                model: Some(vec![ModelMessage::user_text(format!("seed {i}"))]),
                 data: None,
                 head: None,
                 edits: Vec::new(),
@@ -262,7 +263,7 @@ fn open_seeded_wal_session(
         });
     }
     let _outcome = sqlite
-        .commit(&[writes], &mut |_, _| {})
+        .commit(&[writes.as_slice()], &mut |_, _| {})
         .expect("seed wal db");
     let storage = Arc::new(sqlite);
     let storage_dyn = as_dyn_storage(&storage);
@@ -283,7 +284,7 @@ fn open_seeded_wal_session(
 fn entry_draft(tag: &str) -> EntryDraft {
     EntryDraft {
         kind: "sys.user".to_owned(),
-        model: Some(vec![json!({ "role": "user", "content": tag })]),
+        model: Some(vec![ModelMessage::user_text(tag)]),
         data: None,
         head: None,
         edits: Vec::new(),

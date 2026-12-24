@@ -4,8 +4,8 @@
 )]
 
 use pcode_durable_core::{
-    ConversationId, ConversationRecord, EntryId, EntryRecord, TaskEnvelopeData, TaskEnvelopeState,
-    TaskId, TaskRecord, TaskStatus, compute_wake,
+    ConversationId, ConversationRecord, EntryId, EntryRecord, TaskEnvelopeState, TaskId,
+    TaskOutcome, TaskRecord, compute_wake,
 };
 use pcode_harness_domain::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelMessage, derive_context,
@@ -13,6 +13,7 @@ use pcode_harness_domain::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[global_allocator]
 static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
@@ -50,7 +51,7 @@ fn build_entries(count: usize) -> Vec<EntryRecord> {
                 } else {
                     "sys.assistant".to_owned()
                 },
-                model: Some(vec![msg.to_json().expect("encode bench model message")]),
+                model: Some(vec![msg]),
                 data: None,
                 head: None,
                 edits: Vec::new(),
@@ -75,37 +76,34 @@ fn build_tasks(count: usize) -> (Vec<TaskRecord>, Vec<ConversationRecord>) {
             } else {
                 Some(TaskId::new(u64::try_from(i).expect("u64")).expect("owner"))
             };
-            let env = TaskEnvelopeData {
-                state: TaskEnvelopeState::Sleeping {
+            let envelope = if i % 5 == 0 {
+                TaskEnvelopeState::Completing {
+                    outcome: TaskOutcome::Completed { result: json!({}) },
+                }
+            } else {
+                TaskEnvelopeState::Sleeping {
                     checkpoint: json!({}),
                     until: Some(50_000 + u64::try_from(i).expect("u64")),
                     signals: Vec::new(),
-                },
-                memos: BTreeMap::new(),
-                abort_reason: None,
-                abandon_on_restart: false,
+                }
             };
-            let mut rec = TaskRecord {
+            TaskRecord {
                 id: tid,
                 conversation_id: cid,
                 kind: "sys.tool".to_owned(),
                 version: 1,
                 input: json!({}),
-                status: if i % 5 == 0 {
-                    TaskStatus::Completing
-                } else {
-                    TaskStatus::Sleeping
-                },
-                state_data: json!({}),
+                envelope,
+                memos: Arc::new(BTreeMap::new()),
+                abort_reason: None,
+                abandon_on_restart: false,
                 owner_task_id: owner,
                 background: false,
                 abort_requested: false,
                 restarts: 0,
                 started_at: None,
                 ended_at: None,
-            };
-            env.write_into(&mut rec).expect("encode task");
-            rec
+            }
         })
         .collect();
     (tasks, convs)

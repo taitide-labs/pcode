@@ -1,9 +1,10 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
     AbortScope, BoxFuture, ConversationId, EntryId, EntryPageQuery, ExtensionBundle,
-    ExtensionError, ExtensionMetadata, ExtensionSubmitDraft, OnAbortPolicy, ReplayPolicy,
-    ScanOrder, SignalKey, SignalSpec, SignalState, SubmissionNotify, ToolControl, ToolDescriptor,
-    ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark, WhenBusy, WhenIdle,
+    ExtensionError, ExtensionMetadata, ExtensionSubmitDraft, HookContext, OnAbortPolicy,
+    ReplayPolicy, ScanOrder, SignalKey, SignalSpec, SignalState, SubmissionNotify, ToolControl,
+    ToolDescriptor, ToolExecutionContext, ToolExecutionOutput, ToolHandler, ToolPark,
+    ToolWrapContext, WhenBusy, WhenIdle,
 };
 use pcode_model::{AssistantStopReason, ModelMessage, ToolResultContentBlock, UserContentBlock};
 use serde_json::json;
@@ -84,8 +85,8 @@ fn extract_answer_entry_id(signal: &SignalState) -> Option<EntryId> {
 
 fn extract_assistant_text_from_entry(entry: &pcode_extension::EntryRecord) -> Option<String> {
     let messages = entry.model.as_ref()?;
-    for raw in messages.iter().rev() {
-        if let Ok(ModelMessage::Assistant(assistant)) = ModelMessage::from_json(raw)
+    for msg in messages.iter().rev() {
+        if let ModelMessage::Assistant(assistant) = msg
             && matches!(
                 assistant.stop_reason,
                 AssistantStopReason::Stop | AssistantStopReason::Length
@@ -101,7 +102,7 @@ fn extract_assistant_text_from_entry(entry: &pcode_extension::EntryRecord) -> Op
 }
 
 async fn read_final_assistant_reply(
-    ctx: &dyn ToolExecutionContext,
+    ctx: &ToolExecutionContext<'_>,
     child_cid: ConversationId,
     preferred_entry_id: Option<EntryId>,
 ) -> Result<Option<String>, ExtensionError> {
@@ -148,7 +149,10 @@ fn build_submit_draft(
     }
 }
 
-fn build_sleep_park(cp: &SubagentCheckpoint) -> Result<ToolExecutionOutput, ExtensionError> {
+fn build_sleep_park(
+    cp: &SubagentCheckpoint,
+    ctx: &ToolExecutionContext<'_>,
+) -> Result<ToolExecutionOutput, ExtensionError> {
     let mut signals = vec![
         signal_key("sys.submission-settled", &cp.active_notify_key)?,
         signal_key(
@@ -162,16 +166,16 @@ fn build_sleep_park(cp: &SubagentCheckpoint) -> Result<ToolExecutionOutput, Exte
             SubagentExtension::SIGNAL_CTRL_KEY,
         )?);
     }
-    Ok(ToolExecutionOutput::Park(ToolPark::Sleep {
+    Ok(ToolExecutionOutput::Park(ctx.park(ToolPark::Sleep {
         checkpoint: cp.to_json(),
         until: None,
         signals,
-    }))
+    })))
 }
 
 async fn handle_abort_signal(
     cp: &SubagentCheckpoint,
-    ctx: &dyn ToolExecutionContext,
+    ctx: &ToolExecutionContext<'_>,
 ) -> Result<Option<ToolExecutionOutput>, ExtensionError> {
     let abort_spec = any_signal_spec(SubagentExtension::SIGNAL_ABORT)?;
     if ctx
@@ -204,7 +208,7 @@ async fn handle_abort_signal(
 
 async fn handle_steer_signal(
     cp: &SubagentCheckpoint,
-    ctx: &dyn ToolExecutionContext,
+    ctx: &ToolExecutionContext<'_>,
 ) -> Result<Option<ToolExecutionOutput>, ExtensionError> {
     if cp.steered {
         return Ok(None);
@@ -239,13 +243,13 @@ async fn handle_steer_signal(
         turn: cp.turn.saturating_add(1),
         steered: true,
     };
-    Ok(Some(build_sleep_park(&next_cp)?))
+    Ok(Some(build_sleep_park(&next_cp, ctx)?))
 }
 
 async fn handle_resumed_subagent(
     arguments: &JsonObject,
     cp: SubagentCheckpoint,
-    ctx: &dyn ToolExecutionContext,
+    ctx: &ToolExecutionContext<'_>,
 ) -> Result<ToolExecutionOutput, ExtensionError> {
     if let Some(aborted) = handle_abort_signal(&cp, ctx).await? {
         return Ok(aborted);
@@ -259,7 +263,7 @@ async fn handle_resumed_subagent(
         .read_signal(&settled_spec, &cp.active_notify_key)
         .await?
     else {
-        return build_sleep_park(&cp);
+        return build_sleep_park(&cp, ctx);
     };
 
     if cp.turn == 1
@@ -284,7 +288,7 @@ async fn handle_resumed_subagent(
             turn: 2,
             steered: false,
         };
-        return build_sleep_park(&next_cp);
+        return build_sleep_park(&next_cp, ctx);
     }
 
     let answer_eid = extract_answer_entry_id(&settled_sig);
@@ -332,7 +336,7 @@ impl ToolHandler for SubagentTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        ctx: &'a dyn ToolExecutionContext,
+        ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         Box::pin(async move {
             if let Some(raw_cp) = ctx.checkpoint() {
@@ -371,7 +375,7 @@ impl ToolHandler for SubagentTool {
                 turn: 1,
                 steered: false,
             };
-            build_sleep_park(&cp)
+            build_sleep_park(&cp, ctx)
         })
     }
 }
