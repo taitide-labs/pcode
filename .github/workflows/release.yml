@@ -69,6 +69,8 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+      CARGO_TERM_QUIET: "false"
     permissions:
       contents: read
     steps:
@@ -110,14 +112,16 @@ jobs:
       - uses: $/.github/actions/cargo-cache
         with:
           cache: release-${{ matrix.rust_target }}
-      - name: Run cross-platform checks
+      - name: Run Clippy
         shell: bash
         env:
           TARGET: ${{ matrix.rust_target }}
-        run: |
-          set -euo pipefail
-          cargo clippy -q --workspace --all-targets --all-features --locked --target "$TARGET" -- -D warnings
-          mise run test -- --workspace --target "$TARGET"
+        run: cargo clippy --workspace --all-targets --all-features --locked --target "$TARGET" -- -D warnings
+      - name: Run tests
+        shell: bash
+        env:
+          TARGET: ${{ matrix.rust_target }}
+        run: cargo nextest run --workspace --locked --no-tests=pass --target "$TARGET" --status-level=slow --final-status-level=slow --show-progress=none
       - name: Package desktop app with NSH
         shell: bash
         env:
