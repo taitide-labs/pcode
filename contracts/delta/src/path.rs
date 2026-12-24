@@ -203,8 +203,16 @@ impl NonEmptyPath {
 
     #[must_use]
     pub fn join(&self, suffix: &Path) -> Self {
-        let mut tail = self.tail.clone();
-        tail.extend(suffix.as_slice().iter().cloned());
+        self.join_segments(suffix.as_slice())
+    }
+
+    pub(crate) fn join_segments(&self, suffix: &[Segment]) -> Self {
+        if suffix.is_empty() {
+            return self.clone();
+        }
+        let mut tail = Vec::with_capacity(self.tail.len().saturating_add(suffix.len()));
+        tail.extend(self.tail.iter().cloned());
+        tail.extend(suffix.iter().cloned());
         Self {
             head: self.head.clone(),
             tail,

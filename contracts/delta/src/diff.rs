@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 
 use crate::{JsonObject, JsonValue, NonEmptyPath, Op, Path, Permutation, Segment};
 
@@ -252,20 +253,124 @@ fn diff_arrays(path: &Path, before: &[JsonValue], after: &[JsonValue], out: &mut
     });
 }
 
-fn find_permutation(before: &[JsonValue], after: &[JsonValue]) -> Option<Permutation> {
-    let mut positions: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (idx, val) in before.iter().enumerate() {
-        let key = serde_json::to_string(val).ok()?;
-        positions.entry(key).or_default().push(idx);
+#[derive(Clone, Copy)]
+struct HashableJson<'a>(&'a JsonValue);
+
+impl PartialEq for HashableJson<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
     }
-    let mut cursors: BTreeMap<String, usize> = BTreeMap::new();
+}
+
+impl Eq for HashableJson<'_> {}
+
+impl Hash for HashableJson<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0 {
+            JsonValue::Null => state.write_u8(0),
+            JsonValue::Bool(b) => {
+                state.write_u8(1);
+                b.hash(state);
+            }
+            JsonValue::Number(n) => {
+                state.write_u8(2);
+                n.hash(state);
+            }
+            JsonValue::String(s) => {
+                state.write_u8(3);
+                s.hash(state);
+            }
+            JsonValue::Array(items) => {
+                state.write_u8(4);
+                items.len().hash(state);
+                for item in items {
+                    Self(item).hash(state);
+                }
+            }
+            JsonValue::Object(map) => {
+                state.write_u8(5);
+                map.len().hash(state);
+                let mut combined = 0u64;
+                for (key, val) in map {
+                    let mut entry_hasher = Fnv1aHasher::new();
+                    key.hash(&mut entry_hasher);
+                    Self(val).hash(&mut entry_hasher);
+                    combined = combined.wrapping_add(mix_u64(entry_hasher.finish()));
+                }
+                state.write_u64(combined);
+            }
+        }
+    }
+}
+
+struct Fnv1aHasher(u64);
+
+impl Fnv1aHasher {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+
+    const fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+}
+
+impl Hasher for Fnv1aHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+}
+
+const fn mix_u64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_json(value: HashableJson<'_>) -> u64 {
+    let mut hasher = Fnv1aHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+struct PermBucket<'a> {
+    key: HashableJson<'a>,
+    indices: Vec<usize>,
+    cursor: usize,
+}
+
+fn find_permutation(before: &[JsonValue], after: &[JsonValue]) -> Option<Permutation> {
+    let mut buckets: BTreeMap<u64, Vec<PermBucket<'_>>> = BTreeMap::new();
+    for (idx, val) in before.iter().enumerate() {
+        let key = HashableJson(val);
+        let hash = hash_json(key);
+        let entries = buckets.entry(hash).or_default();
+        if let Some(bucket) = entries.iter_mut().find(|bucket| bucket.key == key) {
+            bucket.indices.push(idx);
+        } else {
+            entries.push(PermBucket {
+                key,
+                indices: vec![idx],
+                cursor: 0,
+            });
+        }
+    }
     let mut mapping = Vec::with_capacity(after.len());
     for val in after {
-        let key = serde_json::to_string(val).ok()?;
-        let indices = positions.get(&key)?;
-        let cursor = cursors.entry(key).or_insert(0);
-        let &src_idx = indices.get(*cursor)?;
-        *cursor = cursor.saturating_add(1);
+        let key = HashableJson(val);
+        let hash = hash_json(key);
+        let entries = buckets.get_mut(&hash)?;
+        let bucket = entries.iter_mut().find(|bucket| bucket.key == key)?;
+        let &src_idx = bucket.indices.get(bucket.cursor)?;
+        bucket.cursor = bucket.cursor.saturating_add(1);
         mapping.push(src_idx);
     }
     Permutation::try_new(mapping).ok()

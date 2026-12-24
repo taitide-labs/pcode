@@ -108,6 +108,68 @@ fn truncate_exact_multibyte_prefix_preserves_scalar_boundaries() {
 }
 
 #[test]
+fn truncate_emoji_boundary_covers_zero_exact_and_one_over() {
+    let text = "😀a🌍b";
+    let char_len = text.chars().count();
+    assert_eq!(char_len, 4, "fixture must contain 4 Unicode scalar values");
+    assert_eq!(text.len(), 10, "fixture must contain 10 UTF-8 bytes");
+    let base = json!({ "s": text });
+    let path = key_path(&["s"]);
+
+    let zero = apply_immutable(
+        Some(&base),
+        &[Op::TruncateString {
+            path: path.clone(),
+            count: 0,
+        }],
+    )
+    .expect("truncate count 0 must succeed");
+    assert_eq!(zero, base, "truncate count 0 must leave string unchanged");
+
+    let one = apply_immutable(
+        Some(&base),
+        &[Op::TruncateString {
+            path: path.clone(),
+            count: 1,
+        }],
+    )
+    .expect("truncate count 1 must drop leading 4-byte emoji");
+    assert_eq!(
+        one,
+        json!({ "s": "a🌍b" }),
+        "count 1 must leave remaining scalars"
+    );
+
+    let exact = apply_immutable(
+        Some(&base),
+        &[Op::TruncateString {
+            path: path.clone(),
+            count: char_len,
+        }],
+    )
+    .expect("truncate count equal to char_len must succeed");
+    assert_eq!(
+        exact,
+        json!({ "s": "" }),
+        "exact truncate must yield empty string"
+    );
+
+    let over = apply_immutable(
+        Some(&base),
+        &[Op::TruncateString {
+            path,
+            count: char_len.saturating_add(1),
+        }],
+    )
+    .expect_err("truncate count char_len + 1 must fail");
+    assert_eq!(
+        over,
+        DeltaError::IndexOutOfBounds { index: 5, len: 4 },
+        "one over char_len must report scalar bounds"
+    );
+}
+
+#[test]
 fn splice_out_of_bounds_index_or_remove_returns_error() {
     let base = json!({ "arr": [10, 20, 30] });
     let path = Path::from_segments(vec![Segment::Key(
