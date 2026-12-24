@@ -42,7 +42,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: 1
       CARGO_TERM_COLOR: always
-      NEXTEST_PROFILE: ci
+      NEXTEST_PROFILE: mutants
     permissions:
       contents: read
     steps:
@@ -94,19 +94,10 @@ jobs:
                 | sort
             )
           fi
-          test_pkg_args=()
-          while IFS= read -r tpkg; do
-            test_pkg_args+=(--test-package "$tpkg")
-          done < <(
-            cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/platform/durable/(core|engine|sqlite)/|backend/contexts/harness/(domain|features|adapters)/)")) | .name' \
-              | sort
-          )
           mkdir -p target/mutants
           set +e
           cargo mutants \
             "${pkg_args[@]}" \
-            "${test_pkg_args[@]}" \
             --in-place \
             --sharding round-robin \
             --build-timeout 180 \
