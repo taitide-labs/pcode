@@ -1140,7 +1140,7 @@ impl ExtensionBundle for InvalidSchemaExt {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "verifies P0-7 ParkTicket forwarding through ToolWrapper and P0-8 RAII schema Fail-Fast + validation"
+    reason = "verifies ParkTicket forwarding through ToolWrapper and registration-time schema validation"
 )]
 async fn wrap_tool_forwards_park_ticket_and_precompiles_json_schemas_fail_fast() {
     bind_matrix_case("HARNESS-L2-WRAP-TOOL-PARK-TICKET-AND-SCHEMA-RAII");

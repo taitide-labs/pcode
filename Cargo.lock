@@ -2797,7 +2797,6 @@ name = "pcode-harness-adapters"
 version = "0.1.0"
 dependencies = [
  "insta",
- "jsonschema",
  "pcode-backend-core",
  "pcode-contracts-core",
  "pcode-delta",

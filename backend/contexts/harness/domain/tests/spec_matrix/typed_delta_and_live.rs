@@ -479,7 +479,7 @@ fn interleaved_indexed_blocks_and_chunked_thinking_signature_fold_identically() 
         },
         ModelStreamEvent::TextDelta {
             content_index: 1,
-            delta: "Hel".to_owned(),
+            delta: "Hi ".to_owned(),
         },
         ModelStreamEvent::ThinkingSignature {
             content_index: 0,
@@ -505,7 +505,7 @@ fn interleaved_indexed_blocks_and_chunked_thinking_signature_fold_identically() 
         },
         ModelStreamEvent::TextDelta {
             content_index: 1,
-            delta: "lo!".to_owned(),
+            delta: "there!".to_owned(),
         },
         ModelStreamEvent::ThinkingEnd { content_index: 0 },
         ModelStreamEvent::ToolCallDelta {
@@ -545,7 +545,7 @@ fn interleaved_indexed_blocks_and_chunked_thinking_signature_fold_identically() 
     );
     assert_eq!(
         generation.blocks.get(1),
-        Some(&AssistantContentBlock::text("Hello!")),
+        Some(&AssistantContentBlock::text("Hi there!")),
         "interleaved text chunks must stay isolated on content_index 1"
     );
     let expected_args: JsonObject =

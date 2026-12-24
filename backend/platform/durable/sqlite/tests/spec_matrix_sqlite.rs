@@ -331,7 +331,7 @@ fn sqlite_multi_batch_commit_persists_prefix_and_rolls_back_refused_batch() {
     ];
     let outcome = storage
         .commit(&[batch0.as_slice(), batch1.as_slice()], &mut |idx, seq| {
-            receipts.push((idx, seq))
+            receipts.push((idx, seq));
         })
         .expect("commit returns Ok(Refused) for constraint violation");
 

@@ -442,18 +442,18 @@ fn arb_permutation_input() -> impl Strategy<Value = (Vec<JsonValue>, Vec<usize>)
 
 #[test]
 fn diff_revisions_distinguishes_int_float_and_string_in_permutations() {
-    let mut obj_ab = JsonObject::new();
-    obj_ab.insert("a".to_owned(), json!(1));
-    obj_ab.insert("b".to_owned(), json!(1.0));
-    let mut obj_ba = JsonObject::new();
-    obj_ba.insert("b".to_owned(), json!(1.0));
-    obj_ba.insert("a".to_owned(), json!(1));
+    let mut obj_first = JsonObject::new();
+    obj_first.insert("a".to_owned(), json!(1));
+    obj_first.insert("b".to_owned(), json!(1.0));
+    let mut obj_second = JsonObject::new();
+    obj_second.insert("b".to_owned(), json!(1.0));
+    obj_second.insert("a".to_owned(), json!(1));
 
     let before = json!({
-        "arr": [1, 1.0, "1", true, null, JsonValue::Object(obj_ab.clone()), JsonValue::Object(obj_ba.clone())]
+        "arr": [1, 1.0, "1", true, null, JsonValue::Object(obj_first.clone()), JsonValue::Object(obj_second.clone())]
     });
     let after = json!({
-        "arr": ["1", JsonValue::Object(obj_ba), 1.0, null, JsonValue::Object(obj_ab), 1, true]
+        "arr": ["1", JsonValue::Object(obj_second), 1.0, null, JsonValue::Object(obj_first), 1, true]
     });
     let ops = diff_revisions(&before, &after);
     assert_eq!(ops.len(), 1, "expected single PermuteArray op, got {ops:?}");
