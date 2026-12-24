@@ -27,6 +27,7 @@ allow = [
 ignore = true
 
 [bans]
+# Transitive dependencies across workspace crates pull in multiple versions that cannot be unified locally.
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true

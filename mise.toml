@@ -61,7 +61,7 @@ run = [
 
 [tasks.mutants]
 description = "Run mutation testing (pass e.g. -p <crate>, -f <file>, or --in-diff <file>)"
-env = { NEXTEST_PROFILE = "mutants" }
+env = { NEXTEST_PROFILE = "mutants", CARGO_PROFILE_DEV_DEBUG = "0" }
 tools = { "cargo:cargo-mutants" = "27.1.0" }
 run = "cargo mutants --iterate --no-times"
 
