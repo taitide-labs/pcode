@@ -293,7 +293,7 @@ impl RunEndDispatcher {
             .map_or_default(|s| s.staged.keys().copied().collect());
         for tid in task_ids {
             match self.inner.session.get_task_published(tid).await {
-                Ok(Some(rec)) if rec.status == TaskStatus::Terminal => {
+                Ok(Some(rec)) if rec.status() == TaskStatus::Terminal => {
                     self.spawn_staged(tid);
                 }
                 Ok(Some(_) | None) => {}
