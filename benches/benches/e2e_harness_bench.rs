@@ -18,7 +18,10 @@ use pcode_harness_domain::{
     ModelMessage, ModelUsage, UserContentBlock,
 };
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle};
-use pcode_model::ModelResponse;
+use pcode_model::{
+    ModelCallOptions, ModelInfo, ModelInputModality, ModelProvider, ModelProviderError,
+    ModelRequest, ModelResponse, ModelStreamEvent, ModelStreamSink,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -211,6 +214,101 @@ fn setup_harness_with_depth(pair_count: usize, warmup: bool) -> (Runtime, Harnes
     }
     provider.push_response(Ok(text_response("bench reply")));
     (rt, harness, cid)
+}
+
+struct DirectBenchProvider;
+
+impl ModelProvider for DirectBenchProvider {
+    fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
+        Some(ModelInfo {
+            api: "bench-api".to_owned(),
+            provider: "fake".to_owned(),
+            model_id: model_id.to_owned(),
+            context_window: 10_000_000,
+            max_output_tokens: 4_096,
+            supports_reasoning: true,
+            input_modalities: vec![ModelInputModality::Text],
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _options: &'a ModelCallOptions,
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
+        let count = request.messages.len();
+        let provider = request.model.provider().to_owned();
+        let model = request.model.model_id().to_owned();
+        Box::pin(async move {
+            let mut resp = text_response("bench reply");
+            "bench-api".clone_into(&mut resp.message.api);
+            resp.message.provider = provider;
+            resp.message.model = model;
+            resp.message.usage.input_tokens = u64::try_from(count).unwrap_or(0);
+            Ok(resp)
+        })
+    }
+
+    fn complete_streaming<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _options: &'a ModelCallOptions,
+        sink: ModelStreamSink,
+    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
+        let count = request.messages.len();
+        let provider = request.model.provider().to_owned();
+        let model = request.model.model_id().to_owned();
+        Box::pin(async move {
+            sink(ModelStreamEvent::TextDelta {
+                content_index: 0,
+                delta: "bench reply".to_owned(),
+            })
+            .await;
+            sink(ModelStreamEvent::TextEnd { content_index: 0 }).await;
+            let mut resp = text_response("bench reply");
+            "bench-api".clone_into(&mut resp.message.api);
+            resp.message.provider = provider;
+            resp.message.model = model;
+            resp.message.usage.input_tokens = u64::try_from(count).unwrap_or(0);
+            Ok(resp)
+        })
+    }
+}
+
+fn setup_harness_direct_with_depth(pair_count: usize) -> (Runtime, Harness, ConversationId) {
+    let rt = build_runtime();
+    let storage: Arc<dyn Storage> =
+        Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+    let clock = Arc::new(SimClock::new(10_000));
+    let provider: Arc<dyn ModelProvider> = Arc::new(DirectBenchProvider);
+    let settings = HarnessSettings::default();
+    let harness = Harness::open(storage, clock, provider, settings.clone()).expect("open harness");
+    let cid = rt.block_on(harness.root()).expect("ensure root");
+    seed_history_pairs(&rt, &harness, cid, &settings, pair_count);
+    rt.block_on(async {
+        let _outcome = harness
+            .submit(cid, input_draft("warmup prompt"))
+            .await
+            .expect("warmup submit");
+        harness.run_until_idle().await.expect("warmup idle");
+    });
+    (rt, harness, cid)
+}
+
+#[divan::bench(args = [100, 1000, 5000], sample_count = 10, sample_size = 1)]
+fn e2e_harness_turn_at_depth_hot_path(bencher: divan::Bencher<'_, '_>, pair_count: usize) {
+    bencher
+        .with_inputs(|| setup_harness_direct_with_depth(pair_count))
+        .bench_values(|(rt, harness, cid)| {
+            rt.block_on(async {
+                let _outcome = harness
+                    .submit(cid, input_draft("bench prompt"))
+                    .await
+                    .expect("submit");
+                harness.run_until_idle().await.expect("run until idle");
+            });
+            (rt, harness)
+        });
 }
 
 #[divan::bench(args = [100, 1000, 5000], sample_count = 10, sample_size = 1)]

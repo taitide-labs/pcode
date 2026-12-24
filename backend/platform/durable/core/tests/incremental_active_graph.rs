@@ -865,3 +865,133 @@ fn entry_record_preserves_typed_model_messages_through_visible_entries() {
         "tool result ModelMessage payload must remain intact on EntryRecord"
     );
 }
+
+#[test]
+fn update_task_envelope_ignores_background_child_for_owner_count() {
+    let parent = mk_task(1, 1, None, false, running_env());
+    let ord_child = mk_task(2, 1, Some(1), false, running_env());
+    let bg_child = mk_task(3, 1, Some(1), true, running_env());
+    let mut graph = ActiveTaskGraph::from_records(vec![parent, ord_child, bg_child], vec![conv(1)]);
+
+    let _bg_done = graph
+        .update_task_envelope(
+            tid(3),
+            TaskEnvelopeState::Terminal {
+                outcome: TaskOutcome::Completed { result: json!(3) },
+            },
+            Some(10),
+        )
+        .expect("bg child terminates via envelope");
+    assert_eq!(
+        graph.live_owned_count(tid(1)),
+        1,
+        "terminating background child must not decrement parent ordinary live_owned_count"
+    );
+    assert!(
+        graph.check_invariants(),
+        "graph invariants must hold after background child terminates via envelope"
+    );
+}
+
+#[test]
+fn fail_fast_targets_ignore_completed_and_unwatched_terminal_tasks() {
+    let watched_ok_env = mk_task(4, 1, None, false, running_env());
+    let watched_fail_env = mk_task(5, 1, None, false, running_env());
+    let watched_ok_outcome = mk_task(6, 1, None, false, running_env());
+    let watched_ok_completing = mk_task(7, 1, None, false, completing_ok(7));
+    let unwatched_fail_env = mk_task(8, 1, None, false, running_env());
+    let waiter = mk_task(
+        9,
+        1,
+        None,
+        false,
+        TaskEnvelopeState::Waiting {
+            checkpoint: json!({}),
+            on: SmallVec::from_slice(&[tid(4), tid(5), tid(6), tid(7)]),
+            policy: JoinPolicy::FailFast,
+        },
+    );
+
+    let mut graph = ActiveTaskGraph::from_records(
+        vec![
+            watched_ok_env,
+            watched_fail_env,
+            watched_ok_outcome,
+            watched_ok_completing,
+            unwatched_fail_env,
+            waiter,
+        ],
+        vec![conv(1)],
+    );
+
+    let _ok_env_done = graph
+        .update_task_envelope(
+            tid(4),
+            TaskEnvelopeState::Terminal {
+                outcome: TaskOutcome::Completed { result: json!(4) },
+            },
+            Some(11),
+        )
+        .expect("watched ok task terminates via envelope");
+    assert!(
+        !graph.failed_terminal_wait_targets().contains(&tid(4)),
+        "Completed task watched by FailFast waiter must not be marked failed"
+    );
+
+    let _fail_env_done = graph
+        .update_task_envelope(
+            tid(5),
+            TaskEnvelopeState::Terminal {
+                outcome: TaskOutcome::Aborted {
+                    reason: Some("stop".to_owned()),
+                    result: None,
+                },
+            },
+            Some(12),
+        )
+        .expect("watched failed task terminates via envelope");
+    assert!(
+        graph.failed_terminal_wait_targets().contains(&tid(5)),
+        "non-completed task watched by FailFast waiter must be tracked"
+    );
+
+    let _unwatched_fail = graph
+        .update_task_envelope(
+            tid(8),
+            TaskEnvelopeState::Terminal {
+                outcome: TaskOutcome::Aborted {
+                    reason: Some("ignored".to_owned()),
+                    result: None,
+                },
+            },
+            Some(13),
+        )
+        .expect("unwatched failed task terminates via envelope");
+    assert!(
+        !graph.failed_terminal_wait_targets().contains(&tid(8)),
+        "unwatched failed task must not enter failed_terminal_wait_targets"
+    );
+
+    let _ok_outcome_done = graph
+        .apply_task_outcome(tid(6), TaskOutcome::Completed { result: json!(6) }, 14)
+        .expect("watched ok task finishes via apply_task_outcome");
+    assert!(
+        !graph.failed_terminal_wait_targets().contains(&tid(6)),
+        "Completed outcome watched by FailFast waiter must not be marked failed"
+    );
+
+    let drained = graph.drain_completing_tasks(15);
+    assert_eq!(
+        drained.len(),
+        1,
+        "only watched_ok_completing should be drainable"
+    );
+    assert!(
+        !graph.failed_terminal_wait_targets().contains(&tid(7)),
+        "Completed completing task watched by FailFast waiter must not be marked failed"
+    );
+    assert!(
+        graph.check_invariants(),
+        "graph invariants must hold after mixed FailFast terminal updates"
+    );
+}
