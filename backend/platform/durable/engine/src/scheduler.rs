@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use pcode_delta::JsonValue;
 use pcode_durable_core::{
-    AbortScope, ConversationId, SessionError, SignalDeliveryResult, SignalSpec, StorageWrite,
-    TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, Wake,
+    AbortScope, ActiveTaskGraph, ConversationId, SessionError, SignalDeliveryResult, SignalSpec,
+    StorageWrite, TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, Wake,
 };
 
 use crate::{CommitOptions, Session, TaskRegistry, WatchEnd, WriteTx};
@@ -190,7 +190,10 @@ impl TaskScheduler {
         Ok(reconciled)
     }
 
-    pub async fn step_once(&self) -> Result<bool, SessionError> {
+    async fn step_once_with_graph(
+        &self,
+        graph: Option<ActiveTaskGraph>,
+    ) -> Result<(bool, Option<ActiveTaskGraph>), SessionError> {
         if self.inner.session.is_read_only() {
             return Err(SessionError::ReadOnlySession);
         }
@@ -213,30 +216,54 @@ impl TaskScheduler {
         }
         let _step_guard = StepGuard { inner: &self.inner };
 
-        let graph = self.inner.session.snapshot_active_graph().await?;
+        let graph = match graph {
+            Some(existing) => existing,
+            None => self.inner.session.snapshot_active_graph().await?,
+        };
         let in_flight = BTreeSet::new();
-        match core::step_up_to(&self.inner, &graph, &in_flight, 1, false).await? {
-            core::StepBatch::ProgressedOnly => {
-                let _reconciled = self.run_reconcile_and_cancel().await?;
-                let _wake = self.inner.emit_wake_update().await?;
-                Ok(true)
-            }
-            core::StepBatch::Reserved(reserved) => {
-                core::execute_single_step_invocations(&self.inner, reserved).await;
-                let _reconciled = self.run_reconcile_and_cancel().await?;
-                let _wake = self.inner.emit_wake_update().await?;
-                Ok(true)
-            }
-            core::StepBatch::Idle => {
-                let _wake = self.inner.emit_wake_update().await?;
-                Ok(false)
-            }
+        let (progressed, next_graph) =
+            match core::step_up_to(&self.inner, &graph, &in_flight, 1, false).await? {
+                core::StepBatch::ProgressedOnly => {
+                    let post_graph = self.inner.session.snapshot_active_graph().await?;
+                    if post_graph.needs_reconcile() {
+                        let _reconciled = self.run_reconcile_and_cancel().await?;
+                        (true, None)
+                    } else {
+                        (true, Some(post_graph))
+                    }
+                }
+                core::StepBatch::Reserved(reserved) => {
+                    core::execute_single_step_invocations(&self.inner, reserved).await;
+                    let post_graph = self.inner.session.snapshot_active_graph().await?;
+                    if post_graph.needs_reconcile() {
+                        let _reconciled = self.run_reconcile_and_cancel().await?;
+                        (true, None)
+                    } else {
+                        (true, Some(post_graph))
+                    }
+                }
+                core::StepBatch::Idle => (false, None),
+            };
+        if self.inner.options.on_wake.is_some() {
+            let _wake = self.inner.emit_wake_update().await?;
         }
+        Ok((progressed, next_graph))
+    }
+
+    pub async fn step_once(&self) -> Result<bool, SessionError> {
+        let (progressed, _next_graph) = self.step_once_with_graph(None).await?;
+        Ok(progressed)
     }
 
     pub async fn run_until_idle(&self) -> Result<(), SessionError> {
-        while self.step_once().await? {}
-        Ok(())
+        let mut next_graph = None;
+        loop {
+            let (progressed, cached) = self.step_once_with_graph(next_graph).await?;
+            if !progressed {
+                return Ok(());
+            }
+            next_graph = cached;
+        }
     }
 
     pub async fn deliver_signal(

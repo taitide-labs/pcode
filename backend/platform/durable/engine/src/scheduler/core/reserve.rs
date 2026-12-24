@@ -108,10 +108,9 @@ fn plan_ready_candidates(
     if limit == 0 {
         return Vec::new();
     }
-    let active_tasks = graph.active_tasks();
     let mut candidates = Vec::new();
 
-    for task in &active_tasks {
+    for task in graph.active_tasks_iter() {
         if candidates.len() >= limit {
             return candidates;
         }
@@ -127,7 +126,7 @@ fn plan_ready_candidates(
         }
     }
 
-    for task in &active_tasks {
+    for task in graph.active_tasks_iter() {
         if candidates.len() >= limit {
             return candidates;
         }
