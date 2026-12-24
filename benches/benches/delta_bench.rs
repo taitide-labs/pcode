@@ -4,6 +4,8 @@
 )]
 
 use pcode_delta::{NonEmptyPath, Segment, Tracker, apply, diff_revisions};
+use pcode_harness_domain::{LiveGenerationMessage, LiveState, apply_stream_event_with_ops};
+use pcode_model::ModelStreamEvent;
 use serde_json::json;
 
 #[global_allocator]
@@ -61,4 +63,47 @@ fn diff_and_apply_large_live_doc(bencher: divan::Bencher<'_, '_>, tool_slots: us
         let applied = apply(Some(before.clone()), &ops).expect("apply ops");
         (ops.len(), applied)
     });
+}
+
+#[divan::bench(args = [50, 200], sample_count = 10, sample_size = 1)]
+fn delta_streaming_tool_call_args(bencher: divan::Bencher<'_, '_>, chunks: usize) {
+    let mut events = Vec::with_capacity(chunks.saturating_add(1));
+    events.push(ModelStreamEvent::ToolCallStart {
+        id: "call-1".to_owned(),
+        name: "write_file".to_owned(),
+    });
+    for i in 0..chunks {
+        let prefix = if i == 0 { "{" } else { "," };
+        let suffix = if i.saturating_add(1) == chunks {
+            "}"
+        } else {
+            ""
+        };
+        events.push(ModelStreamEvent::ToolCallDelta {
+            id: "call-1".to_owned(),
+            arguments_delta: format!(
+                "{prefix}\"field_{i}\":\"payload chunk value {i} with representative content\"{suffix}"
+            ),
+        });
+    }
+
+    bencher
+        .with_inputs(|| LiveState {
+            generation_message: Some(LiveGenerationMessage {
+                api: "fake-api".to_owned(),
+                provider: "fake-provider".to_owned(),
+                model: "bench-model".to_owned(),
+                ..LiveGenerationMessage::default()
+            }),
+            ..LiveState::default()
+        })
+        .bench_values(|mut live| {
+            let mut total_ops = 0_usize;
+            for event in &events {
+                let ops =
+                    apply_stream_event_with_ops(&mut live, event).expect("apply stream event ops");
+                total_ops = total_ops.saturating_add(ops.len());
+            }
+            (total_ops, live)
+        });
 }
