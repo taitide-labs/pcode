@@ -12,21 +12,21 @@ use pcode_contracts_core::{
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
     CommitOptions, ConversationOwner, ConversationOwnership, EntryQuery, ScanOrder,
-    SchedulerOptions, Session, SessionOptions, Storage, TaskCreateOptions, TaskEnvelopeData,
-    TaskEnvelopeState, TaskOutcome, TaskOwnership, TaskRegistry, TaskRuntime, TaskScheduler,
+    SchedulerOptions, Session, SessionOptions, Storage, TaskCreateOptions, TaskEnvelopeState,
+    TaskOutcome, TaskOwnership, TaskRegistry, TaskRuntime, TaskScheduler, WatchEnd,
 };
 use pcode_durable_sqlite::SqliteStorage;
 use pcode_extension::{
     AfterToolDecision, AfterToolInput, AgentSnapshot, ExtensionError, ExtensionHooks,
     ExtensionSubmitDraft, HarnessReport, HookContext, HookTaskRequest, RunAnswerReason, RunCut,
     RunEnd, RunEndContext, RunSummary, ToolControl, ToolDescriptor, ToolExecutionContext,
-    ToolExecutionOutput, ToolHandler, ToolHookCall, YieldHookDecision,
+    ToolExecutionOutput, ToolHandler, ToolHookCall, ToolWrapContext, YieldHookDecision,
 };
 use pcode_harness_domain::{
     AssistantContentBlock, AssistantMessage, AssistantStopReason, DOC_AGENT, DOC_INBOX, DOC_LIVE,
-    ENTRY_TOOL_RESULT, GenerationCheckpoint, InboxState, LiveState, ModelMessage, RunState,
-    TASK_GENERATION, ToolCallBlock, ToolResultContentBlock, UsageState, UserContentBlock,
-    live_doc_spec,
+    DOC_USAGE, ENTRY_TOOL_RESULT, GenerationCheckpoint, InboxState, LiveState, ModelMessage,
+    RunState, TASK_GENERATION, ToolCallBlock, ToolResultContentBlock, UsageState, UserContentBlock,
+    agent_doc_spec, live_doc_spec, usage_doc_spec,
 };
 use pcode_harness_features::commands::{
     abort_conversation, commit_admit, create_conversation, prepare_admit, submit,
@@ -38,7 +38,8 @@ use pcode_harness_features::{
     DeferredHandle, DeferredPollOutcome, GenerationExtensionPort, GenerationModelPort,
     GenerationTaskHandler, ModelCallOptions, ModelInfo, ModelProviderError, ModelRef, ModelRequest,
     ModelResponse, ModelStreamEvent, ModelStreamSink, ModelUsage, Reporter, ResolvedAgent,
-    ToolContextOptions, ToolExtensionPort, ToolTaskHandler, scheduler_limits_restarts,
+    ResolvedTool, ToolContextOptions, ToolExtensionPort, ToolTaskHandler,
+    scheduler_limits_restarts,
 };
 use pcode_harness_public::{
     AgentPatch, AgentState, ConversationWindow, FieldPatch, HarnessSettings, SubmitDraft,
@@ -117,7 +118,7 @@ impl HookContext for DummyToolCtx {
     }
 }
 
-impl ToolExecutionContext for DummyToolCtx {
+impl ToolWrapContext for DummyToolCtx {
     fn call_id(&self) -> &str {
         &self.call_id
     }
@@ -205,7 +206,7 @@ impl GenerationExtensionPort for StubExtPort {
         &self,
         runtime: &'a TaskRuntime,
         options: ToolContextOptions,
-    ) -> Box<dyn ToolExecutionContext + 'a> {
+    ) -> Box<dyn ToolWrapContext + 'a> {
         Box::new(DummyToolCtx {
             cid: runtime.conversation_id(),
             tid: runtime.task_id(),
@@ -233,7 +234,7 @@ impl ToolExtensionPort for StubExtPort {
         &self,
         runtime: &'a TaskRuntime,
         options: ToolContextOptions,
-    ) -> Box<dyn ToolExecutionContext + 'a> {
+    ) -> Box<dyn ToolWrapContext + 'a> {
         Box::new(DummyToolCtx {
             cid: runtime.conversation_id(),
             tid: runtime.task_id(),
@@ -380,7 +381,7 @@ impl ToolHandler for PrepareAndRecordTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a JsonObject,
-        _ctx: &'a dyn ToolExecutionContext,
+        _ctx: &'a ToolExecutionContext<'a>,
     ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
         if let Ok(mut guard) = self.seen_args.lock() {
             guard.push(arguments.clone());
@@ -551,7 +552,10 @@ async fn prepare_arguments_and_arguments_error_and_terminate_route_through_after
     });
 
     let mut resolved = ResolvedAgent::default();
-    resolved.tools.insert("norm_tool".to_owned(), tool);
+    resolved.tools.insert(
+        "norm_tool".to_owned(),
+        Arc::new(ResolvedTool::from_handler(tool).expect("compile norm_tool")),
+    );
     resolved.hooks.push(hook);
 
     let mut bad_call = ToolCallBlock::new("c_bad", "norm_tool", JsonObject::new());
@@ -633,7 +637,10 @@ async fn terminate_tool_routes_through_finish_after_run_and_on_run_end() {
     });
 
     let mut resolved = ResolvedAgent::default();
-    resolved.tools.insert("finisher".to_owned(), tool);
+    resolved.tools.insert(
+        "finisher".to_owned(),
+        Arc::new(ResolvedTool::from_handler(tool).expect("compile finisher")),
+    );
     resolved.hooks.push(hook);
 
     let mut args = JsonObject::new();
@@ -700,7 +707,10 @@ async fn turn_limit_routes_through_on_yield_and_continuation_resets_budget() {
         yield_continue_once: Arc::new(Mutex::new(Some("keep going".to_owned()))),
     });
     let mut resolved = ResolvedAgent::default();
-    resolved.tools.insert("step_tool".to_owned(), tool);
+    resolved.tools.insert(
+        "step_tool".to_owned(),
+        Arc::new(ResolvedTool::from_handler(tool).expect("compile step_tool")),
+    );
     resolved.hooks.push(hook);
 
     let mut args = JsonObject::new();
@@ -780,8 +790,14 @@ async fn per_tool_sequential_overrides_parallel_round_and_abort_runs_after_tool(
     });
 
     let mut resolved = ResolvedAgent::default();
-    resolved.tools.insert("seq_only".to_owned(), seq_tool);
-    resolved.tools.insert("par_ok".to_owned(), par_tool);
+    resolved.tools.insert(
+        "seq_only".to_owned(),
+        Arc::new(ResolvedTool::from_handler(seq_tool).expect("compile seq_only")),
+    );
+    resolved.tools.insert(
+        "par_ok".to_owned(),
+        Arc::new(ResolvedTool::from_handler(par_tool).expect("compile par_ok")),
+    );
     resolved.hooks.push(hook);
 
     let mut args = JsonObject::new();
@@ -916,7 +932,7 @@ async fn builtin_restart_limit_preserves_answered_finish_phase() {
                     cid,
                     pcode_durable_engine::EntryDraft {
                         kind: "sys.assistant".to_owned(),
-                        model: Some(vec![ans.to_json().expect("encode")]),
+                        model: Some(vec![ans]),
                         data: None,
                         head: None,
                         edits: Vec::new(),
@@ -956,10 +972,9 @@ async fn builtin_restart_limit_preserves_answered_finish_phase() {
         .await
         .expect("get task")
         .expect("exists");
-    let env = TaskEnvelopeData::from_record(&task).expect("decode env");
     assert!(
         matches!(
-            env.state,
+            task.envelope,
             TaskEnvelopeState::Terminal {
                 outcome: TaskOutcome::Completed { .. }
             }
@@ -1237,49 +1252,39 @@ async fn incremental_conversation_view_watch_trims_window_and_session_usage_sums
     session
         .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
-                mutate_doc_in_tx::<UsageState, _, _>(
-                    w,
-                    parent_cid,
-                    &pcode_harness_domain::usage_doc_spec(),
-                    |u| {
-                        u.record_model(
-                            "p/m",
-                            ModelUsage {
-                                input_tokens: 100,
-                                output_tokens: 50,
-                                total_tokens: 150,
-                                ..ModelUsage::default()
-                            },
-                        );
-                        Ok(())
-                    },
-                )?;
-                mutate_doc_in_tx::<UsageState, _, _>(
-                    w,
-                    child_cid,
-                    &pcode_harness_domain::usage_doc_spec(),
-                    |u| {
-                        u.record_model(
-                            "p/m",
-                            ModelUsage {
-                                input_tokens: 40,
-                                output_tokens: 10,
-                                total_tokens: 50,
-                                ..ModelUsage::default()
-                            },
-                        );
-                        u.record_tool(
-                            "bash",
-                            ModelUsage {
-                                input_tokens: 5,
-                                output_tokens: 5,
-                                total_tokens: 10,
-                                ..ModelUsage::default()
-                            },
-                        );
-                        Ok(())
-                    },
-                )
+                mutate_doc_in_tx::<UsageState, _, _>(w, parent_cid, &usage_doc_spec(), |u| {
+                    u.record_model(
+                        "p/m",
+                        ModelUsage {
+                            input_tokens: 100,
+                            output_tokens: 50,
+                            total_tokens: 150,
+                            ..ModelUsage::default()
+                        },
+                    );
+                    Ok(())
+                })?;
+                mutate_doc_in_tx::<UsageState, _, _>(w, child_cid, &usage_doc_spec(), |u| {
+                    u.record_model(
+                        "p/m",
+                        ModelUsage {
+                            input_tokens: 40,
+                            output_tokens: 10,
+                            total_tokens: 50,
+                            ..ModelUsage::default()
+                        },
+                    );
+                    u.record_tool(
+                        "bash",
+                        ModelUsage {
+                            input_tokens: 5,
+                            output_tokens: 5,
+                            total_tokens: 10,
+                            ..ModelUsage::default()
+                        },
+                    );
+                    Ok(())
+                })
             })
         })
         .await
@@ -1295,5 +1300,203 @@ async fn incremental_conversation_view_watch_trims_window_and_session_usage_sums
         total.tools.get("bash").map(|u| u.total_tokens),
         Some(10),
         "session_usage must sum tools usage across all conversations"
+    );
+}
+
+async fn commit_note_and_optional_docs(
+    session: &Session,
+    settings: &HarnessSettings,
+    cid: ConversationId,
+    idx: u32,
+    update_docs: bool,
+) {
+    let draft = SubmitDraft::Write {
+        draft: pcode_durable_engine::EntryDraft {
+            kind: "app.note".to_owned(),
+            model: None,
+            data: Some(json!({ "n": idx })),
+            head: None,
+            edits: Vec::new(),
+            by_task_id: None,
+        },
+        request_id: Some(format!("lag-note-{idx}")),
+        notify: None,
+    };
+    let settings_ref = settings.clone();
+    let _outcome = session
+        .commit(CommitOptions::default(), move |tx| {
+            let prepared = prepare_admit(&tx, &settings_ref, cid, draft).expect("prepare_admit");
+            tx.write(move |w| {
+                let outcome = commit_admit(w, prepared).expect("commit_admit");
+                if update_docs {
+                    mutate_doc_in_tx::<AgentState, _, _>(w, cid, &agent_doc_spec(), |agent| {
+                        agent.cwd = Some(format!("/after-lag-{idx}"));
+                        agent.instructions = Some(format!("resynced-{idx}"));
+                        Ok(())
+                    })?;
+                    mutate_doc_in_tx::<UsageState, _, _>(w, cid, &usage_doc_spec(), |usage| {
+                        usage.record_model(
+                            "lag/model",
+                            ModelUsage {
+                                input_tokens: u64::from(idx),
+                                output_tokens: 1,
+                                total_tokens: u64::from(idx).saturating_add(1),
+                                ..ModelUsage::default()
+                            },
+                        );
+                        Ok(())
+                    })?;
+                }
+                Ok(outcome)
+            })
+        })
+        .await
+        .expect("commit note during lag test");
+}
+
+#[tokio::test]
+async fn conversation_view_watch_resyncs_cleanly_after_lag_on_next_view() {
+    let settings = HarnessSettings::default();
+    let (session, _scheduler) = setup_session(
+        ResolvedAgent::default(),
+        Vec::new(),
+        &settings,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let cid = create_conversation(&session, ConversationOwnership::Ownerless, None)
+        .await
+        .expect("create conv");
+    let win = ConversationWindow::try_new(None, 3, 5).expect("valid window");
+    let mut watch = watch_conversation_view(&session, cid, win)
+        .await
+        .expect("watch view");
+
+    for idx in 1..=300_u32 {
+        commit_note_and_optional_docs(&session, &settings, cid, idx, idx == 300).await;
+    }
+
+    let resynced = watch
+        .next_view()
+        .await
+        .expect("next_view must resync cleanly instead of failing on WatchEnd::Lagged");
+    let expected = conversation_view(&session, cid, win)
+        .await
+        .expect("query conversation_view");
+
+    assert_eq!(
+        resynced.entries, expected.entries,
+        "resynced watch entries must match SQL pushdown conversation_view"
+    );
+    assert_eq!(
+        resynced.before, expected.before,
+        "resynced watch before cursor must match SQL pushdown conversation_view"
+    );
+    assert_eq!(
+        resynced.docs.get(DOC_AGENT),
+        expected.docs.get(DOC_AGENT),
+        "resynced watch must carry latest sys.agent doc"
+    );
+    assert_eq!(
+        resynced.docs.get(DOC_USAGE),
+        expected.docs.get(DOC_USAGE),
+        "resynced watch must carry latest sys.usage doc"
+    );
+    assert_eq!(
+        resynced
+            .docs
+            .get(DOC_AGENT)
+            .and_then(|d| d.get("cwd"))
+            .and_then(JsonValue::as_str),
+        Some("/after-lag-300"),
+        "resynced sys.agent cwd must reflect commit 300"
+    );
+    assert_eq!(
+        resynced
+            .entries
+            .last()
+            .and_then(|e| e.data.as_ref())
+            .and_then(|d| d.get("n"))
+            .and_then(JsonValue::as_u64),
+        Some(300),
+        "resynced entries must end at commit 300"
+    );
+
+    commit_note_and_optional_docs(&session, &settings, cid, 301, true).await;
+    let after_resync = watch
+        .next_view()
+        .await
+        .expect("incremental updates must resume cleanly after resync");
+    assert_eq!(
+        after_resync
+            .entries
+            .last()
+            .and_then(|e| e.data.as_ref())
+            .and_then(|d| d.get("n"))
+            .and_then(JsonValue::as_u64),
+        Some(301),
+        "incremental entry 301 must arrive after resync"
+    );
+    assert_eq!(
+        after_resync
+            .docs
+            .get(DOC_AGENT)
+            .and_then(|d| d.get("cwd"))
+            .and_then(JsonValue::as_str),
+        Some("/after-lag-301"),
+        "incremental doc update 301 must arrive after resync"
+    );
+}
+
+#[tokio::test]
+async fn conversation_view_watch_try_next_view_reports_lag_and_resync_recovers() {
+    let settings = HarnessSettings::default();
+    let (session, _scheduler) = setup_session(
+        ResolvedAgent::default(),
+        Vec::new(),
+        &settings,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let cid = create_conversation(&session, ConversationOwnership::Ownerless, None)
+        .await
+        .expect("create conv");
+    let win = ConversationWindow::try_new(None, 2, 4).expect("valid window");
+    let mut watch = watch_conversation_view(&session, cid, win)
+        .await
+        .expect("watch view");
+
+    for idx in 1..=300_u32 {
+        commit_note_and_optional_docs(&session, &settings, cid, idx, idx == 300).await;
+    }
+
+    assert_eq!(
+        watch.try_next_view(),
+        Some(Err(WatchEnd::Lagged)),
+        "try_next_view must surface WatchEnd::Lagged when observer falls >256 commits behind"
+    );
+
+    let recovered = watch
+        .resync()
+        .await
+        .expect("explicit resync must recover after WatchEnd::Lagged");
+    let expected = conversation_view(&session, cid, win)
+        .await
+        .expect("query conversation_view");
+    assert_eq!(
+        recovered.entries, expected.entries,
+        "recovered entries must match conversation_view"
+    );
+    assert_eq!(
+        recovered.before, expected.before,
+        "recovered before cursor must match conversation_view"
+    );
+    assert_eq!(
+        recovered.docs.get(DOC_AGENT),
+        expected.docs.get(DOC_AGENT),
+        "recovered sys.agent doc must match conversation_view"
+    );
+    assert_eq!(
+        recovered.docs.get(DOC_USAGE),
+        expected.docs.get(DOC_USAGE),
+        "recovered sys.usage doc must match conversation_view"
     );
 }

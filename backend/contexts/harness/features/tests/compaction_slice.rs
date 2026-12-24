@@ -11,8 +11,8 @@ use pcode_contracts_core::{
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
     CommitOptions, ConversationOwnership, EntryDraft, EntryQuery, ScanOrder, SchedulerOptions,
-    Session, SessionOptions, Storage, TaskEnvelopeData, TaskEnvelopeState, TaskOutcome,
-    TaskRegistry, TaskRuntime, TaskScheduler, TaskStatus,
+    Session, SessionOptions, Storage, TaskEnvelopeState, TaskOutcome, TaskRegistry, TaskRuntime,
+    TaskScheduler, TaskStatus,
 };
 use pcode_durable_sqlite::SqliteStorage;
 use pcode_extension::{AgentSnapshot, ExtensionError, HookContext};
@@ -224,7 +224,7 @@ async fn setup_compaction_slice(
                     cid,
                     EntryDraft {
                         kind: "sys.user".to_owned(),
-                        model: Some(vec![long_u1.to_json().expect("encode u1")]),
+                        model: Some(vec![long_u1]),
                         data: None,
                         head: None,
                         edits: Vec::new(),
@@ -235,7 +235,7 @@ async fn setup_compaction_slice(
                     cid,
                     EntryDraft {
                         kind: "sys.assistant".to_owned(),
-                        model: Some(vec![long_a1.to_json().expect("encode a1")]),
+                        model: Some(vec![long_a1]),
                         data: None,
                         head: None,
                         edits: Vec::new(),
@@ -246,7 +246,7 @@ async fn setup_compaction_slice(
                     cid,
                     EntryDraft {
                         kind: "sys.user".to_owned(),
-                        model: Some(vec![u2.to_json().expect("encode u2")]),
+                        model: Some(vec![u2]),
                         data: None,
                         head: None,
                         edits: Vec::new(),
@@ -316,14 +316,13 @@ async fn compaction_slice_fatal_error_records_failure_and_clears_active_slot() {
         .find(|t| t.id == tid)
         .expect("compaction task exists");
     assert_eq!(
-        task.status,
+        task.status(),
         TaskStatus::Terminal,
         "compaction task must reach Terminal"
     );
-    let env = TaskEnvelopeData::from_record(&task).expect("decode envelope");
     assert!(
         matches!(
-            env.state,
+            task.envelope,
             TaskEnvelopeState::Terminal {
                 outcome: TaskOutcome::Failed { .. }
             }
@@ -407,8 +406,8 @@ async fn compaction_slice_retryable_error_backs_off_then_commits_summary_entry()
     assert!(
         ctx.messages.iter().any(|m| {
             matches!(
-                ModelMessage::from_json(m),
-                Ok(ModelMessage::User(u)) if u.text_content().contains("compact stub summary")
+                m,
+                ModelMessage::User(u) if u.text_content().contains("compact stub summary")
             )
         }),
         "derived context must contain the compacted summary text"
@@ -422,7 +421,7 @@ async fn compaction_slice_retryable_error_backs_off_then_commits_summary_entry()
         .find(|t| t.id == tid)
         .expect("compaction task exists");
     assert_eq!(
-        task.status,
+        task.status(),
         TaskStatus::Terminal,
         "compaction task must be Terminal"
     );

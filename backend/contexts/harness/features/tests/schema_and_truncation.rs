@@ -1,11 +1,17 @@
+use pcode_contracts_core::BoxFuture;
 use pcode_delta::{JsonObject, JsonValue};
-use pcode_extension::OutputRetain;
+use pcode_extension::{
+    ExtensionError, OutputRetain, ToolDescriptor, ToolExecutionContext, ToolExecutionOutput,
+    ToolHandler, WrappedToolChain,
+};
+use pcode_harness_features::ResolvedTool;
 use pcode_harness_features::automations::tool_call::{
-    ResolvedOutputLimits, ToolArgumentError, truncate_output, validate_arguments_against_schema,
-    validate_value_against_schema,
+    CompiledJsonSchema, ResolvedOutputLimits, ToolArgumentError, compile_tool_schema,
+    truncate_output, validate_arguments_against_schema, validate_value_against_schema,
 };
 use proptest::prelude::*;
 use serde_json::json;
+use std::sync::Arc;
 
 fn arb_json_value() -> impl Strategy<Value = JsonValue> {
     let leaf = prop_oneof![
@@ -289,5 +295,360 @@ fn truncate_output_multibyte_utf8_respects_char_boundaries_for_head_and_tail() {
     assert_eq!(
         tiny_tail.dropped_bytes, 3,
         "all 3 bytes of the single char must be reported dropped"
+    );
+}
+
+struct SchemaStubTool {
+    parameters_schema: JsonValue,
+    structured_output_schema: Option<JsonValue>,
+}
+
+impl ToolHandler for SchemaStubTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "schema_stub".to_owned(),
+            description: "schema test tool".to_owned(),
+            parameters_schema: self.parameters_schema.clone(),
+            structured_output_schema: self.structured_output_schema.clone(),
+            ..ToolDescriptor::default()
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _arguments: &'a JsonObject,
+        _ctx: &'a ToolExecutionContext<'a>,
+    ) -> BoxFuture<'a, Result<ToolExecutionOutput, ExtensionError>> {
+        Box::pin(async { Err(ExtensionError::unsupported("stub")) })
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture helper fails loudly when given non-object JSON"
+)]
+fn object_from_json(value: &JsonValue) -> JsonObject {
+    value
+        .as_object()
+        .expect("expected JSON object value")
+        .clone()
+}
+
+fn assert_constraint_violation<T: std::fmt::Debug>(
+    result: &Result<T, ToolArgumentError>,
+    context: &str,
+) {
+    assert!(
+        matches!(result, Err(ToolArgumentError::ConstraintViolation { .. })),
+        "{context}: expected ConstraintViolation, got {result:?}"
+    );
+}
+
+#[test]
+fn jsonschema_complex_keywords_one_of_any_of_pattern_ref_properties_unique_items() {
+    let schema = json!({
+        "$defs": {
+            "tag": { "type": "string", "pattern": "^[a-z]{2,8}$" }
+        },
+        "type": "object",
+        "required": ["mode", "code", "tags", "meta"],
+        "additionalProperties": false,
+        "properties": {
+            "mode": {
+                "oneOf": [
+                    { "const": "fast" },
+                    { "type": "integer", "minimum": 1 }
+                ]
+            },
+            "code": {
+                "anyOf": [
+                    { "type": "string", "pattern": "^[A-Z]{2}-[0-9]{2}$" },
+                    { "type": "null" }
+                ]
+            },
+            "tags": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/tag" },
+                "uniqueItems": true
+            },
+            "meta": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 2
+            }
+        }
+    });
+    let compiled = CompiledJsonSchema::compile(&schema).expect("compile complex schema");
+
+    let valid = object_from_json(&json!({
+        "mode": "fast",
+        "code": "AB-12",
+        "tags": ["alpha", "beta"],
+        "meta": { "env": "dev" }
+    }));
+    assert!(
+        compiled.validate_arguments(&valid).is_ok(),
+        "valid payload satisfying oneOf/anyOf/pattern/$ref/minProperties/maxProperties/uniqueItems must pass"
+    );
+
+    let mut bad_one_of = valid.clone();
+    bad_one_of.insert("mode".to_owned(), json!("slow"));
+    assert_constraint_violation(
+        &compiled.validate_arguments(&bad_one_of),
+        "oneOf non-matching branch",
+    );
+
+    let mut bad_pattern = valid.clone();
+    bad_pattern.insert("code".to_owned(), json!("ab-12"));
+    assert_constraint_violation(
+        &compiled.validate_arguments(&bad_pattern),
+        "anyOf regex pattern mismatch",
+    );
+
+    let mut bad_ref = valid.clone();
+    bad_ref.insert("tags".to_owned(), json!(["OK"]));
+    assert_constraint_violation(
+        &compiled.validate_arguments(&bad_ref),
+        "local $ref pattern violation",
+    );
+
+    let mut duplicate_items = valid.clone();
+    duplicate_items.insert("tags".to_owned(), json!(["alpha", "alpha"]));
+    assert_constraint_violation(
+        &compiled.validate_arguments(&duplicate_items),
+        "uniqueItems violation",
+    );
+
+    let mut too_few_props = valid.clone();
+    too_few_props.insert("meta".to_owned(), json!({}));
+    assert_constraint_violation(
+        &compiled.validate_arguments(&too_few_props),
+        "minProperties violation",
+    );
+
+    let mut too_many_props = valid;
+    too_many_props.insert("meta".to_owned(), json!({ "a": 1, "b": 2, "c": 3 }));
+    assert_constraint_violation(
+        &compiled.validate_arguments(&too_many_props),
+        "maxProperties violation",
+    );
+}
+
+#[test]
+fn jsonschema_root_level_combinators_and_false_schema_are_enforced() {
+    let sample_args = object_from_json(&json!({ "forbidden": true, "kind": "x" }));
+
+    let false_compiled = CompiledJsonSchema::compile(&json!(false)).expect("compile false schema");
+    assert_constraint_violation(
+        &false_compiled.validate_arguments(&sample_args),
+        "root false schema",
+    );
+    assert_constraint_violation(
+        &validate_arguments_against_schema(&sample_args, &json!(false)),
+        "root false schema one-shot",
+    );
+
+    let root_not = json!({ "not": { "required": ["forbidden"] } });
+    let not_compiled = CompiledJsonSchema::compile(&root_not).expect("compile root not");
+    assert_constraint_violation(
+        &not_compiled.validate_arguments(&sample_args),
+        "root not rejecting forbidden property",
+    );
+    let allowed_args = object_from_json(&json!({ "safe": true }));
+    assert!(
+        not_compiled.validate_arguments(&allowed_args).is_ok(),
+        "root not must allow objects that do not match the negated subschema"
+    );
+
+    let root_one_of = json!({
+        "oneOf": [
+            { "required": ["a"], "not": { "required": ["b"] } },
+            { "required": ["b"], "not": { "required": ["a"] } }
+        ]
+    });
+    let one_of_compiled = CompiledJsonSchema::compile(&root_one_of).expect("compile root oneOf");
+    assert_constraint_violation(
+        &one_of_compiled.validate_arguments(&object_from_json(&json!({}))),
+        "root oneOf matching zero branches",
+    );
+    assert_constraint_violation(
+        &one_of_compiled.validate_arguments(&object_from_json(&json!({ "a": 1, "b": 2 }))),
+        "root oneOf matching multiple branches",
+    );
+    assert!(
+        one_of_compiled
+            .validate_arguments(&object_from_json(&json!({ "a": 1 })))
+            .is_ok(),
+        "root oneOf matching exactly one branch must pass"
+    );
+
+    let root_any_of = json!({
+        "anyOf": [
+            { "required": ["alpha"] },
+            { "required": ["beta"] }
+        ]
+    });
+    let any_of_compiled = CompiledJsonSchema::compile(&root_any_of).expect("compile root anyOf");
+    assert_constraint_violation(
+        &any_of_compiled.validate_arguments(&object_from_json(&json!({ "gamma": 3 }))),
+        "root anyOf matching zero branches",
+    );
+    assert!(
+        any_of_compiled
+            .validate_arguments(&object_from_json(&json!({ "beta": 2 })))
+            .is_ok(),
+        "root anyOf matching one branch must pass"
+    );
+}
+
+#[test]
+fn jsonschema_enforces_constraints_beyond_depth_32() {
+    let depth = 40_usize;
+
+    let mut obj_schema = json!({ "type": "integer", "minimum": 10 });
+    let mut valid_obj_val = json!(10);
+    let mut invalid_obj_val = json!(5);
+    for _ in 0..depth {
+        obj_schema = json!({
+            "type": "object",
+            "required": ["n"],
+            "properties": { "n": obj_schema }
+        });
+        valid_obj_val = json!({ "n": valid_obj_val });
+        invalid_obj_val = json!({ "n": invalid_obj_val });
+    }
+    let obj_compiled =
+        CompiledJsonSchema::compile(&obj_schema).expect("compile deep object schema");
+    assert!(
+        obj_compiled
+            .validate_arguments(&object_from_json(&valid_obj_val))
+            .is_ok(),
+        "valid 40-level nested object must pass"
+    );
+    assert_constraint_violation(
+        &obj_compiled.validate_arguments(&object_from_json(&invalid_obj_val)),
+        "40-level nested object minimum violation must not fail open",
+    );
+
+    let mut arr_schema = json!({ "type": "string", "minLength": 3 });
+    let mut valid_arr_val = json!("xyz");
+    let mut invalid_arr_val = json!("x");
+    for _ in 0..depth {
+        arr_schema = json!({
+            "type": "array",
+            "minItems": 1,
+            "items": arr_schema
+        });
+        valid_arr_val = json!([valid_arr_val]);
+        invalid_arr_val = json!([invalid_arr_val]);
+    }
+    let arr_compiled = CompiledJsonSchema::compile(&arr_schema).expect("compile deep array schema");
+    assert!(
+        arr_compiled.validate_value(&valid_arr_val).is_ok(),
+        "valid 40-level nested array must pass"
+    );
+    assert_constraint_violation(
+        &arr_compiled.validate_value(&invalid_arr_val),
+        "40-level nested array minLength violation must not fail open",
+    );
+}
+
+#[test]
+fn jsonschema_compilation_and_resolved_tool_fail_fast_on_invalid_schemas() {
+    let invalid_regex = json!({
+        "type": "object",
+        "properties": {
+            "s": { "type": "string", "pattern": "[unclosed" }
+        }
+    });
+    let invalid_type_kw = json!({ "type": 123 });
+
+    assert_constraint_violation(
+        &compile_tool_schema(&invalid_regex),
+        "compile_tool_schema with invalid regex",
+    );
+    assert_constraint_violation(
+        &CompiledJsonSchema::compile(&invalid_regex),
+        "CompiledJsonSchema::compile with invalid regex",
+    );
+    assert_constraint_violation(
+        &compile_tool_schema(&invalid_type_kw),
+        "compile_tool_schema with invalid type keyword",
+    );
+    assert_constraint_violation(
+        &CompiledJsonSchema::compile(&invalid_type_kw),
+        "CompiledJsonSchema::compile with invalid type keyword",
+    );
+
+    let bad_params_tool = Arc::new(SchemaStubTool {
+        parameters_schema: invalid_regex.clone(),
+        structured_output_schema: None,
+    });
+    assert_constraint_violation(
+        &ResolvedTool::try_new(WrappedToolChain::new(bad_params_tool)),
+        "ResolvedTool::try_new with invalid parameters_schema",
+    );
+
+    let bad_output_tool = Arc::new(SchemaStubTool {
+        parameters_schema: json!({ "type": "object" }),
+        structured_output_schema: Some(invalid_regex),
+    });
+    assert_constraint_violation(
+        &ResolvedTool::try_new(WrappedToolChain::new(bad_output_tool)),
+        "ResolvedTool::try_new with invalid structured_output_schema",
+    );
+
+    let valid_tool = Arc::new(SchemaStubTool {
+        parameters_schema: json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": { "path": { "type": "string" } }
+        }),
+        structured_output_schema: Some(json!({
+            "type": "object",
+            "required": ["ok"],
+            "properties": { "ok": { "type": "boolean" } }
+        })),
+    });
+    let resolved = ResolvedTool::from_handler(valid_tool).expect("compile valid ResolvedTool");
+    assert_eq!(
+        resolved.validate_arguments(&object_from_json(&json!({}))),
+        Err(ToolArgumentError::MissingRequired {
+            field: "path".to_owned()
+        }),
+        "ResolvedTool must report MissingRequired for missing argument"
+    );
+    assert!(
+        resolved
+            .validate_arguments(&object_from_json(&json!({ "path": "src/lib.rs" })))
+            .is_ok(),
+        "ResolvedTool must accept valid arguments"
+    );
+    assert_eq!(
+        resolved.validate_structured_output(&json!({ "ok": "yes" })),
+        Err(ToolArgumentError::TypeMismatch {
+            field: "ok".to_owned(),
+            expected: "boolean".to_owned()
+        }),
+        "ResolvedTool must report TypeMismatch for invalid structured output"
+    );
+    assert!(
+        resolved
+            .validate_structured_output(&json!({ "ok": true }))
+            .is_ok(),
+        "ResolvedTool must accept valid structured output"
+    );
+
+    let no_output_schema = Arc::new(SchemaStubTool {
+        parameters_schema: json!({ "type": "object" }),
+        structured_output_schema: None,
+    });
+    let resolved_no_out =
+        ResolvedTool::from_handler(no_output_schema).expect("compile tool without output schema");
+    assert!(
+        resolved_no_out
+            .validate_structured_output(&json!("anything"))
+            .is_ok(),
+        "ResolvedTool without structured_output_schema must accept any output value"
     );
 }
