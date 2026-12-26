@@ -13,7 +13,9 @@ members = [
   "client/ui/features",
   "client/ui/pages",
   "backend/platform/core",
+  "backend/platform/coding-std",
   "backend/platform/infra",
+  "backend/platform/model-providers",
   "backend/platform/durable/core",
   "backend/platform/durable/engine",
   "backend/platform/durable/sqlite",
@@ -24,6 +26,7 @@ members = [
   "backend/runtime",
   "backend/transports",
   "apps/app",
+  "apps/cli",
   "benches",
   "e2e/extension-contract",
 ]
@@ -45,14 +48,18 @@ nsh-testing = { version = "0.10.1", default-features = false }
 insta = { version = "1.49.0", default-features = false, features = ["json"] }
 jsonschema = { version = "0.67.0", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "http2", "system-proxy"] }
 serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 pcode-backend-core = { path = "backend/platform/core", default-features = false }
 pcode-backend-infra = { path = "backend/platform/infra", default-features = false }
+pcode-backend-runtime = { path = "backend/runtime", default-features = false }
+pcode-coding-std = { path = "backend/platform/coding-std", default-features = false }
 pcode-contracts-core = { path = "contracts/core", default-features = false }
 pcode-delta = { path = "contracts/delta", default-features = false }
 pcode-extension = { path = "contracts/extension", default-features = false }
 pcode-model = { path = "contracts/model", default-features = false }
+pcode-model-providers = { path = "backend/platform/model-providers", default-features = false }
 pcode-harness-adapters = { path = "backend/contexts/harness/adapters", default-features = false }
 pcode-harness-domain = { path = "backend/contexts/harness/domain", default-features = false }
 pcode-harness-features = { path = "backend/contexts/harness/features", default-features = false }
