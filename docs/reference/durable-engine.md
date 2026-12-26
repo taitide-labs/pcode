@@ -38,7 +38,7 @@ flowchart TB
 
 - **全局单调不可复用 ID**：五类记录共享全局单调递增序列（启动通过 `Storage::next_counters()` 汇总各表最大 ID 并经 `MonotonicCounter` 以 `checked_add(1)` 严格递增分配），跨表与跨重启永不复用、永不倒退；逻辑提交序号 `Seq` 随每次提交严格递增。
 - **身份文本校验**：Task kind、Request ID、Document kind 与 Document key 拒绝 NUL 字符；Request ID、`DocumentAddress` 的 `kind` 与非空 `key` 禁止为空字符串（Rust `String` 由编译期 UTF-8 保证不含孤立代理项），`DocumentAddress` 通过私有字段、`try_new` 与自定义 `Deserialize` 在类型边界守住构造不变量。
-- **历史父子树与运行所有权树分离**：`Conversation` 在创建时固化两条互不干扰、永不可变的边：历史分叉边 `parent(conversation_id, at_entry_id)`（只管历史条目可见性）与运行所有权边 `owner(conversation_id, task_id)`（只管并发取消与排空）。
+- **历史父子树、根会话标识与运行所有权树分离**：`ConversationRecord` 在创建时固化两条互不干扰、永不可变的边：历史分叉边 `parent(conversation_id, at_entry_id)`（只管历史条目可见性）与运行所有权边 `owner(conversation_id, task_id)`（只管并发取消与排空），并持久化 `root_conversation_id`（`effective_root_id()` 在跨重启与多层分叉后恒指向顶层根会话）。
 - **不可变条目与分叉遍历**：已提交 `Entry` 永不修改或物理删除；任务写入的条目记录 `by_task_id`，支持 `head = SelfEntry` 在分配新 `EntryId` 的同一事务内指向自身。读取分叉会话可见条目时沿 `parent` 链向上追溯，每跳受累计 `min(parent.at)` 截断，去重后按 `EntryId` 升序返回。
 
 ### 3.2 状态文档、懒迁移与分叉原子复制
@@ -83,7 +83,7 @@ flowchart LR
 
 ### 3.4 `Deferred` 提交与 `Session` 级后台定时刷盘
 
-高频且崩溃丢失可接受的流式更新可显式标记 `Deferred { within_ms }`，严格限定**仅修改既有 `Latest + Initial` 会话文档**的提交。暂存增量在内存通过 `PendingOps` 先同步写入 `DeferredOverlay` 对只读快照与观察者零延迟可见，同时记录 `deadline_ms`：
+高频且崩溃丢失可接受的流式更新可显式标记 `Deferred { within_ms }`，严格限定**仅修改既有 `Latest + Initial` 会话文档**的提交。暂存增量在内存通过 `PendingOps` 执行增量合并（delta coalescing）并先同步写入 `DeferredOverlay` 对只读快照与观察者零延迟可见，同时记录 `deadline_ms`：
 
 - **归属 `Session` 层的后台定时器**：`ensure_deferred_timer` 在存在暂存文档且会话处于 `Open` 时启动单实例后台刷盘任务（配合 `DeferredTimerGuard`），基于注入的 `Clock::sleep_until(earliest_deadline)` 精确等待最早到期项，无需依赖 `TaskScheduler` 或 `on_wake`，在虚拟时钟 `SimClock::advance_ms()` 下 100% 确定性触发。
 - **刷盘条件**：1）`deadline_ms` 到期；2）任意常规提交触及该文档（含只读触及）；3）显式调用 `flush_deferred()`；4）调用 `close()`；5）触发缓存驱逐或版本重载。
@@ -141,7 +141,7 @@ stateDiagram-v2
 1. **确定性单步入口（`step_once` / `run_until_idle`）**：调用 `step_up_to(1)` 并等待该任务完成；若后台并发驱动正在运行，立即返回 `SchedulerModeConflict`。
 2. **生产并发驱动入口（`resume()`）**：循环调用 `step_up_to(max_concurrency)`，在单次提交内批量原子预留所有就绪任务并投递至 `tokio::task::JoinSet` 并发执行；若存在活跃单步调用，返回 `SchedulerModeConflict`。
 3. **有界活跃任务图（`ActiveTaskGraph`）**：通过 `Session::observe_commits()` 仅驻留非 `Terminal` 活跃任务，按所有权边维护普通活跃子工作引用计数；当最后一个子工作终结使计数归零时，在同一提交事务内复用 `ActiveTaskGraph` 增量更新边关系直接将父任务从 `Completing` 推进至 `Terminal` 并退役任务文档，消除历史任务内存泄漏与 $O(N \cdot \text{depth})$ 循环重建。
-4. **Panic 隔离自愈与致命错误上报**：`JoinSet` 强制维护 `tokio::task::Id -> TaskId` 映射；任务协程发生 Panic 栈展开被 `JoinError::is_panic()` 捕获后，自动提交 `TaskOutcome::Faulted` 结算事务、执行终态清理并上报 `ReportKind::TaskFaulted`，确保等待方绝不死锁；并发驱动循环遇底层调度致命错误时绝不静默退出，必须记录状态并通过宿主致命错误回调暴露。
+4. **Panic 隔离自愈与 `DurableEventSink` 上报**：`JoinSet` 强制维护 `tokio::task::Id -> TaskId` 映射；任务协程发生 Panic 栈展开被 `JoinError::is_panic()` 捕获后，自动提交 `TaskOutcome::Faulted` 结算事务、执行终态清理并经 `DurableEventSink` 向宿主（如 `Harness` 的 `Reporter`）发射 `DurableEvent`；迁移失败、任务版本过新与存储故障均通过 `DurableEventSink` 统一上报，并发驱动循环遇底层调度致命错误时绝不静默退出。
 
 ### 4.3 严格四步无死锁 `close()`
 

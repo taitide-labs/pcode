@@ -21,7 +21,7 @@
 
 ## 扩展可声明的五类元素
 
-`ExtensionBundle` 以 `ExtensionMetadata { name, version }` 标识自身，按需贡献：
+`ExtensionBundle` 以 `ExtensionMetadata { name, version, mandatory }` 标识自身（`mandatory: true` 的强制扩展不受 `SelectionFilter` 裁剪，可经 `with_mandatory(true)` 构造），按需贡献：
 
 - **工具（`ToolHandler`）**：
   - `ToolDescriptor` 声明 `name`、`description`、`parameters_schema`、`replay_policy`（默认 `Unsafe`，仅幂等只读工具可声明 `Safe`）、`callers`（`Model` 或 `Tools`）、`deferred`、`namespace`、`structured_output_schema`、每工具串行覆盖 `execution_mode: Option<ToolExecutionMode>` 以及输出截断配置 `output_limits: Option<ToolOutputLimits>`（含 `max_bytes`、`max_lines` 与 `retain: Head | Tail`）。
@@ -35,7 +35,7 @@
   - `before_provider_request(&ModelInfo, JsonValue, &dyn HookContext)`（经 `ModelCallOptions::on_payload` 作用于厂商原生线级请求载荷）
   - `after_response(&AssistantMessage, &dyn HookContext)`
   - `on_yield(&AssistantMessage, &dyn HookContext)`（返回 `YieldHookDecision::Continue { content: Vec<UserContentBlock> }` 或 `Tasks`）
-  - `before_tool(&ToolHookCall, &dyn HookContext)` 与 `after_tool(&ToolHookCall, &AfterToolInput, &dyn HookContext)`：`ToolHookCall` 携带 `parent: Option<ParentCallRef>` 以区分模型直调与嵌套工具调用；`AfterToolInput` 与 `AfterToolDecision` 完整覆盖 `output`、`structured_output`、`details`、`diagnostics`、`usage`、`is_error` 与 `control`
+  - `before_tool(&ToolHookCall, &dyn HookContext)` 与 `after_tool(&ToolHookCall, &AfterToolInput, &dyn HookContext)`：`ToolHookCall` 携带 `parent: Option<ParentCallRef>` 以区分模型直调与嵌套工具调用；`ExtensionHooks::hook_phase()` 声明 `HookPhase`（`Transform -> Policy -> Observe`），离开 `Transform` 阶段后参数冻结；`BeforeToolDecision::Sleep { until, signals, batch }` 支持携带原子提交批 `batch` 与休眠同事务落盘；`AfterToolInput` 与 `AfterToolDecision` 完整覆盖 `output`、`structured_output`、`details`、`diagnostics`、`usage`、`is_error` 与 `control`
   - `after_tools(EntryId, &[EntryId], &dyn HookContext)`
   - `after_run(&RunSummary, &dyn HookContext)`（`RunSummary { reason, first, answer, last }`）
   - `on_run_end(&RunEnd, &dyn RunEndContext) -> BoxFuture<Result<(), ExtensionError>>`（`RunEnd::Answered` 含 `cut: Option<RunCut>`，`RunEnd::Unanswered` 含原因与条目区间；由宿主在提交发布后异步派发，错误路由至 `Reporter` 并在 `Session::close` 时配合 `CancelToken` 安全排空）
@@ -59,13 +59,13 @@ flowchart LR
 
 - **`HookContext` 历史一致性约束**：刻意不暴露活跃上下文投影 `context()`。活跃窗口会随并发压缩与重置移动，钩子需要历史依据时只能通过 `get_entry(id)`、`list_entries(query)` 与 `snapshot_doc(address)` 读取已提交快照。`models()` 提供可选 `ModelRouter` 供钩子或工具按需路由模型调用。
 - **声明式原子提交批 `ExtensionCommitBatch`**：为杜绝多次独立写入在崩溃后状态撕裂，协议将所有自定义写操作收敛为 12 项完备 `ExtensionWriteOp` 序列，经 `ToolExecutionContext::commit_batch(batch)`、`ExtensionTaskRuntime::commit(batch, next_state)` 或同步 `on_conversation_created` 在单次两阶段事务内原子落盘并返回 `ExtensionCommitReceipt`：
-  - 支持 `UpsertCustomDoc`、`DeleteCustomDoc`、`AppendCustomEntry`、`CreateTask`（含 `key`、`background`、`abandon_on_restart`）、`DeliverSignal`、`AdmitSubmission`（携带强类型多模态 `ExtensionSubmitDraft`）、`CreateOwnedConversation`（携带强类型 `AgentPatch`）、`ForkConversation`（与 `CreateOwnedConversation` 共用同一 `LocalConvRef` 编号空间）、`PatchAgent`、`RecordUsage`（附可选扩展 `source` 标识）、`RequestAbort` 与 `RequestCompaction`；`FieldPatch::Unchanged` 仅允许作为结构体字段省略，独立序列化显式报错以防止静默退化为 `Clear`。
+  - 支持 `UpsertCustomDoc`（通过 `DocumentPolicy` 声明 `Latest` 或 `Rewindable` 策略）、`DeleteCustomDoc`、`AppendCustomEntry`、`CreateTask`（含 `key`、`background`、`abandon_on_restart`）、`DeliverSignal`、`AdmitSubmission`（携带强类型多模态 `ExtensionSubmitDraft`）、`CreateOwnedConversation`（携带幂等 `key: Option<String>` 与强类型 `AgentPatch`）、`ForkConversation`（与 `CreateOwnedConversation` 共用同一 `LocalConvRef` 编号空间）、`PatchAgent`、`RecordUsage`（附可选扩展 `source` 标识）、`RequestAbort` 与 `RequestCompaction`；`FieldPatch::Unchanged` 仅允许作为结构体字段省略，独立序列化显式报错以防止静默退化为 `Clear`。
   - 批内 `create_owned_conversation` / `fork_conversation` 返回内部字段私有化的 `LocalConvRef`（阻止 Rust 字面量伪造），后续操作可通过 `BatchConversationTarget::Created(LocalConvRef)` 在同一事务内引用刚创建的子会话。
   - 适配器在事务前校验全部非 `sys.` ACL 与引用合法性（含反序列化入站批次的 `LocalConvRef` 越界与前向引用校验），在 `ReadTx` 阶段对既有会话的 `AdmitSubmission` 预读准入（杜绝 TOCTOU），在 `WriteTx` 阶段按序落盘并原子推进任务状态。
 - **`ToolExecutionContext` 流式窗口与多轮 Subagent 控制**：
   - **流式输出与尾窗口**：提供 `output_window() -> Option<OutputWindow>`（`retain: Head` 时返回 `None`）、`report_output(chunk, skipped: Option<OutputSkip>)`、`retained_output() -> RetainedOutput`、`report_details(value)` 与 `record_diagnostic(ToolDiagnostic)`。
   - **多轮 Subagent 控制**：`create_owned_conversation`、`submit(cid, ExtensionSubmitDraft)`（支持 `Input`/`Write`/`Continue`）、`abort_conversation(cid, AbortScope)`、`wait_for_idle(cid)`、`configure_agent(cid, patch)`、`conversation_entries(cid, query)`、`get_task(id)`、`wait_for_task(id)` 与 `task_outcomes(ids)`。
-  - **嵌套工具调用**：`NestedToolRequest` 携带 `key: Option<String>`（缺省按序自增）、`tool_name`、`arguments`、`namespace`、`wait` 与 `progress: Option<bool>`；`NestedToolExecutionResult` 返回 `structured`、`structured_output`、`is_error`、`details`、`diagnostics`、`usage`、`subject` 与 `duration_ms`。
+  - **嵌套工具调用**：`NestedToolRequest` 携带 `key: Option<String>`（缺省按序自增）、`tool_name`、`arguments`、`namespace`、`wait` 与 `progress: Option<bool>`；`NestedToolExecutionResult` 返回 `structured`、`structured_output`、`is_error`、`error_text: Option<String>`（完整保留业务错误与执行失败文本）、`details`、`diagnostics`、`usage`、`subject` 与 `duration_ms`。`ExtensionNamespace` 支持 `pending` 与 `wait_timeout_ms: Option<u64>`，就绪时由内置信号 `sys.namespace-ready`（`namespace_ready_signal_key`）提前唤醒等待任务。
 
 ## 三通道结果、挂起与回合控制语义
 
