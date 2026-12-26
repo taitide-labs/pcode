@@ -303,6 +303,7 @@ async fn handle_interrupted_tool(
                 parent: parent.clone(),
                 output_limits: descriptor.output_limits,
                 progress: ctx.input.nested().map(|n| n.progress),
+                is_root_conversation: None,
             },
         );
         if let Err(err) = ctx.tool.cancel(&ctx.args, &*cancel_ctx).await {
@@ -383,6 +384,9 @@ pub(super) async fn execute_committed_intent(
     }
 
     let limits = ResolvedOutputLimits::from_descriptor(Some(descriptor));
+    let is_root = crate::shared::doc_ops::is_root_conversation(&handler.session, cid)
+        .await
+        .unwrap_or(true);
     let ctx = handler.extensions.tool_context(
         runtime,
         ToolContextOptions {
@@ -394,9 +398,11 @@ pub(super) async fn execute_committed_intent(
             parent: parent.clone(),
             output_limits: Some(limits.to_tool_output_limits()),
             progress: input.nested().map(|n| n.progress),
+            is_root_conversation: Some(is_root),
         },
     );
 
+    handler.pin_tool(tid, Arc::clone(&tool));
     let (output, invoke_outcome) = invoke_tool_handler(&tool, &args, &*ctx).await;
     let (result_out, invoke_outcome) = match output {
         ToolExecutionOutput::Park(ticket) => match ticket.into_park_for_call(&call_id) {

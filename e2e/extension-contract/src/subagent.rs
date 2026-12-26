@@ -384,6 +384,7 @@ impl ExtensionBundle for SubagentExtension {
         ExtensionMetadata {
             name: "subagent".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

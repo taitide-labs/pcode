@@ -3,11 +3,13 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::schema;
 
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const CHECKPOINT_COMMIT_THRESHOLD: u64 = 32;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointResult {
@@ -18,7 +20,8 @@ pub struct CheckpointResult {
 
 #[derive(Debug, Default)]
 struct WorkerState {
-    pending_commit: bool,
+    pending_commits: u64,
+    first_pending_at: Option<Instant>,
     stop: bool,
 }
 
@@ -65,8 +68,14 @@ impl CheckpointWorker {
     pub(super) fn notify_commit(&self) {
         let (lock, cvar) = &*self.signal;
         if let Ok(mut state) = lock.lock() {
-            state.pending_commit = true;
-            cvar.notify_one();
+            let next = state.pending_commits.saturating_add(1);
+            state.pending_commits = next;
+            if state.first_pending_at.is_none() {
+                state.first_pending_at = Some(Instant::now());
+            }
+            if next == 1 || next >= CHECKPOINT_COMMIT_THRESHOLD {
+                cvar.notify_one();
+            }
         }
     }
 
@@ -111,6 +120,18 @@ pub(super) fn record_last_checkpoint(
     }
 }
 
+fn checkpoint_wait_timeout(state: &WorkerState, retry_needed: bool) -> Option<Duration> {
+    let pending_wait = state
+        .first_pending_at
+        .map(|started| CHECKPOINT_INTERVAL.saturating_sub(started.elapsed()));
+    match (pending_wait, retry_needed) {
+        (Some(pending), true) => Some(pending.min(BUSY_RETRY_INTERVAL)),
+        (Some(pending), false) => Some(pending),
+        (None, true) => Some(BUSY_RETRY_INTERVAL),
+        (None, false) => None,
+    }
+}
+
 fn checkpoint_loop(
     conn: &Mutex<Connection>,
     signal: &(Mutex<WorkerState>, Condvar),
@@ -120,35 +141,41 @@ fn checkpoint_loop(
     let mut retry_needed = false;
 
     loop {
+        let mut final_checkpoint = false;
         let Ok(mut state) = lock.lock() else {
             return;
         };
         loop {
             if state.stop {
-                return;
-            }
-            if state.pending_commit {
-                state.pending_commit = false;
+                final_checkpoint = true;
+                state.pending_commits = 0;
+                state.first_pending_at = None;
                 break;
             }
-            if retry_needed {
-                let Ok((next_state, timeout)) = cvar.wait_timeout(state, BUSY_RETRY_INTERVAL)
-                else {
-                    return;
-                };
-                state = next_state;
-                if state.stop {
-                    return;
-                }
-                if state.pending_commit || timeout.timed_out() {
-                    state.pending_commit = false;
-                    break;
-                }
-            } else {
+            let threshold_hit = state.pending_commits >= CHECKPOINT_COMMIT_THRESHOLD;
+            let interval_hit = state
+                .first_pending_at
+                .is_some_and(|started| started.elapsed() >= CHECKPOINT_INTERVAL);
+            if threshold_hit || interval_hit {
+                state.pending_commits = 0;
+                state.first_pending_at = None;
+                break;
+            }
+            let Some(wait_dur) = checkpoint_wait_timeout(&state, retry_needed) else {
                 let Ok(next_state) = cvar.wait(state) else {
                     return;
                 };
                 state = next_state;
+                continue;
+            };
+            let Ok((next_state, timeout)) = cvar.wait_timeout(state, wait_dur) else {
+                return;
+            };
+            state = next_state;
+            if timeout.timed_out() && !state.stop {
+                state.pending_commits = 0;
+                state.first_pending_at = None;
+                break;
             }
         }
         drop(state);
@@ -158,6 +185,9 @@ fn checkpoint_loop(
         {
             retry_needed = result.busy > 0 || result.checkpointed < result.log;
             record_last_checkpoint(last, result);
+        }
+        if final_checkpoint {
+            return;
         }
     }
 }

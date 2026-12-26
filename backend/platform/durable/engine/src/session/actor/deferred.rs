@@ -13,6 +13,9 @@ use super::super::state::{
 };
 use super::{CommitActor, PreparedBatch, PublishedDocOp, SnapshotDelta};
 
+const DEFERRED_EVICT_COMMIT_INTERVAL: usize = 64;
+const DEFERRED_EVICT_HOT_DOC_LIMIT: usize = 128;
+
 pub(super) fn content_from_pending(
     version: u32,
     current_value: &JsonObject,
@@ -130,6 +133,32 @@ impl CommitActor {
         out.into_iter().collect()
     }
 
+    fn maybe_evict_after_deferred(&mut self, now_ms: u64) -> Result<(), SessionError> {
+        self.deferred_commits_since_evict = self.deferred_commits_since_evict.saturating_add(1);
+        let should_evict = self.shared.options.document_retention_ms == 0
+            || self.ws.hot_docs.len() > DEFERRED_EVICT_HOT_DOC_LIMIT
+            || self.deferred_commits_since_evict >= DEFERRED_EVICT_COMMIT_INTERVAL;
+        if !should_evict {
+            return Ok(());
+        }
+        self.deferred_commits_since_evict = 0;
+        let watched = match self.shared.watched_addresses() {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                self.publish_snapshot_now();
+                self.poison_and_notify(err.to_string(), Vec::new(), Vec::new());
+                return Err(SessionError::SessionFailed);
+            }
+        };
+        let evicted =
+            self.ws
+                .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);
+        if evicted > 0 {
+            self.rebuild_published_hot_docs();
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_deferred_commit(
         &mut self,
         actions: Vec<StagedAction>,
@@ -204,20 +233,7 @@ impl CommitActor {
             });
         }
 
-        let watched = match self.shared.watched_addresses() {
-            Ok(addrs) => addrs,
-            Err(err) => {
-                self.publish_snapshot_now();
-                self.poison_and_notify(err.to_string(), Vec::new(), Vec::new());
-                return Err(SessionError::SessionFailed);
-            }
-        };
-        let evicted =
-            self.ws
-                .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);
-        if evicted > 0 {
-            self.rebuild_published_hot_docs();
-        }
+        self.maybe_evict_after_deferred(now_ms)?;
         self.publish_snapshot_now();
 
         let notify_res = self.shared.lock_watches().map(|mut watches| {
@@ -229,9 +245,12 @@ impl CommitActor {
             self.poison_and_notify(err.to_string(), Vec::new(), Vec::new());
             return Err(SessionError::SessionFailed);
         }
-        self.sync_deferred_deadline_atomic();
-        super::super::ensure_deferred_timer_from_shared(&self.shared, &self.actor_weak);
-        self.shared.deferred_timer_notify.notify_one();
+        let deadline_moved_earlier = self.sync_deferred_deadline_atomic();
+        super::super::ensure_deferred_timer_from_shared(
+            &self.shared,
+            &self.actor_weak,
+            deadline_moved_earlier,
+        );
         Ok(())
     }
 

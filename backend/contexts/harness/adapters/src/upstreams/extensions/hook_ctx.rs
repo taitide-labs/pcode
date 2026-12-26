@@ -109,6 +109,7 @@ pub(crate) struct ScopedContextConfig {
     pub(crate) output_limits: Option<ToolOutputLimits>,
     pub(crate) progress: bool,
     pub(crate) extension_name: Option<String>,
+    pub(crate) is_root_conversation: Option<bool>,
 }
 
 impl Default for ScopedContextConfig {
@@ -122,6 +123,7 @@ impl Default for ScopedContextConfig {
             output_limits: None,
             progress: true,
             extension_name: None,
+            is_root_conversation: None,
         }
     }
 }
@@ -360,6 +362,14 @@ impl HookContext for ScopedTaskContext<'_> {
 
     fn is_cancelled(&self) -> bool {
         self.runtime.is_cancelled()
+    }
+
+    fn wake(&self) -> Option<&WakeReason> {
+        self.config.wake.as_ref()
+    }
+
+    fn is_root_conversation(&self) -> bool {
+        self.config.is_root_conversation.unwrap_or(true)
     }
 
     fn read_signal<'a>(

@@ -242,6 +242,7 @@ struct CommitActor {
     published_state: PublishedSnapshot,
     rx: mpsc::Receiver<ActorMsg>,
     pending: VecDeque<ActorMsg>,
+    deferred_commits_since_evict: usize,
 }
 
 pub(super) fn spawn_commit_actor(
@@ -261,6 +262,7 @@ pub(super) fn spawn_commit_actor(
                 published_state,
                 rx,
                 pending: VecDeque::new(),
+                deferred_commits_since_evict: 0,
             };
             actor.run();
         })

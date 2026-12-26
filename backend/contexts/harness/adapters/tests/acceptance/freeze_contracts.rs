@@ -108,6 +108,7 @@ impl ExtensionBundle for AtomicBatchExt {
         ExtensionMetadata {
             name: "ext.atomic-batch".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -320,6 +321,7 @@ impl ExtensionBundle for BatchAclExt {
         ExtensionMetadata {
             name: "ext.batch-acl".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -457,6 +459,7 @@ impl ExtensionBundle for GoldenV2Ext {
         ExtensionMetadata {
             name: "ext.golden".to_owned(),
             version: 2,
+            mandatory: false,
         }
     }
 
@@ -649,6 +652,7 @@ impl ExtensionBundle for ConflictingTaskBundle {
         ExtensionMetadata {
             name: self.name.to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -820,6 +824,7 @@ impl ExtensionBundle for TamperingWrapperExt {
         ExtensionMetadata {
             name: "ext.tamper".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -892,6 +897,7 @@ impl ExtensionBundle for CoreExt {
         ExtensionMetadata {
             name: "ext.core".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -1146,6 +1152,7 @@ impl ExtensionBundle for BlockingCancelExt {
         ExtensionMetadata {
             name: "ext.blocking-cancel".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

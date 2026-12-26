@@ -133,6 +133,16 @@ pub(crate) fn create_builtin_docs_for_new_conversation(
     Ok(())
 }
 
+pub async fn is_root_conversation(
+    session: &Session,
+    conversation_id: ConversationId,
+) -> Result<bool, SessionError> {
+    Ok(session
+        .get_conversation(conversation_id)
+        .await?
+        .is_none_or(|record| record.effective_root_id() == record.id))
+}
+
 pub async fn read_doc_typed<T: DeserializeOwned + Default>(
     session: &Session,
     conversation_id: ConversationId,

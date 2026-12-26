@@ -135,6 +135,7 @@ impl ExtensionBundle for ReviewAndAuditExt {
         ExtensionMetadata {
             name: "ext.review-audit".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

@@ -68,6 +68,12 @@ impl TaskHandler for ExtensionTaskAdapter {
         let models = self.models.clone();
         let ext_name = self.extension_name.clone();
         Box::pin(async move {
+            let is_root = pcode_harness_features::doc_ops::is_root_conversation(
+                &session,
+                runtime.conversation_id(),
+            )
+            .await
+            .unwrap_or(true);
             let ctx = ScopedTaskContext::new(
                 session,
                 settings,
@@ -79,6 +85,7 @@ impl TaskHandler for ExtensionTaskAdapter {
                     wake: wake.cloned(),
                     checkpoint: Some(checkpoint.clone()),
                     extension_name: Some(ext_name),
+                    is_root_conversation: Some(is_root),
                     ..ScopedContextConfig::default()
                 },
             );
@@ -117,6 +124,12 @@ impl TaskHandler for ExtensionTaskAdapter {
         let models = self.models.clone();
         let ext_name = self.extension_name.clone();
         Box::pin(async move {
+            let is_root = pcode_harness_features::doc_ops::is_root_conversation(
+                &session,
+                runtime.conversation_id(),
+            )
+            .await
+            .unwrap_or(true);
             let ctx = ScopedTaskContext::new(
                 session,
                 settings,
@@ -127,6 +140,7 @@ impl TaskHandler for ExtensionTaskAdapter {
                 ScopedContextConfig {
                     checkpoint: Some(checkpoint.clone()),
                     extension_name: Some(ext_name),
+                    is_root_conversation: Some(is_root),
                     ..ScopedContextConfig::default()
                 },
             );

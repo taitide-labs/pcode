@@ -133,6 +133,7 @@ impl RealTreeState {
                 id: cid(1),
                 parent: None,
                 owner: None,
+                root_conversation_id: None,
             },
             ConversationRecord {
                 id: cid(2),
@@ -141,6 +142,7 @@ impl RealTreeState {
                     conversation_id: cid(1),
                     task_id: tid(1),
                 }),
+                root_conversation_id: None,
             },
         ];
         let tasks = vec![
@@ -280,6 +282,7 @@ fn compute_wake_respects_completing_and_abort_requested_owned_work_barriers() {
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     }];
 
     let parent_completing = make_task(1, 1, None, false, TaskStatus::Completing, AbortMark::None);
@@ -358,6 +361,7 @@ fn cascade_marks_enforces_nearest_depth_restart_upgrade_and_background_isolation
             id: cid(1),
             parent: None,
             owner: None,
+            root_conversation_id: None,
         },
         ConversationRecord {
             id: cid(2),
@@ -366,6 +370,7 @@ fn cascade_marks_enforces_nearest_depth_restart_upgrade_and_background_isolation
                 conversation_id: cid(1),
                 task_id: tid(1),
             }),
+            root_conversation_id: None,
         },
     ];
 

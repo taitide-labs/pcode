@@ -2,7 +2,7 @@ use pcode_contracts_core::{
     AbortScope, BoxFuture, CancelSignal, CancelToken, ContractError, ConversationId,
     ConversationRecord, DocumentAddress, DocumentScopeKey, EntryDraft, EntryId, EntryPageQuery,
     EntryRecord, ModelUsage, Page, SignalKey, SignalSpec, SignalState, SubmissionId, TaskId,
-    TaskOutcome, TaskRecord, ToolExecutionMode, WakeReason,
+    TaskOutcome, TaskRecord, ToolExecutionMode,
 };
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{
@@ -187,10 +187,6 @@ impl HookContext for StubToolWrapContext {
 impl ToolWrapContext for StubToolWrapContext {
     fn call_id(&self) -> &str {
         &self.call_id
-    }
-
-    fn wake(&self) -> Option<&WakeReason> {
-        None
     }
 
     fn checkpoint(&self) -> Option<&JsonValue> {
@@ -1126,6 +1122,7 @@ fn on_conversation_created_default_is_empty_and_custom_returns_batch() {
         id: ConversationId::new(11).expect("conv id"),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
 
     let default_batch = DefaultHooks

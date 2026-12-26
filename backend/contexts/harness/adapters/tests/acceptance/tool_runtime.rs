@@ -85,6 +85,7 @@ impl ExtensionHooks for RecordingHooks {
                 Ok(BeforeToolDecision::Sleep {
                     until: Some(ctx.now_ms().saturating_add(60_000)),
                     signals: vec![key],
+                    batch: None,
                 })
             }
         })
@@ -96,6 +97,7 @@ impl ExtensionBundle for RecordingExt {
         ExtensionMetadata {
             name: "ext.rec".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

@@ -93,7 +93,7 @@ pub(super) fn select_extensions(
     filter: Option<&SelectionFilter>,
     state: &RegistryState,
 ) -> Vec<RegisteredBundle> {
-    let names: Vec<String> = match filter {
+    let mut names: Vec<String> = match filter {
         None => state.bundle_order.clone(),
         Some(SelectionFilter::Exact(list)) => list.clone(),
         Some(SelectionFilter::Patch { add, remove }) => {
@@ -110,6 +110,14 @@ pub(super) fn select_extensions(
                 .collect()
         }
     };
+    for name in &state.bundle_order {
+        if let Some(entry) = state.bundles.get(name)
+            && entry.bundle.metadata().mandatory
+            && !names.contains(name)
+        {
+            names.push(name.clone());
+        }
+    }
     let mut seen = BTreeSet::new();
     names
         .into_iter()

@@ -252,6 +252,7 @@ impl ExtensionBundle for UnifiedDstExt {
         ExtensionMetadata {
             name: "ext.unified-dst".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -287,6 +288,7 @@ impl ExtensionBundle for UnifiedDstCompactExt {
         ExtensionMetadata {
             name: "ext.unified-dst-compact".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

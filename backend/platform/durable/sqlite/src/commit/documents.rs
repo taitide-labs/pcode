@@ -157,6 +157,22 @@ pub(super) fn apply_doc_change(
         return insert_doc_revision(conn, id_sql, i64::from(target_rev), seq, content);
     }
 
+    if mode == ValidationMode::Validated {
+        if prune_prior_revisions {
+            delete_doc_revisions(conn, id_sql)?;
+        }
+        let next_rev: i64 = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT COALESCE(MAX(rev_idx) + 1, 0) FROM document_revisions WHERE doc_id = ?1",
+                )
+                .map_err(db_err)?;
+            stmt.query_row(params![id_sql], |r| r.get(0))
+                .map_err(db_err)?
+        };
+        return insert_doc_revision(conn, id_sql, next_rev, seq, content);
+    }
+
     let Some(current) = queries::get_document(conn, id, DocumentPoint::Current)? else {
         return Err(StorageRefusal::DocumentNotFound { id }.into());
     };

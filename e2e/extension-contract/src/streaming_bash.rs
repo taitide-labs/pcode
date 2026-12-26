@@ -219,6 +219,7 @@ impl ExtensionBundle for StreamingBashExtension {
         ExtensionMetadata {
             name: "streaming-bash".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

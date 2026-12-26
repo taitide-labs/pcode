@@ -21,6 +21,6 @@ pub use shared::model_types::{
     DeferredHandle, DeferredPollOutcome, ModelCallOptions, ModelCost, ModelInfo,
     ModelProviderError, ModelRef, ModelRequest, ModelResponse, ModelStreamEvent, ModelStreamSink,
     ModelToolDeclaration, ModelUsage, OrderedDescriptors, OrderedTools, PayloadTransformFn,
-    Reporter, ResolvedAgent, ResolvedTool, ToolContextOptions,
+    Reporter, ReporterDurableEventSink, ResolvedAgent, ResolvedTool, ToolContextOptions,
 };
 pub use shared::run_end::{RunEndPort, run_on_run_end_hooks};

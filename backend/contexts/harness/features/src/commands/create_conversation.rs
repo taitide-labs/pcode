@@ -2,7 +2,7 @@ use pcode_durable_engine::{
     CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ROOT_CONVERSATION_ID,
     Session, SessionError, WriteTx,
 };
-use pcode_harness_domain::{DOC_AGENT, HarnessError};
+use pcode_harness_domain::{DOC_AGENT, HarnessError, attenuate_agent_state};
 use pcode_harness_public::{AgentPatch, AgentState};
 use std::sync::Arc;
 
@@ -26,10 +26,12 @@ pub fn create_conversation_in_tx_with_hook(
 ) -> Result<ConversationId, SessionError> {
     let effective_agent = match &ownership {
         ConversationOwnership::Task(owner) => {
-            let mut inherited: AgentState =
+            let ceiling: AgentState =
                 read_candidate_doc_typed(w, owner.conversation_id, DOC_AGENT)?;
+            let mut inherited = ceiling.clone();
             if let Some(patch) = agent_patch {
                 patch.apply_to(&mut inherited);
+                attenuate_agent_state(&ceiling, &mut inherited);
             }
             Some(inherited)
         }
@@ -46,11 +48,16 @@ pub fn create_conversation_in_tx_with_hook(
     let cid = w.create_conversation(ownership)?;
     create_builtin_docs_for_new_conversation(w, cid, effective_agent.as_ref(), true, now_ms)?;
     if let Some(hook) = on_created {
-        let record = ConversationRecord {
-            id: cid,
-            parent: None,
-            owner,
-        };
+        let record = w
+            .collect_candidate_conversations()?
+            .into_iter()
+            .find(|c| c.id == cid)
+            .unwrap_or(ConversationRecord {
+                id: cid,
+                parent: None,
+                root_conversation_id: owner.as_ref().map(|o| o.conversation_id),
+                owner,
+            });
         hook.on_conversation_created_in_tx(w, &record, now_ms)?;
     }
     Ok(cid)

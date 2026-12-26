@@ -111,6 +111,7 @@ impl ExtensionBundle for SingleToolBundle {
         ExtensionMetadata {
             name: self.name.to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -658,6 +659,7 @@ impl ExtensionBundle for TaskBundle {
         ExtensionMetadata {
             name: self.name.to_owned(),
             version: self.version,
+            mandatory: false,
         }
     }
 
@@ -739,6 +741,7 @@ impl ExtensionBundle for ReentrantBundle {
         ExtensionMetadata {
             name: "reentrant".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -954,6 +957,7 @@ impl ExtensionBundle for OrderBundle {
         ExtensionMetadata {
             name: self.name.to_owned(),
             version: self.version,
+            mandatory: false,
         }
     }
 

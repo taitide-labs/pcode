@@ -158,6 +158,7 @@ impl ExtensionBundle for DstExtension {
         ExtensionMetadata {
             name: "dst.ext".to_owned(),
             version: self.version,
+            mandatory: false,
         }
     }
 

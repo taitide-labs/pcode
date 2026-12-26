@@ -68,6 +68,7 @@ fn fallback_nested_result(child_tid: TaskId, outcome: TaskOutcome) -> NestedTool
         structured: false,
         structured_output: None,
         is_error: true,
+        error_text: Some(fallback_msg.clone()),
         details: None,
         diagnostics: vec![ToolDiagnostic::error(
             fallback_msg,
@@ -192,7 +193,7 @@ impl ScopedTaskContext<'_> {
 
         self.runtime
             .commit(CommitOptions::default(), move |w, _cur| {
-                let cp = ToolCheckpoint::Call.to_json()?;
+                let cp = ToolCheckpoint::call_initial().to_json()?;
                 let mut task_input = json!({
                     "nested": true,
                     "callId": nested_call_id,

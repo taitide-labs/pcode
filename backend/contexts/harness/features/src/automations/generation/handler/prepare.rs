@@ -8,7 +8,6 @@ use pcode_harness_domain::{
     ModelMessage, ModelToolDeclaration, PrepareTrigger, PromptDiff, SystemMessage,
     ThresholdCompactionDecision, estimate_message_tokens,
     evaluate_threshold_compaction_with_extra_tokens, plan_system_prompt_diff_from_baseline,
-    replay_sections,
 };
 use pcode_harness_public::{AgentState, CompactionReason, CompactionResult, RunFailureReason};
 use std::collections::BTreeMap;
@@ -46,26 +45,6 @@ fn compaction_failure_message(outcome: &TaskOutcome) -> String {
     }
 }
 
-fn replay_active_tools(messages: &[ModelMessage]) -> Vec<ModelToolDeclaration> {
-    let mut ordered: Vec<ModelToolDeclaration> = Vec::new();
-    for message in messages {
-        let ModelMessage::System(system) = message else {
-            continue;
-        };
-        for removed in &system.tools_removed {
-            ordered.retain(|t| t.name != *removed);
-        }
-        for added in &system.tools_added {
-            if let Some(slot) = ordered.iter_mut().find(|t| t.name == added.name) {
-                *slot = added.clone();
-            } else {
-                ordered.push(added.clone());
-            }
-        }
-    }
-    ordered
-}
-
 fn estimate_prompt_diff_tokens(diff: &PromptDiff) -> usize {
     if diff.is_empty() {
         return 0;
@@ -87,8 +66,8 @@ async fn build_prompt_diff(
     snapshot: &PrepareContextSnapshot,
     hook_ctx: &dyn HookContext,
 ) -> PromptDiff {
-    let prev_sections = replay_sections(&snapshot.derived.messages);
-    let prev_tools = replay_active_tools(&snapshot.derived.messages);
+    let prev_sections: &[(String, String)] = &snapshot.shown_sections;
+    let prev_tools: &[ModelToolDeclaration] = &snapshot.active_tools;
     let shown_sections: BTreeMap<String, String> = prev_sections.iter().cloned().collect();
     let agent_snapshot = resolved.to_agent_snapshot(agent, Some(model_ref.clone()));
 
@@ -123,9 +102,9 @@ async fn build_prompt_diff(
 
     plan_system_prompt_diff_from_baseline(
         snapshot.baseline_system_omits.as_deref(),
-        &prev_sections,
+        prev_sections,
         &next_sections,
-        &prev_tools,
+        prev_tools,
         &next_tools,
     )
 }

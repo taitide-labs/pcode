@@ -37,7 +37,7 @@ pub(super) fn spawn_one_tool_task(
     .map_err(|err| SessionError::InvalidTaskState {
         detail: err.to_string(),
     })?;
-    let cp = ToolCheckpoint::Call.to_json()?;
+    let cp = ToolCheckpoint::call_initial().to_json()?;
     w.create_task(
         TASK_TOOL,
         5,

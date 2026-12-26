@@ -639,7 +639,10 @@ proptest! {
                 .iter()
                 .find(|c| c.entry_id == selection.first_kept)
                 .expect("first_kept must exist in contributions");
-            let first_role = cut_contrib.messages.first().map(ModelMessage::role);
+            let first_role = cut_contrib
+                .slice(&derived.messages)
+                .first()
+                .map(ModelMessage::role);
             prop_assert!(
                 matches!(first_role, Some(MessageRole::User | MessageRole::Assistant)),
                 "compaction cut point must start at user or assistant, got {first_role:?}"

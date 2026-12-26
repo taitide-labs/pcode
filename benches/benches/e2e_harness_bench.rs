@@ -3,6 +3,10 @@
     reason = "benchmark setup fails loudly on invalid fixture"
 )]
 
+#[path = "e2e_harness_bench/providers.rs"]
+mod providers;
+
+use self::providers::StreamingToolsBenchProvider;
 use pcode_backend_core::SimClock;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
@@ -378,6 +382,32 @@ fn e2e_harness_streaming_400_chunks(bencher: divan::Bencher<'_, '_>) {
         });
 }
 
+#[divan::bench(sample_count = 10, sample_size = 1)]
+fn e2e_harness_streaming_1000_chunks_with_tools(bencher: divan::Bencher<'_, '_>) {
+    bencher
+        .with_inputs(|| {
+            let rt = build_runtime();
+            let storage: Arc<dyn Storage> =
+                Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+            let clock = Arc::new(SimClock::new(10_000));
+            let provider: Arc<dyn ModelProvider> = Arc::new(StreamingToolsBenchProvider);
+            let harness = Harness::open(storage, clock, provider, HarnessSettings::default())
+                .expect("open harness");
+            let cid = rt.block_on(harness.root()).expect("ensure root");
+            (rt, harness, cid)
+        })
+        .bench_values(|(rt, harness, cid)| {
+            rt.block_on(async {
+                let _outcome = harness
+                    .submit(cid, input_draft("stream tools prompt"))
+                    .await
+                    .expect("submit stream tools");
+                harness.run_until_idle().await.expect("run stream idle");
+            });
+            (rt, harness)
+        });
+}
+
 fn setup_terminal_tasks_session(terminal_count: usize) -> (Runtime, Session, TaskScheduler) {
     let rt = build_runtime();
     let sqlite = SqliteStorage::open_in_memory().expect("open in-memory sqlite");
@@ -388,6 +418,7 @@ fn setup_terminal_tasks_session(terminal_count: usize) -> (Runtime, Session, Tas
             id: cid,
             parent: None,
             owner: None,
+            root_conversation_id: None,
         },
     });
     for i in 0..terminal_count {

@@ -116,6 +116,7 @@ impl WriteTx<'_> {
             id,
             parent: None,
             owner: None,
+            root_conversation_id: None,
         };
         self.staged_convs.insert(id, record.clone());
         self.actions.push(StagedAction::Direct {
@@ -139,11 +140,18 @@ impl WriteTx<'_> {
                 Some(owner)
             }
         };
+        let root_conversation_id = owner.as_ref().map(|o| {
+            self.staged_convs
+                .get(&o.conversation_id)
+                .or_else(|| self.ws.conversations.get(&o.conversation_id))
+                .map_or(o.conversation_id, ConversationRecord::effective_root_id)
+        });
         let id = self.alloc_conv_id()?;
         let record = ConversationRecord {
             id,
             parent: None,
             owner,
+            root_conversation_id,
         };
         self.staged_convs.insert(id, record.clone());
         self.actions.push(StagedAction::Direct {

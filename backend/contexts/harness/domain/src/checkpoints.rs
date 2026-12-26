@@ -1,6 +1,6 @@
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_core::{EntryId, SessionError, TaskId, WakeReason};
-use pcode_extension::ToolControl;
+use pcode_extension::{HookPhase, ToolControl};
 use pcode_harness_public::CompactionReason;
 use pcode_model::ModelRef;
 use serde::{Deserialize, Serialize};
@@ -130,7 +130,24 @@ impl ToolTaskInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub enum ToolCheckpoint {
-    Call,
+    Call {
+        #[serde(default, rename = "resumeHookIdx")]
+        resume_hook_idx: usize,
+        #[serde(
+            default,
+            rename = "resumeHookExtension",
+            skip_serializing_if = "Option::is_none"
+        )]
+        resume_hook_extension: Option<String>,
+        #[serde(
+            default,
+            rename = "resumeHookPhase",
+            skip_serializing_if = "Option::is_none"
+        )]
+        resume_hook_phase: Option<HookPhase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<JsonObject>,
+    },
     Execute {
         tool: String,
         arguments: JsonObject,
@@ -162,13 +179,23 @@ impl ToolCheckpoint {
     }
 
     #[must_use]
+    pub const fn call_initial() -> Self {
+        Self::Call {
+            resume_hook_idx: 0,
+            resume_hook_extension: None,
+            resume_hook_phase: None,
+            arguments: None,
+        }
+    }
+
+    #[must_use]
     pub const fn is_gate_parked(&self) -> bool {
-        matches!(self, Self::Call)
+        matches!(self, Self::Call { .. })
     }
 
     #[must_use]
     pub const fn is_exempt_from_abandon(&self) -> bool {
-        matches!(self, Self::Call | Self::Parked { .. })
+        matches!(self, Self::Call { .. } | Self::Parked { .. })
     }
 }
 

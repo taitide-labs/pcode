@@ -209,6 +209,7 @@ impl ExtensionBundle for PrefixOrderExt {
         ExtensionMetadata {
             name: "ext.prefix-order".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -368,6 +369,7 @@ impl ExtensionBundle for InitialDeferredExt {
         ExtensionMetadata {
             name: "ext.deferred-initial".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -391,6 +393,7 @@ impl ExtensionBundle for LaterDeferredExt {
         ExtensionMetadata {
             name: "ext.deferred-later".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

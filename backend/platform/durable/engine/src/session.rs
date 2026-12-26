@@ -96,6 +96,7 @@ impl Drop for DeferredTimerGuard {
 fn ensure_deferred_timer_from_shared(
     shared: &Arc<SessionShared>,
     actor_weak: &mpsc::WeakSender<ActorMsg>,
+    notify_if_running: bool,
 ) {
     if !shared.is_open() {
         return;
@@ -125,12 +126,13 @@ fn ensure_deferred_timer_from_shared(
                 .deferred_timer_running
                 .store(false, Ordering::Release);
         }
+    } else if notify_if_running {
+        shared.deferred_timer_notify.notify_one();
     }
-    shared.deferred_timer_notify.notify_one();
 }
 
 fn ensure_deferred_timer(inner: &Arc<SessionInner>) {
-    ensure_deferred_timer_from_shared(&inner.shared, &inner.actor_tx.downgrade());
+    ensure_deferred_timer_from_shared(&inner.shared, &inner.actor_tx.downgrade(), false);
 }
 
 async fn run_deferred_timer(shared: Arc<SessionShared>, actor_weak: mpsc::WeakSender<ActorMsg>) {
@@ -220,6 +222,10 @@ impl Session {
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         self.inner.shared.options.read_only
+    }
+
+    pub fn set_event_sink(&self, sink: Option<Arc<dyn crate::DurableEventSink>>) {
+        self.inner.shared.set_event_sink(sink);
     }
 
     pub async fn commit<R, F>(&self, options: CommitOptions, callback: F) -> Result<R, SessionError>

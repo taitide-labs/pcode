@@ -129,6 +129,7 @@ fn sqlite_stores_unquoted_lowercase_status_and_hits_partial_indexes() {
             id: ROOT_CONVERSATION_ID,
             parent: None,
             owner: None,
+            root_conversation_id: None,
         },
     }]];
 
@@ -296,11 +297,13 @@ fn sqlite_multi_batch_commit_persists_prefix_and_rolls_back_refused_batch() {
         id: ROOT_CONVERSATION_ID,
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     let c2 = ConversationRecord {
         id: ConversationId::new(2).expect("valid conv id"),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     let doc_create = DocumentCreate {
         id: id_doc(10),

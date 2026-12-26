@@ -1,8 +1,47 @@
 use pcode_contracts_core::SelectionFilter;
-use pcode_model::ModelRef;
+use pcode_delta::JsonObject;
+use pcode_model::{CacheRetention, ModelRef, ThinkingBudgets};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+
+/// Finite sampling temperature value preserving [`Eq`] for persisted agent configuration.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(transparent)]
+pub struct SamplingTemperature(f64);
+
+impl SamplingTemperature {
+    /// Constructs a validated finite temperature, normalizing `-0.0` to `0.0`.
+    #[must_use]
+    pub fn try_new(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        Some(Self(normalized))
+    }
+
+    /// Returns the inner finite `f64` temperature value.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for SamplingTemperature {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for SamplingTemperature {}
+
+impl<'de> Deserialize<'de> for SamplingTemperature {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = f64::deserialize(deserializer)?;
+        Self::try_new(raw).ok_or_else(|| serde::de::Error::custom("temperature must be finite"))
+    }
+}
 
 /// Per-model override fields for conversation compaction thresholds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +156,16 @@ pub struct AgentState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budgets: Option<ThinkingBudgets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<SamplingTemperature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<CacheRetention>,
+    #[serde(default, skip_serializing_if = "JsonObject::is_empty")]
+    pub sampling_params: JsonObject,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_tools: Option<SelectionFilter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_tools: Vec<String>,
@@ -205,6 +254,16 @@ pub struct AgentPatch {
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub thinking_level: FieldPatch<String>,
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub thinking_budgets: FieldPatch<ThinkingBudgets>,
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub max_tokens: FieldPatch<usize>,
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub temperature: FieldPatch<SamplingTemperature>,
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub cache_retention: FieldPatch<CacheRetention>,
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub sampling_params: FieldPatch<JsonObject>,
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub model_tools: FieldPatch<SelectionFilter>,
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub compaction: FieldPatch<CompactionSettings>,
@@ -220,6 +279,16 @@ impl AgentPatch {
         self.max_turns.apply_clone(&mut state.max_turns);
         self.cwd.apply_clone(&mut state.cwd);
         self.thinking_level.apply_clone(&mut state.thinking_level);
+        self.thinking_budgets
+            .apply_clone(&mut state.thinking_budgets);
+        self.max_tokens.apply_clone(&mut state.max_tokens);
+        self.temperature.apply_clone(&mut state.temperature);
+        self.cache_retention.apply_clone(&mut state.cache_retention);
+        match &self.sampling_params {
+            FieldPatch::Unchanged => {}
+            FieldPatch::Set(value) => state.sampling_params.clone_from(value),
+            FieldPatch::Clear => state.sampling_params.clear(),
+        }
         self.model_tools.apply_clone(&mut state.model_tools);
         self.compaction.apply_clone(&mut state.compaction);
     }

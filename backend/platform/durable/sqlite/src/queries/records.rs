@@ -5,6 +5,7 @@ use pcode_durable_core::{
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{build_page, limit_plus_one_sql, order_sql, push_cursor_clause, row_opt_str, row_str};
@@ -14,7 +15,61 @@ use crate::schema::{
     decode_task_status, from_sql_u64, to_sql_i64,
 };
 
-fn row_to_conversation(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
+const MAX_ROOT_TRAVERSAL_DEPTH: usize = 256;
+
+fn resolve_root_conversation_id(
+    conn: &Connection,
+    start_id: ConversationId,
+    initial_ancestor: Option<ConversationId>,
+    cache: &mut BTreeMap<ConversationId, Option<ConversationId>>,
+) -> Result<Option<ConversationId>, StorageError> {
+    let Some(mut cur_id) = initial_ancestor else {
+        cache.insert(start_id, None);
+        return Ok(None);
+    };
+    let mut visited = BTreeSet::new();
+    visited.insert(start_id);
+    let mut depth = 0usize;
+    let mut root_id = cur_id;
+
+    while depth < MAX_ROOT_TRAVERSAL_DEPTH && visited.insert(cur_id) {
+        if let Some(cached_root) = cache.get(&cur_id) {
+            root_id = cached_root.unwrap_or(cur_id);
+            break;
+        }
+        let mut stmt = conn
+            .prepare_cached("SELECT parent_conv_id, owner_conv_id FROM conversations WHERE id = ?1")
+            .map_err(db_err)?;
+        let next_raw: Option<(Option<i64>, Option<i64>)> = stmt
+            .query_row(params![to_sql_i64(cur_id.get())?], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(db_err)?;
+        let Some((p_conv, o_conv)) = next_raw else {
+            root_id = cur_id;
+            break;
+        };
+        let Some(ancestor_raw) = p_conv.or(o_conv) else {
+            root_id = cur_id;
+            break;
+        };
+        let ancestor = decode_conv_id(ancestor_raw)?;
+        root_id = cur_id;
+        cur_id = ancestor;
+        depth = depth.saturating_add(1);
+    }
+
+    let resolved = (root_id != start_id).then_some(root_id);
+    cache.insert(start_id, resolved);
+    Ok(resolved)
+}
+
+fn row_to_conversation(
+    conn: &Connection,
+    row: &Row<'_>,
+    root_cache: &mut BTreeMap<ConversationId, Option<ConversationId>>,
+) -> Result<ConversationRecord, StorageError> {
     let id = decode_conv_id(row.get(0).map_err(db_err)?)?;
     let p_conv: Option<i64> = row.get(1).map_err(db_err)?;
     let p_at: Option<i64> = row.get(2).map_err(db_err)?;
@@ -41,7 +96,18 @@ fn row_to_conversation(row: &Row<'_>) -> Result<ConversationRecord, StorageError
             return Err(corrupt_err("partial owner columns in conversations"));
         }
     };
-    Ok(ConversationRecord { id, parent, owner })
+    let initial_ancestor = parent
+        .as_ref()
+        .map(|p| p.conversation_id)
+        .or_else(|| owner.as_ref().map(|o| o.conversation_id));
+    let root_conversation_id =
+        resolve_root_conversation_id(conn, id, initial_ancestor, root_cache)?;
+    Ok(ConversationRecord {
+        id,
+        parent,
+        owner,
+        root_conversation_id,
+    })
 }
 
 pub(crate) fn get_conversation(
@@ -55,8 +121,9 @@ pub(crate) fn get_conversation(
         )
         .map_err(db_err)?;
     let mut rows = stmt.query(params![to_sql_i64(id.get())?]).map_err(db_err)?;
+    let mut root_cache = BTreeMap::new();
     match rows.next().map_err(db_err)? {
-        Some(row) => Ok(Some(row_to_conversation(row)?)),
+        Some(row) => Ok(Some(row_to_conversation(conn, row, &mut root_cache)?)),
         None => Ok(None),
     }
 }
@@ -99,11 +166,12 @@ pub(crate) fn scan_conversations(
          FROM conversations {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
         order_sql(query.order)
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
     let mut items = Vec::with_capacity(limit.min(256));
+    let mut root_cache = BTreeMap::new();
     while let Some(row) = rows.next().map_err(db_err)? {
-        items.push(row_to_conversation(row)?);
+        items.push(row_to_conversation(conn, row, &mut root_cache)?);
     }
     Ok(build_page(items, limit, |c| c.id.get()))
 }
@@ -196,7 +264,7 @@ pub(crate) fn scan_entries(
         clauses.join(" AND "),
         order_sql(query.order)
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
     let mut items = Vec::with_capacity(limit.min(256));
     while let Some(row) = rows.next().map_err(db_err)? {
@@ -345,7 +413,7 @@ pub(crate) fn scan_tasks(
          FROM tasks {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
         order_sql(query.order)
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
     let mut items = Vec::with_capacity(limit.min(256));
     while let Some(row) = rows.next().map_err(db_err)? {
@@ -463,7 +531,7 @@ pub(crate) fn scan_submissions(
          FROM submissions {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
         order_sql(query.order)
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
     let mut items = Vec::with_capacity(limit.min(256));
     while let Some(row) = rows.next().map_err(db_err)? {

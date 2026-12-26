@@ -116,15 +116,15 @@ impl HookContext for DummyToolCtx {
     fn agent_snapshot(&self) -> BoxFuture<'_, Result<AgentSnapshot, ExtensionError>> {
         Box::pin(async { Ok(AgentSnapshot::default()) })
     }
+
+    fn wake(&self) -> Option<&WakeReason> {
+        self.wake.as_ref()
+    }
 }
 
 impl ToolWrapContext for DummyToolCtx {
     fn call_id(&self) -> &str {
         &self.call_id
-    }
-
-    fn wake(&self) -> Option<&WakeReason> {
-        self.wake.as_ref()
     }
 
     fn checkpoint(&self) -> Option<&JsonValue> {

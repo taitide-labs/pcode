@@ -127,6 +127,7 @@ impl ExtensionBundle for SpawnBatchExt {
         ExtensionMetadata {
             name: "ext.spawn-batch-regression".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -514,6 +515,7 @@ impl ExtensionBundle for BlockedYieldContinueExt {
         ExtensionMetadata {
             name: "ext.blocked-yield-continue".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -659,6 +661,7 @@ impl ExtensionBundle for PostToolsResetExt {
         ExtensionMetadata {
             name: "ext.post-tools-reset".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -846,6 +849,7 @@ impl ExtensionBundle for TurnLimitYieldBlockedExt {
         ExtensionMetadata {
             name: "ext.turn-limit-yield-blocked".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -997,6 +1001,7 @@ impl ExtensionBundle for StreamingTruncExt {
         ExtensionMetadata {
             name: "ext.streaming-trunc".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -1124,6 +1129,7 @@ impl ExtensionBundle for StreamingSkipTailExt {
         ExtensionMetadata {
             name: "ext.streaming-skip-tail".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -1414,6 +1420,7 @@ impl ExtensionBundle for ForkInspectExt {
         ExtensionMetadata {
             name: "ext.fork-inspect".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

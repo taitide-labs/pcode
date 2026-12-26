@@ -11,10 +11,10 @@ use crate::{
     AfterToolDecision, AfterToolInput, AfterToolsDecision, AgentPatch, AgentSnapshot,
     BeforeCompactDecision, BeforeCompactInput, BeforeToolDecision, ExtensionCommitBatch,
     ExtensionCommitReceipt, ExtensionError, ExtensionMetadata, ExtensionNamespace,
-    ExtensionSubmitDraft, ExtensionTaskStep, HookTaskRequest, NestedToolOutcome, NestedToolRequest,
-    OutputSkip, OutputWindow, PromptInput, RetainedOutput, RunEnd, RunSummary, ToolDescriptor,
-    ToolDiagnostic, ToolExecutionContext, ToolExecutionOutput, ToolHookCall, ToolSubjectOutcome,
-    ToolWrapper, YieldHookDecision,
+    ExtensionSubmitDraft, ExtensionTaskStep, HookPhase, HookTaskRequest, NestedToolOutcome,
+    NestedToolRequest, OutputSkip, OutputWindow, PromptInput, RetainedOutput, RunEnd, RunSummary,
+    ToolDescriptor, ToolDiagnostic, ToolExecutionContext, ToolExecutionOutput, ToolHookCall,
+    ToolSubjectOutcome, ToolWrapper, YieldHookDecision,
 };
 
 pub trait HookContext: Send + Sync {
@@ -30,6 +30,14 @@ pub trait HookContext: Send + Sync {
 
     fn is_cancelled(&self) -> bool {
         self.cancel_token().is_cancelled()
+    }
+
+    fn wake(&self) -> Option<&WakeReason> {
+        None
+    }
+
+    fn is_root_conversation(&self) -> bool {
+        true
     }
 
     fn read_signal<'a>(
@@ -95,8 +103,6 @@ pub trait RunEndContext: Send + Sync {
 /// [`ToolExecutionContext`] to leaf [`ToolHandler`] implementations.
 pub trait ToolWrapContext: HookContext {
     fn call_id(&self) -> &str;
-
-    fn wake(&self) -> Option<&WakeReason>;
 
     fn checkpoint(&self) -> Option<&JsonValue>;
 
@@ -236,6 +242,19 @@ pub trait ToolWrapContext: HookContext {
         })
     }
 
+    fn abort_owned_task(
+        &self,
+        _task_id: TaskId,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
+        drop(reason);
+        Box::pin(async {
+            Err(ExtensionError::unsupported(
+                "abort_owned_task is not supported in this context",
+            ))
+        })
+    }
+
     fn execute_tool(
         &self,
         req: NestedToolRequest,
@@ -366,6 +385,11 @@ pub trait PromptSectionHandler: Send + Sync {
 }
 
 pub trait ExtensionHooks: Send + Sync {
+    /// Execution phase governing ordering and argument-freeze boundaries for [`Self::before_tool`].
+    fn hook_phase(&self) -> HookPhase {
+        HookPhase::Transform
+    }
+
     /// Synchronously produces an atomic initialization batch when a new conversation is created.
     fn on_conversation_created(
         &self,

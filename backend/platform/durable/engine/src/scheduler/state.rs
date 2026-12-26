@@ -8,10 +8,11 @@ use pcode_durable_core::{
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::events::{DurableEvent, emit_durable_event};
 use crate::{CommitPublication, Session, TaskRegistry};
 
 use super::SchedulerOptions;
-use super::reconcile::{ResolvedHandler, resolve_handler_for_task};
+use super::reconcile::{HandlerCheck, check_handler_for_task};
 use super::wake::WakeNotifier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub(super) struct SchedulerState {
     pub(super) abandon_candidates: BTreeSet<TaskId>,
     pub(super) graph: Option<ActiveTaskGraph>,
     pub(super) last_fatal_error: Option<SessionError>,
+    failed_migrations: BTreeMap<TaskId, (u32, u64)>,
+    outdated_reported: BTreeMap<TaskId, (u32, u64)>,
 }
 
 pub(super) struct SchedulerInner {
@@ -77,6 +80,8 @@ impl SchedulerInner {
                 abandon_candidates: BTreeSet::new(),
                 graph: None,
                 last_fatal_error: None,
+                failed_migrations: BTreeMap::new(),
+                outdated_reported: BTreeMap::new(),
             }),
             driver_wake: Arc::new(Notify::new()),
             in_flight_notify: Arc::new(Notify::new()),
@@ -190,25 +195,79 @@ impl SchedulerInner {
             .and_then(|guard| guard.last_fatal_error.clone())
     }
 
+    pub(super) fn emit_event(&self, event: DurableEvent) {
+        emit_durable_event(self.options.event_sink.as_ref(), event);
+    }
+
+    pub(super) fn is_migration_failed(
+        &self,
+        task_id: TaskId,
+        task_version: u32,
+        def_gen: u64,
+    ) -> bool {
+        self.state.lock().is_ok_and(|guard| {
+            guard.failed_migrations.get(&task_id) == Some(&(task_version, def_gen))
+        })
+    }
+
+    pub(super) fn record_migration_failure(
+        &self,
+        task_id: TaskId,
+        task_version: u32,
+        def_gen: u64,
+    ) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let entry = (task_version, def_gen);
+        if guard.failed_migrations.get(&task_id) == Some(&entry) {
+            return false;
+        }
+        guard.failed_migrations.insert(task_id, entry);
+        true
+    }
+
+    pub(super) fn record_task_outdated(
+        &self,
+        task_id: TaskId,
+        task_version: u32,
+        def_gen: u64,
+    ) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let entry = (task_version, def_gen);
+        if guard.outdated_reported.get(&task_id) == Some(&entry) {
+            return false;
+        }
+        guard.outdated_reported.insert(task_id, entry);
+        true
+    }
+
     pub(super) fn apply_publication_to_graph(&self, publication: &CommitPublication) {
         let abort_marked = {
             let Ok(mut guard) = self.state.lock() else {
-                return;
-            };
-            let Some(graph) = guard.graph.as_mut() else {
                 return;
             };
             let mut marked = Vec::new();
             for write in &publication.writes {
                 match write {
                     StorageWrite::Conversation { value } => {
-                        graph.upsert_conversation(value.clone());
+                        if let Some(graph) = guard.graph.as_mut() {
+                            graph.upsert_conversation(value.clone());
+                        }
                     }
                     StorageWrite::Task { value } => {
-                        if value.abort_requested {
-                            marked.push(value.id);
+                        if value.status() == TaskStatus::Terminal {
+                            let _removed = guard.failed_migrations.remove(&value.id);
+                            let _removed_out = guard.outdated_reported.remove(&value.id);
                         }
-                        graph.upsert_task(value.clone());
+                        if let Some(graph) = guard.graph.as_mut() {
+                            if value.abort_requested {
+                                marked.push(value.id);
+                            }
+                            graph.upsert_task(value.clone());
+                        }
                     }
                     StorageWrite::Entry { .. }
                     | StorageWrite::Submission { .. }
@@ -271,11 +330,20 @@ impl SchedulerInner {
             if matches!(task.status(), TaskStatus::Completing | TaskStatus::Terminal) {
                 continue;
             }
-            if matches!(
-                resolve_handler_for_task(&self.registry, &task),
-                ResolvedHandler::Blocked(_)
-            ) {
-                blocked.insert(task.id);
+            match check_handler_for_task(&self.registry, &task) {
+                HandlerCheck::Ready { .. } => {}
+                HandlerCheck::Blocked { .. } => {
+                    blocked.insert(task.id);
+                }
+                HandlerCheck::NeedsMigration {
+                    def_gen,
+                    from_version,
+                    ..
+                } => {
+                    if self.is_migration_failed(task.id, from_version, def_gen) {
+                        blocked.insert(task.id);
+                    }
+                }
             }
         }
         blocked

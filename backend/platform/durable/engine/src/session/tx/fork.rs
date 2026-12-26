@@ -117,6 +117,11 @@ impl WriteTx<'_> {
             None => DocumentPoint::Current,
         };
 
+        let root_id = self
+            .staged_convs
+            .get(&parent_id)
+            .or_else(|| self.ws.conversations.get(&parent_id))
+            .map_or(parent_id, ConversationRecord::effective_root_id);
         let child_id = self.alloc_conv_id()?;
         let record = ConversationRecord {
             id: child_id,
@@ -125,6 +130,7 @@ impl WriteTx<'_> {
                 at: at_entry_id,
             }),
             owner,
+            root_conversation_id: Some(root_id),
         };
         self.staged_convs.insert(child_id, record.clone());
         self.actions.push(StagedAction::Direct {

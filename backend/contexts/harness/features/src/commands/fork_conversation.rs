@@ -2,7 +2,7 @@ use pcode_durable_engine::{
     CommitOptions, ConversationId, ConversationOwnership, ConversationParent, ConversationRecord,
     EntryId, Session, SessionError, WriteTx,
 };
-use pcode_harness_domain::{DOC_AGENT, HarnessError, agent_doc_spec};
+use pcode_harness_domain::{DOC_AGENT, HarnessError, agent_doc_spec, attenuate_agent_state};
 use pcode_harness_public::{AgentPatch, AgentState};
 use std::sync::Arc;
 
@@ -33,7 +33,9 @@ pub fn fork_conversation_in_tx_with_hook(
         create_builtin_docs_for_new_conversation(w, child_id, None, false, now_ms)?;
         if let Some(patch) = agent_patch {
             mutate_doc_in_tx::<AgentState, _, _>(w, child_id, &agent_doc_spec(), |state| {
+                let ceiling = state.clone();
                 patch.apply_to(state);
+                attenuate_agent_state(&ceiling, state);
                 Ok(())
             })?;
         }
@@ -52,14 +54,19 @@ pub fn fork_conversation_in_tx_with_hook(
         )?;
     }
     if let Some(hook) = on_created {
-        let record = ConversationRecord {
-            id: child_id,
-            parent: Some(ConversationParent {
-                conversation_id: parent_id,
-                at: at_entry_id,
-            }),
-            owner,
-        };
+        let record = w
+            .collect_candidate_conversations()?
+            .into_iter()
+            .find(|c| c.id == child_id)
+            .unwrap_or(ConversationRecord {
+                id: child_id,
+                parent: Some(ConversationParent {
+                    conversation_id: parent_id,
+                    at: at_entry_id,
+                }),
+                owner,
+                root_conversation_id: Some(parent_id),
+            });
         hook.on_conversation_created_in_tx(w, &record, now_ms)?;
     }
     Ok(child_id)

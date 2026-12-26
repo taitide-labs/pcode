@@ -107,7 +107,7 @@ impl ToolResultPayload {
     }
 }
 
-pub(super) fn update_slot_status_in_tx(
+pub fn update_slot_status_in_tx(
     w: &mut WriteTx<'_>,
     cid: ConversationId,
     task_id: TaskId,
@@ -188,11 +188,16 @@ async fn run_after_tool_hooks(
     if payload.skip_after_tool {
         return;
     }
+    let is_root =
+        crate::shared::doc_ops::is_root_conversation(&handler.session, runtime.conversation_id())
+            .await
+            .unwrap_or(true);
     let hook_ctx = handler.extensions.tool_context(
         runtime,
         ToolContextOptions {
             call_id: payload.call_id.clone(),
             parent: payload.parent.clone(),
+            is_root_conversation: Some(is_root),
             ..ToolContextOptions::default()
         },
     );
@@ -294,11 +299,19 @@ async fn commit_nested_result(
     let subject = compute_nested_subject(handler, task, tool, &mut payload);
     let usage = payload.usage;
     let tool_name = payload.tool_name.clone();
+    let is_error = payload.settlement.is_error();
+    let err_summary = payload
+        .output
+        .iter()
+        .filter_map(ToolResultContentBlock::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
     let nested_res = NestedToolExecutionResult {
         task_id: tid,
         structured: has_schema,
         structured_output: payload.structured_output,
-        is_error: payload.settlement.is_error(),
+        is_error,
+        error_text: is_error.then(|| err_summary.clone()),
         details: payload.details,
         diagnostics: payload.diagnostics,
         usage,
@@ -309,12 +322,6 @@ async fn commit_nested_result(
     let parent_tid = nested.parent.task_id;
     let nested_key = nested.nested_key.clone();
     let settlement = payload.settlement;
-    let err_summary = payload
-        .output
-        .iter()
-        .filter_map(ToolResultContentBlock::as_text)
-        .collect::<Vec<_>>()
-        .join("\n");
 
     runtime
         .commit(CommitOptions::default(), move |w, _cur| {
@@ -401,11 +408,13 @@ pub(super) async fn commit_tool_result(
         );
     }
 
-    if let Some(nested) = input.nested() {
-        return commit_nested_result(handler, task, nested, tool, payload, runtime).await;
-    }
-
-    commit_model_tool_result(task, payload, runtime).await
+    let result = if let Some(nested) = input.nested() {
+        commit_nested_result(handler, task, nested, tool, payload, runtime).await
+    } else {
+        commit_model_tool_result(task, payload, runtime).await
+    };
+    handler.unpin_tool(task.id);
+    result
 }
 
 async fn commit_model_tool_result(

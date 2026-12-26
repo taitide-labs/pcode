@@ -316,6 +316,7 @@ fn schema_version_fail_closed_strict_check_and_sqlite_options() {
                 id: ROOT_CONVERSATION_ID,
                 parent: None,
                 owner: None,
+                root_conversation_id: None,
             },
         }],
     );
@@ -384,6 +385,7 @@ fn wal_checkpoint_passive_observes_long_reader_busy_and_converges_after_release(
                 id: ROOT_CONVERSATION_ID,
                 parent: None,
                 owner: None,
+                root_conversation_id: None,
             },
         }],
     );
@@ -416,6 +418,7 @@ fn wal_checkpoint_passive_observes_long_reader_busy_and_converges_after_release(
                     id: id_conv(raw_id),
                     parent: None,
                     owner: None,
+                    root_conversation_id: None,
                 },
             }],
         );
@@ -480,6 +483,7 @@ fn docs_dual_unique_at_seq_edits_null_and_submission_request_id_unique() {
                     id: ROOT_CONVERSATION_ID,
                     parent: None,
                     owner: None,
+                    root_conversation_id: None,
                 },
             },
             StorageWrite::Conversation {
@@ -487,6 +491,7 @@ fn docs_dual_unique_at_seq_edits_null_and_submission_request_id_unique() {
                     id: conv2,
                     parent: None,
                     owner: None,
+                    root_conversation_id: None,
                 },
             },
         ],
@@ -957,6 +962,7 @@ fn explain_query_plan_zero_scan_for_docs_sleep_owner_and_tasks() {
             id: ROOT_CONVERSATION_ID,
             parent: None,
             owner: None,
+            root_conversation_id: None,
         },
     }];
     for i in 2..=30_u64 {
@@ -972,6 +978,7 @@ fn explain_query_plan_zero_scan_for_docs_sleep_owner_and_tasks() {
                 } else {
                     None
                 },
+                root_conversation_id: None,
             },
         });
     }
@@ -1159,6 +1166,7 @@ fn assert_wp1_on_conflict_preserves_immutable_columns(storage: &dyn Storage, db_
                     id: ROOT_CONVERSATION_ID,
                     parent: None,
                     owner: None,
+                    root_conversation_id: None,
                 },
             },
             StorageWrite::Conversation {
@@ -1166,6 +1174,7 @@ fn assert_wp1_on_conflict_preserves_immutable_columns(storage: &dyn Storage, db_
                     id: conv2,
                     parent: None,
                     owner: None,
+                    root_conversation_id: None,
                 },
             },
             StorageWrite::Task { value: orig_task },
@@ -1388,6 +1397,7 @@ fn assert_wp3_commit_validated_skips_prechecks(storage: &dyn Storage) {
             at: id_entry(1),
         }),
         owner: None,
+        root_conversation_id: None,
     };
     let strict_conv_res = storage
         .commit(
@@ -1608,5 +1618,89 @@ fn hot_write_on_conflict_preserves_immutable_columns_and_skips_redundant_reads()
     drop(storage);
 
     assert_wp3_doc_change_fast_path(&db_path);
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn validated_doc_change_without_rev_idx_uses_pk_max_lookup_and_skips_replay() {
+    let db_path = temp_db_path("validated-max-rev-plan");
+    cleanup_db(&db_path);
+
+    let storage = SqliteStorage::open_file_with_options(
+        &db_path,
+        SqliteOptions {
+            synchronous: SqliteSynchronous::Normal,
+            managed_checkpoint: true,
+        },
+    )
+    .expect("open sqlite with managed checkpoint");
+    let _seq = commit_seq(
+        &storage,
+        &[
+            StorageWrite::Conversation {
+                value: ConversationRecord {
+                    id: ROOT_CONVERSATION_ID,
+                    parent: None,
+                    owner: None,
+                    root_conversation_id: None,
+                },
+            },
+            StorageWrite::DocumentCreate {
+                record: DocumentCreate {
+                    id: id_doc(42),
+                    kind: "app.stream".to_owned(),
+                    key: None,
+                    scope: DocumentScope::Conversation {
+                        conversation_id: ROOT_CONVERSATION_ID,
+                        policy: ConversationDocPolicy::Latest {
+                            fork: LatestForkPolicy::Initial,
+                        },
+                    },
+                },
+                content: DocumentContent::Base {
+                    version: 1,
+                    value: json_obj(&json!({ "text": "init" })),
+                },
+            },
+        ],
+    );
+    drop(storage);
+
+    let conn = Connection::open(&db_path).expect("open raw connection");
+    assert_indexed_zero_scan(
+        &conn,
+        "document_revisions MAX(rev_idx) lookup",
+        "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(rev_idx) + 1, 0) FROM document_revisions WHERE doc_id = 42",
+        "PRIMARY KEY",
+    );
+    conn.execute(
+        "UPDATE document_revisions SET content_json = '{corrupt' WHERE doc_id = 42 AND rev_idx = 0",
+        [],
+    )
+    .expect("corrupt rev 0");
+    drop(conn);
+
+    let reopened = SqliteStorage::open_file(&db_path).expect("reopen sqlite");
+    let path = NonEmptyPath::single(Segment::key("text").expect("seg"));
+    let res = reopened
+        .commit_validated(
+            &[&[StorageWrite::DocumentChange {
+                id: id_doc(42),
+                content: DocumentContent::Delta {
+                    version: 1,
+                    ops: vec![Op::Set {
+                        path,
+                        value: json!("updated"),
+                    }],
+                },
+                rev_idx: None,
+                prune_prior_revisions: false,
+            }]],
+            &mut |_, _| {},
+        )
+        .expect("commit_validated with rev_idx=None skips full delta replay");
+    assert_eq!(res, CommitOutcome::Stored { stored: 1 });
+    drop(reopened);
+
     cleanup_db(&db_path);
 }

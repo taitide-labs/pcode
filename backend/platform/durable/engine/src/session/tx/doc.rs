@@ -3,7 +3,7 @@ use pcode_delta::{
     diff_revisions, op_at,
 };
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     DocumentAddress, DocumentContent, DocumentCreate, DocumentId, DocumentScope, DocumentScopeKey,
@@ -19,7 +19,8 @@ const MAX_DELTA_OPS: usize = 4_096;
 #[derive(Debug)]
 pub struct DocChange<'a> {
     base: &'a JsonObject,
-    draft: JsonValue,
+    draft: Option<JsonValue>,
+    read_cache: OnceLock<JsonValue>,
     fast_ops: PendingOps,
     dirty_direct: bool,
 }
@@ -28,36 +29,74 @@ impl<'a> DocChange<'a> {
     fn new(base: &'a JsonObject) -> Self {
         Self {
             base,
-            draft: JsonValue::Object(base.clone()),
+            draft: None,
+            read_cache: OnceLock::new(),
             fast_ops: PendingOps::new(),
             dirty_direct: false,
         }
     }
 
+    fn ensure_draft_mut(&mut self) -> &mut JsonValue {
+        let base = self.base;
+        let read_cache = &mut self.read_cache;
+        self.draft.get_or_insert_with(|| {
+            read_cache
+                .take()
+                .unwrap_or_else(|| JsonValue::Object(base.clone()))
+        })
+    }
+
     #[must_use]
-    pub const fn state(&self) -> &JsonValue {
-        &self.draft
+    pub fn state(&self) -> &JsonValue {
+        self.draft.as_ref().unwrap_or_else(|| {
+            self.read_cache
+                .get_or_init(|| JsonValue::Object(self.base.clone()))
+        })
     }
 
     #[must_use]
     pub fn state_mut(&mut self) -> &mut JsonValue {
         self.dirty_direct = true;
-        &mut self.draft
+        self.ensure_draft_mut()
     }
 
     pub fn append_text(&mut self, path: &NonEmptyPath, chunk: &str) -> Result<(), DeltaError> {
         if chunk.is_empty() {
             return Ok(());
         }
-        apply_append_in_place(&mut self.draft, path, chunk)?;
+        let draft = self.ensure_draft_mut();
+        apply_append_in_place(draft, path, chunk)?;
         if !self.dirty_direct {
             self.fast_ops.push_append_text(path, chunk);
         }
         Ok(())
     }
 
-    fn finish(mut self, kind: &str) -> Result<(JsonObject, Vec<Op>), SessionError> {
-        let JsonValue::Object(next_obj) = self.draft else {
+    pub fn apply_ops(&mut self, ops: &[Op]) -> Result<(), DeltaError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let base = self
+            .draft
+            .take()
+            .or_else(|| self.read_cache.take())
+            .unwrap_or_else(|| JsonValue::Object(self.base.clone()));
+        let next = pcode_delta::apply(Some(base), ops)?;
+        if !next.is_object() {
+            return Err(DeltaError::TypeMismatch { expected: "object" });
+        }
+        self.draft = Some(next);
+        if !self.dirty_direct {
+            self.fast_ops.push(ops);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, kind: &str) -> Result<Option<(JsonObject, Vec<Op>)>, SessionError> {
+        let Some(draft) = self.draft.take() else {
+            return Ok(None);
+        };
+        let JsonValue::Object(next_obj) = draft else {
             return Err(SessionError::DocumentMismatch {
                 kind: kind.to_owned(),
             });
@@ -70,7 +109,7 @@ impl<'a> DocChange<'a> {
                 PendingTake::Replace => vec![Op::ReplaceRoot(JsonValue::Object(next_obj.clone()))],
             }
         };
-        Ok((next_obj, ops))
+        Ok(Some((next_obj, ops)))
     }
 }
 
@@ -391,12 +430,20 @@ impl WriteTx<'_> {
 
         let mut draft = DocChange::new(doc.value.as_ref());
         edit(&mut draft)?;
-        let (next_obj, ops) = draft.finish(&spec.kind)?;
-        if ops.is_empty() && doc.version == spec.version {
-            return Ok(());
-        }
-
-        let next_arc = Arc::new(next_obj);
+        let (next_arc, ops) = match draft.finish(&spec.kind)? {
+            None => {
+                if doc.version == spec.version {
+                    return Ok(());
+                }
+                (Arc::clone(&doc.value), Vec::new())
+            }
+            Some((next_obj, ops)) => {
+                if ops.is_empty() && doc.version == spec.version {
+                    return Ok(());
+                }
+                (Arc::new(next_obj), ops)
+            }
+        };
 
         let mut updated_cache = doc.clone();
         updated_cache.version = spec.version;

@@ -29,6 +29,7 @@ pub const ENTRY_COMPACTION: &str = "sys.compaction";
 pub const ENTRY_RESET: &str = "sys.reset";
 
 pub const SIGNAL_SUBMISSION_SETTLED: &str = "sys.submission-settled";
+pub const SIGNAL_NAMESPACE_READY: &str = pcode_extension::NAMESPACE_READY_SIGNAL;
 
 fn typed_initial<T: Serialize>(value: &T) -> JsonObject {
     match serde_json::to_value(value) {
@@ -119,6 +120,17 @@ pub fn submission_settled_signal_spec() -> SignalSpec {
         SIGNAL_SUBMISSION_SETTLED,
         1,
         Arc::new(|v| v.is_object() && v.get("submissionId").is_some()),
+        None,
+    )
+    .unwrap_or_else(|_| unreachable!("static built-in signal spec name and version are valid"))
+}
+
+#[must_use]
+pub fn namespace_ready_signal_spec() -> SignalSpec {
+    SignalSpec::new(
+        SIGNAL_NAMESPACE_READY,
+        1,
+        Arc::new(|v| v.is_object() && v.get("namespace").is_some()),
         None,
     )
     .unwrap_or_else(|_| unreachable!("static built-in signal spec name and version are valid"))

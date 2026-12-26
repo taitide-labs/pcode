@@ -1,5 +1,6 @@
 use pcode_contracts_core::{BoxFuture, ConversationId, TaskId, WakeReason};
 use pcode_delta::{JsonObject, JsonValue};
+use pcode_durable_engine::{DurableEvent, DurableEventSink};
 use pcode_extension::{
     AgentSnapshot, ExtensionError, ExtensionHooks, ExtensionNamespace, HarnessReport,
     ParentCallRef, PromptSectionHandler, ReportKind, ToolDescriptor, ToolExecutionOutput,
@@ -124,6 +125,60 @@ impl fmt::Debug for Reporter {
         f.debug_struct("Reporter")
             .field("has_sink", &self.sink.is_some())
             .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReporterDurableEventSink(Reporter);
+
+impl ReporterDurableEventSink {
+    #[must_use]
+    pub const fn new(reporter: Reporter) -> Self {
+        Self(reporter)
+    }
+}
+
+impl DurableEventSink for ReporterDurableEventSink {
+    fn emit(&self, event: DurableEvent) {
+        match event {
+            DurableEvent::MigrationFailed {
+                task_id,
+                task_kind,
+                from_version,
+                to_version,
+                detail,
+            } => self.0.emit(HarnessReport {
+                kind: ReportKind::MigrationFailed,
+                message: format!(
+                    "task `{task_kind}` migration v{from_version}->v{to_version} failed: {detail}"
+                ),
+                conversation_id: None,
+                task_id: Some(task_id),
+                extension: None,
+            }),
+            DurableEvent::TaskOutdated {
+                task_id,
+                task_kind,
+                task_version,
+                handler_version,
+            } => self.0.emit(HarnessReport {
+                kind: ReportKind::TaskOutdated,
+                message: format!(
+                    "task `{task_kind}` version {task_version} is newer than handler version {handler_version}"
+                ),
+                conversation_id: None,
+                task_id: Some(task_id),
+                extension: None,
+            }),
+            DurableEvent::StorageFailed { operation, detail } => self.0.emit(HarnessReport {
+                kind: ReportKind::StorageFailed,
+                message: format!("storage operation `{operation}` failed: {detail}"),
+                conversation_id: None,
+                task_id: None,
+                extension: None,
+            }),
+            _ => {}
+        }
     }
 }
 
@@ -383,6 +438,7 @@ pub struct ResolvedAgent {
     pub namespaces: BTreeMap<String, ExtensionNamespace>,
     pub sections: Vec<Arc<dyn PromptSectionHandler>>,
     pub hooks: Vec<Arc<dyn ExtensionHooks>>,
+    pub hook_extensions: Vec<String>,
 }
 
 impl ResolvedAgent {
@@ -425,6 +481,7 @@ impl fmt::Debug for ResolvedAgent {
             .field("namespace_count", &self.namespaces.len())
             .field("section_count", &self.sections.len())
             .field("hook_count", &self.hooks.len())
+            .field("hook_extensions", &self.hook_extensions)
             .finish()
     }
 }
@@ -439,4 +496,5 @@ pub struct ToolContextOptions {
     pub parent: Option<ParentCallRef>,
     pub output_limits: Option<ToolOutputLimits>,
     pub progress: Option<bool>,
+    pub is_root_conversation: Option<bool>,
 }

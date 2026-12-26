@@ -202,6 +202,7 @@ impl GraphModelState {
                 id: cid(1),
                 parent: None,
                 owner: None,
+                root_conversation_id: None,
             },
             ConversationRecord {
                 id: cid(2),
@@ -210,6 +211,7 @@ impl GraphModelState {
                     conversation_id: cid(1),
                     task_id: tid(1),
                 }),
+                root_conversation_id: None,
             },
         ];
         let tasks = vec![

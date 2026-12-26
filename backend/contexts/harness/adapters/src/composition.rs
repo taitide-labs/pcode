@@ -4,16 +4,18 @@ use crate::upstreams::model::{IntoModelRouter, ModelPortAdapter, ModelRouter};
 use pcode_backend_core::Clock;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
-    OnWakeFn, SchedulerOptions, Session, SessionError, Storage, TaskFaultedFn, TaskOutcome,
-    TaskRecord, TaskRegistry, TaskScheduler, TaskStatus,
+    OnWakeFn, SchedulerOptions, Session, SessionError, Storage, TaskEnvelopeState, TaskFaultedFn,
+    TaskOutcome, TaskRecord, TaskRegistry, TaskScheduler, TaskStatus,
 };
-use pcode_extension::{ExtensionBundle, HarnessReport};
-use pcode_harness_domain::{BuiltinTaskKind, HarnessError, ToolCheckpoint};
+use pcode_extension::{ExtensionBundle, HarnessReport, NAMESPACE_READY_SIGNAL};
+use pcode_harness_domain::{
+    BuiltinTaskKind, HarnessError, ToolCheckpoint, namespace_ready_signal_spec,
+};
 use pcode_harness_features::{
     CompactionExtensionPort, CompactionModelPort, CompactionTaskHandler, ContextCache,
-    GenerationExtensionPort, GenerationModelPort, GenerationTaskHandler, Reporter, ResolveHooksFn,
-    RunEndPort, ToolExtensionPort, ToolTaskHandler, is_tool_abandon_exempt,
-    make_scheduler_terminal_cleanup, scheduler_limits_restarts,
+    GenerationExtensionPort, GenerationModelPort, GenerationTaskHandler, Reporter,
+    ReporterDurableEventSink, ResolveHooksFn, RunEndPort, ToolExtensionPort, ToolTaskHandler,
+    is_tool_abandon_exempt, make_scheduler_terminal_cleanup, scheduler_limits_restarts,
 };
 use pcode_harness_public::HarnessSettings;
 use std::sync::Arc;
@@ -181,6 +183,7 @@ impl Harness {
         let on_task_faulted = build_task_faulted_callback(reporter.clone(), run_end.clone());
 
         let default_sched_opts = SchedulerOptions::default();
+        let event_sink = Arc::new(ReporterDurableEventSink::new(reporter.clone()));
         let scheduler = TaskScheduler::new(
             session.clone(),
             task_registry,
@@ -193,6 +196,8 @@ impl Harness {
                 on_task_faulted: Some(on_task_faulted),
                 on_fatal_error: default_sched_opts.on_fatal_error,
                 max_concurrency: default_sched_opts.max_concurrency,
+                event_sink: Some(event_sink),
+                fail_closed_on_migration_error: true,
             },
         );
         extensions.attach_scheduler(scheduler.clone());
@@ -227,21 +232,66 @@ impl Harness {
         if *last_gen >= current_gen {
             return Ok(0);
         }
-        let has_sleeping = self
+        let sleeping_tasks: Vec<TaskRecord> = self
             .session
             .scan_active_tasks()
             .await?
-            .iter()
-            .any(|t| t.status() == TaskStatus::Sleeping && !t.abort_requested);
-        let woken = if has_sleeping {
+            .into_iter()
+            .filter(|t| t.status() == TaskStatus::Sleeping && !t.abort_requested)
+            .collect();
+        let mut signalled = 0usize;
+        let ns_spec = namespace_ready_signal_spec();
+        for task in &sleeping_tasks {
+            if let TaskEnvelopeState::Sleeping { ref signals, .. } = task.envelope {
+                for sig in signals {
+                    if sig.signal() == NAMESPACE_READY_SIGNAL
+                        && !self.extensions.is_namespace_pending(sig.key())
+                    {
+                        let _delivered = self
+                            .scheduler
+                            .deliver_signal(
+                                task.id,
+                                &ns_spec,
+                                sig.key(),
+                                serde_json::json!({ "namespace": sig.key() }),
+                            )
+                            .await?;
+                        signalled = signalled.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let has_other_sleeping = sleeping_tasks.iter().any(|task| {
+            if let TaskEnvelopeState::Sleeping { ref signals, .. } = task.envelope {
+                !signals.iter().any(|sig| {
+                    sig.signal() == NAMESPACE_READY_SIGNAL
+                        && self.extensions.is_namespace_pending(sig.key())
+                })
+            } else {
+                false
+            }
+        });
+        let ext_for_filter = self.extensions.clone();
+        let woken = if has_other_sleeping {
             self.scheduler
-                .wake_sleeping_tasks(is_tool_parked_at_gate)
+                .wake_sleeping_tasks(move |task, cp| {
+                    if !is_tool_parked_at_gate(task, cp) {
+                        return false;
+                    }
+                    if let TaskEnvelopeState::Sleeping { ref signals, .. } = task.envelope {
+                        return !signals.iter().any(|sig| {
+                            sig.signal() == NAMESPACE_READY_SIGNAL
+                                && ext_for_filter.is_namespace_pending(sig.key())
+                        });
+                    }
+                    true
+                })
                 .await?
         } else {
             0
         };
         *last_gen = current_gen;
-        Ok(woken)
+        Ok(signalled.saturating_add(woken))
     }
 
     #[must_use]

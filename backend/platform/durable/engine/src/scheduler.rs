@@ -13,7 +13,7 @@ use pcode_durable_core::{
     StorageWrite, TaskEnvelopeState, TaskId, TaskOutcome, TaskRecord, TaskStatus, Wake,
 };
 
-use crate::{CommitOptions, Session, TaskRegistry, WatchEnd, WriteTx};
+use crate::{CommitOptions, DurableEventSink, Session, TaskRegistry, WatchEnd, WriteTx};
 
 pub(crate) use self::reconcile::drain_completing_ancestors_with_graph;
 use self::state::{SchedulerInner, SchedulerLifecycle, StepGuard};
@@ -44,6 +44,8 @@ pub struct SchedulerOptions {
     pub is_abandon_exempt: Option<AbandonExemptFn>,
     pub on_task_faulted: Option<TaskFaultedFn>,
     pub on_fatal_error: Option<FatalErrorFn>,
+    pub event_sink: Option<Arc<dyn DurableEventSink>>,
+    pub fail_closed_on_migration_error: bool,
     pub max_concurrency: usize,
 }
 
@@ -57,6 +59,8 @@ impl Default for SchedulerOptions {
             is_abandon_exempt: None,
             on_task_faulted: None,
             on_fatal_error: None,
+            event_sink: None,
+            fail_closed_on_migration_error: false,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
         }
     }
@@ -72,6 +76,10 @@ impl std::fmt::Debug for SchedulerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SchedulerOptions")
             .field("restart_limit", &self.restart_limit)
+            .field(
+                "fail_closed_on_migration_error",
+                &self.fail_closed_on_migration_error,
+            )
             .field("max_concurrency", &self.max_concurrency)
             .finish_non_exhaustive()
     }
@@ -102,6 +110,9 @@ impl std::fmt::Debug for TaskScheduler {
 impl TaskScheduler {
     #[must_use]
     pub fn new(session: Session, registry: TaskRegistry, options: SchedulerOptions) -> Self {
+        if let Some(ref sink) = options.event_sink {
+            session.set_event_sink(Some(Arc::clone(sink)));
+        }
         Self {
             inner: Arc::new(SchedulerInner::new(session, registry, options)),
         }

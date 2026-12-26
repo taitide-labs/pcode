@@ -72,6 +72,7 @@ fn assert_prefix_atomic_multi_batch_and_id_immutability(storage: &dyn Storage) {
         id: ROOT_CONVERSATION_ID,
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     let c2 = ConversationRecord {
         id: id_conv(2),
@@ -80,6 +81,7 @@ fn assert_prefix_atomic_multi_batch_and_id_immutability(storage: &dyn Storage) {
             conversation_id: ROOT_CONVERSATION_ID,
             task_id: id_task(10),
         }),
+        root_conversation_id: None,
     };
     let mut prefix_receipts = Vec::new();
     let b0 = [StorageWrite::Conversation { value: c1.clone() }];
@@ -264,6 +266,7 @@ fn assert_documents_copy_retire_and_reincarnate(storage: &dyn Storage, seq1: Seq
             at: id_entry(1),
         }),
         owner: None,
+        root_conversation_id: None,
     };
     let copy_create = DocumentCreate {
         id: id_doc(2),

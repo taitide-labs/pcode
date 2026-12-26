@@ -1,6 +1,8 @@
 use crate::shared::model_types::{ResolvedAgent, ToolContextOptions};
-use pcode_durable_engine::TaskRuntime;
-use pcode_extension::ToolWrapContext;
+use pcode_durable_engine::{
+    BoxFuture, ConversationId, NextTaskState, SessionError, TaskId, TaskRuntime,
+};
+use pcode_extension::{ExtensionCommitBatch, ToolWrapContext};
 use pcode_harness_public::AgentState;
 
 pub trait ToolExtensionPort: Send + Sync {
@@ -11,4 +13,20 @@ pub trait ToolExtensionPort: Send + Sync {
         runtime: &'a TaskRuntime,
         options: ToolContextOptions,
     ) -> Box<dyn ToolWrapContext + 'a>;
+
+    fn commit_sleep_with_batch<'a>(
+        &'a self,
+        _runtime: &'a TaskRuntime,
+        _batch: ExtensionCommitBatch,
+        _next_state: NextTaskState,
+        _conversation_id: ConversationId,
+        _task_id: TaskId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async {
+            Err(SessionError::InvalidTaskState {
+                detail: "BeforeToolDecision::Sleep batch is not supported by this extension port"
+                    .to_owned(),
+            })
+        })
+    }
 }

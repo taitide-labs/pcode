@@ -138,7 +138,7 @@ pub(super) struct ExtractedCall {
 
 pub(super) enum ToolResolveResult {
     Found(Arc<ResolvedTool>),
-    WaitNamespace { until: u64 },
+    WaitNamespace { until: u64, namespace: String },
     Unavailable(String),
 }
 
@@ -182,6 +182,33 @@ pub(super) fn resolve_tool_handler(
     }
 }
 
+fn pending_namespace_for_call<'a>(
+    resolved: &'a ResolvedAgent,
+    input: &'a ParsedToolInput,
+    tool_name: &'a str,
+) -> Option<(&'a str, u64)> {
+    let candidate_ns = match input {
+        ParsedToolInput::Nested(nested) => nested.namespace.as_deref(),
+        ParsedToolInput::Model(_) => tool_name
+            .split_once("__")
+            .map(|(prefix, _)| prefix)
+            .or_else(|| {
+                resolved
+                    .deferred
+                    .get(tool_name)
+                    .and_then(|d| d.namespace.as_deref())
+            }),
+    };
+    let ns = candidate_ns?;
+    let info = resolved.namespaces.get(ns)?;
+    info.pending.then(|| {
+        (
+            ns,
+            info.wait_timeout_ms.unwrap_or(PENDING_NAMESPACE_WAIT_MS),
+        )
+    })
+}
+
 pub(super) async fn resolve_tool_for_call(
     resolved: &ResolvedAgent,
     input: &ParsedToolInput,
@@ -198,20 +225,21 @@ pub(super) async fn resolve_tool_for_call(
     if let Some(handler) = resolve_tool_handler(resolved, input, tool_name) {
         return Ok(ToolResolveResult::Found(handler));
     }
-    if let ParsedToolInput::Nested(nested) = input
-        && let Some(ref ns) = nested.namespace
-        && resolved.namespaces.get(ns).is_some_and(|info| info.pending)
-    {
-        let candidate = runtime.now_ms().saturating_add(PENDING_NAMESPACE_WAIT_MS);
+    if let Some((ns, timeout_ms)) = pending_namespace_for_call(resolved, input, tool_name) {
+        let candidate = runtime.now_ms().saturating_add(timeout_ms);
         let stored = runtime
             .memo_put(PENDING_NAMESPACE_MEMO, json!(candidate))
             .await?;
         let until = stored.as_u64().unwrap_or(candidate);
         if runtime.now_ms() < until {
-            return Ok(ToolResolveResult::WaitNamespace { until });
+            return Ok(ToolResolveResult::WaitNamespace {
+                until,
+                namespace: ns.to_owned(),
+            });
         }
         return Ok(ToolResolveResult::Unavailable(format!(
-            "Tool `{tool_name}` is not available: namespace `{ns}` is still connecting after 60s"
+            "Tool `{tool_name}` is not available: namespace `{ns}` is still connecting after {}s",
+            timeout_ms / 1_000
         )));
     }
     Ok(ToolResolveResult::Unavailable(format!(

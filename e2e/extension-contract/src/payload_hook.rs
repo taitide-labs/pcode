@@ -69,6 +69,7 @@ impl ExtensionBundle for ProviderPayloadHookExtension {
         ExtensionMetadata {
             name: "provider-payload-hook".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

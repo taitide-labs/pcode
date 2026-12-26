@@ -2,7 +2,7 @@ use pcode_contracts_core::{AbortScope, EntryPageQuery, Page};
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
     BoxFuture, ConversationId, ConversationOwner, ConversationOwnership, EntryRecord, SubmissionId,
-    TaskId, TaskOutcome, TaskRecord, TaskStatus, WakeReason,
+    TaskId, TaskOutcome, TaskRecord, TaskStatus,
 };
 use pcode_extension::{
     ExtensionCommitBatch, ExtensionCommitReceipt, ExtensionError, ExtensionSubmitDraft,
@@ -26,10 +26,6 @@ const OUTPUT_BYTES_PER_SECOND: usize = 65_536;
 impl ToolWrapContext for ScopedTaskContext<'_> {
     fn call_id(&self) -> &str {
         &self.config.call_id
-    }
-
-    fn wake(&self) -> Option<&WakeReason> {
-        self.config.wake.as_ref()
     }
 
     fn checkpoint(&self) -> Option<&JsonValue> {
@@ -308,6 +304,15 @@ impl ToolWrapContext for ScopedTaskContext<'_> {
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))
         })
+    }
+
+    fn abort_owned_task(
+        &self,
+        task_id: TaskId,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<(), ExtensionError>> {
+        drop(reason);
+        ExtensionTaskRuntime::abort_owned(self, task_id)
     }
 
     fn execute_tool(

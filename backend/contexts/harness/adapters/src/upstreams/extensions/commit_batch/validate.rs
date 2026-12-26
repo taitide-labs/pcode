@@ -5,8 +5,8 @@ use pcode_durable_engine::{
     TaskId, TaskRegistry,
 };
 use pcode_extension::{
-    BatchConversationTarget, ExtensionCommitBatch, ExtensionError, ExtensionSubmitDraft,
-    ExtensionTaskStep, ExtensionWriteOp,
+    BatchConversationTarget, DocumentPolicy, ExtensionCommitBatch, ExtensionError,
+    ExtensionSubmitDraft, ExtensionTaskStep, ExtensionWriteOp,
 };
 use pcode_harness_domain::RESERVED_SYS_PREFIX;
 use pcode_harness_public::{AgentPatch, SubmitDraft};
@@ -40,6 +40,7 @@ pub(super) struct CreateTaskOp {
 }
 
 pub(super) struct CreateOwnedConvOp {
+    pub(super) key: Option<String>,
     pub(super) agent_patch: Option<AgentPatch>,
     pub(super) initial_submit: Option<SubmitDraft>,
 }
@@ -75,6 +76,7 @@ pub(super) enum ValidatedOp {
     UpsertCustomDoc {
         address: DocumentAddress,
         value: JsonObject,
+        policy: DocumentPolicy,
     },
     DeleteCustomDoc {
         address: DocumentAddress,
@@ -307,6 +309,46 @@ fn validate_new_conv_submit(
     Ok(parsed_submit)
 }
 
+fn validate_upsert_doc(
+    address: DocumentAddress,
+    value: JsonObject,
+    policy: DocumentPolicy,
+) -> Result<ValidatedOp, ExtensionError> {
+    validate_doc_address(&address)?;
+    Ok(ValidatedOp::UpsertCustomDoc {
+        address,
+        value,
+        policy,
+    })
+}
+
+fn validate_deliver_signal_op(
+    task_id: TaskId,
+    signal: &SignalKey,
+    version: u32,
+    value: JsonValue,
+) -> Result<ValidatedOp, ExtensionError> {
+    let (spec, key) = validate_signal_op(signal, version)?;
+    Ok(ValidatedOp::DeliverSignal {
+        task_id,
+        spec,
+        key,
+        value,
+    })
+}
+
+fn validate_patch_agent_op(
+    conversation: BatchConversationTarget,
+    patch: Box<AgentPatch>,
+    created_count: usize,
+) -> Result<ValidatedOp, ExtensionError> {
+    validate_conv_target(conversation, created_count)?;
+    Ok(ValidatedOp::PatchAgent(Box::new(PatchAgentOp {
+        conversation,
+        patch: *patch,
+    })))
+}
+
 fn validate_single_op(
     op: ExtensionWriteOp,
     task_registry: &TaskRegistry,
@@ -314,10 +356,11 @@ fn validate_single_op(
     seen_req_ids: &mut BTreeSet<(ConvTargetKey, String)>,
 ) -> Result<ValidatedOp, ExtensionError> {
     match op {
-        ExtensionWriteOp::UpsertCustomDoc { address, value } => {
-            validate_doc_address(&address)?;
-            Ok(ValidatedOp::UpsertCustomDoc { address, value })
-        }
+        ExtensionWriteOp::UpsertCustomDoc {
+            address,
+            value,
+            policy,
+        } => validate_upsert_doc(address, value, policy),
         ExtensionWriteOp::DeleteCustomDoc { address } => {
             validate_doc_address(&address)?;
             Ok(ValidatedOp::DeleteCustomDoc { address })
@@ -333,39 +376,39 @@ fn validate_single_op(
             input,
             background,
             abandon_on_restart,
-        } => {
-            let raw = RawCreateTask {
+        } => validate_create_task_op(
+            RawCreateTask {
                 key,
                 conversation,
                 kind,
                 input,
                 background,
                 abandon_on_restart,
-            };
-            validate_create_task_op(raw, *created_count, task_registry)
-        }
+            },
+            *created_count,
+            task_registry,
+        ),
         ExtensionWriteOp::DeliverSignal {
             task_id,
             signal,
             version,
             value,
-        } => {
-            let (spec, key) = validate_signal_op(&signal, version)?;
-            Ok(ValidatedOp::DeliverSignal {
-                task_id,
-                spec,
-                key,
-                value,
-            })
-        }
+        } => validate_deliver_signal_op(task_id, &signal, version, value),
         ExtensionWriteOp::AdmitSubmission {
             conversation,
             draft,
         } => validate_admit_op(conversation, draft, *created_count, seen_req_ids),
         ExtensionWriteOp::CreateOwnedConversation {
+            key,
             agent_patch,
             initial_submit,
-        } => validate_create_owned_conv(agent_patch, initial_submit, created_count, seen_req_ids),
+        } => validate_create_owned_conv(
+            key,
+            agent_patch,
+            initial_submit,
+            created_count,
+            seen_req_ids,
+        ),
         ExtensionWriteOp::ForkConversation {
             from,
             at,
@@ -382,13 +425,7 @@ fn validate_single_op(
         ExtensionWriteOp::PatchAgent {
             conversation,
             patch,
-        } => {
-            validate_conv_target(conversation, *created_count)?;
-            Ok(ValidatedOp::PatchAgent(Box::new(PatchAgentOp {
-                conversation,
-                patch: *patch,
-            })))
-        }
+        } => validate_patch_agent_op(conversation, patch, *created_count),
         ExtensionWriteOp::RecordUsage {
             conversation,
             usage,
@@ -451,14 +488,17 @@ fn validate_append_entry(
 }
 
 fn validate_create_owned_conv(
+    key: Option<String>,
     agent_patch: Option<Box<AgentPatch>>,
     initial_submit: Option<ExtensionSubmitDraft>,
     created_count: &mut usize,
     seen_req_ids: &mut BTreeSet<(ConvTargetKey, String)>,
 ) -> Result<ValidatedOp, ExtensionError> {
+    validate_optional_key("owned conversation", key.as_deref())?;
     let parsed_submit = validate_new_conv_submit(initial_submit, created_count, seen_req_ids)?;
     Ok(ValidatedOp::CreateOwnedConversation(Box::new(
         CreateOwnedConvOp {
+            key,
             agent_patch: agent_patch.map(|boxed| *boxed),
             initial_submit: parsed_submit,
         },

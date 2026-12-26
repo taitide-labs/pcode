@@ -10,9 +10,29 @@ use super::super::state::{DocWatchUpdate, HotDoc, PublishedDoc, StagedAction, St
 use super::super::tx::CommitDecision;
 use super::deferred::{compute_rev_and_prune, doc_change_content};
 use super::{
-    CommitActor, CommitJob, CommitJobOutcome, FinishFn, PreparedBatch, PublishedDocOp,
-    SnapshotDelta,
+    CommitActor, CommitJob, CommitJobOutcome, PreparedBatch, PublishedDocOp, SnapshotDelta,
 };
+
+struct StagedBatchParts {
+    writes: Vec<StorageWrite>,
+    watch_updates: Vec<DocWatchUpdate>,
+    delta: SnapshotDelta,
+}
+
+fn next_speculative_seq(last_seq: u64, batch_offset: usize) -> Result<Seq, SessionError> {
+    let offset = u64::try_from(batch_offset).map_err(|err| SessionError::CounterOverflow {
+        detail: format!("commit batch offset exceeds u64: {err}"),
+    })?;
+    let raw = last_seq
+        .checked_add(offset)
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| SessionError::CounterOverflow {
+            detail: "speculative commit sequence overflow".to_owned(),
+        })?;
+    Seq::new(raw).ok_or_else(|| SessionError::CounterOverflow {
+        detail: "speculative commit sequence must be non-zero".to_owned(),
+    })
+}
 
 impl CommitActor {
     pub(super) fn handle_commit_job(
@@ -92,13 +112,23 @@ impl CommitActor {
             return;
         }
 
-        let batch = self.stage_immediate_commit(
-            exec.decision,
-            touched_deferred,
-            now_ms,
-            exec.finish,
-            group.len(),
-        );
+        let batch =
+            match self.stage_immediate_commit(exec.decision, touched_deferred, now_ms, group.len())
+            {
+                Ok(batch_parts) => PreparedBatch {
+                    writes: batch_parts.writes,
+                    watch_updates: batch_parts.watch_updates,
+                    delta: batch_parts.delta,
+                    finish: exec.finish,
+                },
+                Err(err) => {
+                    if !group.is_empty() {
+                        self.flush_group(group);
+                    }
+                    (exec.finish)(Err(err));
+                    return;
+                }
+            };
         group.push(batch);
     }
 
@@ -196,17 +226,9 @@ impl CommitActor {
         decision: CommitDecision<()>,
         touched_deferred: Vec<DocumentId>,
         now_ms: u64,
-        finish: FinishFn,
         batch_offset: usize,
-    ) -> PreparedBatch {
-        let speculative_seq_raw = self
-            .ws
-            .counters
-            .last_seq
-            .saturating_add(u64::try_from(batch_offset).unwrap_or(0))
-            .saturating_add(1);
-        let speculative_seq =
-            Seq::new(speculative_seq_raw).unwrap_or_else(|| Seq::from(std::num::NonZeroU64::MIN));
+    ) -> Result<StagedBatchParts, SessionError> {
+        let speculative_seq = next_speculative_seq(self.ws.counters.last_seq, batch_offset)?;
 
         let directly_mutated: BTreeSet<DocumentId> = decision
             .actions
@@ -288,12 +310,11 @@ impl CommitActor {
         delta
             .failed_terminal_wait_targets
             .clone_from(&self.ws.failed_terminal_wait_targets);
-        PreparedBatch {
+        Ok(StagedBatchParts {
             writes,
             watch_updates,
             delta,
-            finish,
-        }
+        })
     }
 
     fn apply_direct_write_to_ws(

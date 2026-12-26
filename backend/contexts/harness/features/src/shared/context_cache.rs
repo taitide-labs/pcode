@@ -2,7 +2,9 @@ use pcode_durable_engine::{
     CommitObservation, ConversationId, EntryId, EntryQuery, EntryRecord, ScanOrder, Session,
     SessionError, StorageWrite, WatchEnd,
 };
-use pcode_harness_domain::{ContextWindowCache, DerivedContext, derive_context};
+use pcode_harness_domain::{
+    ContextWindowCache, DerivedContext, ModelToolDeclaration, derive_context,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +20,8 @@ pub struct PrepareContextSnapshot {
     pub derived: Arc<DerivedContext>,
     pub latest_entry_id: Option<EntryId>,
     pub baseline_system_omits: Option<Vec<EntryId>>,
+    pub shown_sections: Arc<[(String, String)]>,
+    pub active_tools: Arc<[ModelToolDeclaration]>,
 }
 
 impl PrepareContextSnapshot {
@@ -26,6 +30,8 @@ impl PrepareContextSnapshot {
             derived: window.derived_shared(),
             latest_entry_id: window.latest_entry_id(),
             baseline_system_omits: window.baseline_system_omits().map(<[EntryId]>::to_vec),
+            shown_sections: window.shown_sections_shared(),
+            active_tools: window.active_tools_shared(),
         }
     }
 }

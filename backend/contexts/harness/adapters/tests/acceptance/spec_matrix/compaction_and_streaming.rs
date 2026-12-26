@@ -121,6 +121,7 @@ impl ExtensionBundle for DynamicSectionExt {
         ExtensionMetadata {
             name: "ext.dyn-section".to_owned(),
             version: self.version,
+            mandatory: false,
         }
     }
 

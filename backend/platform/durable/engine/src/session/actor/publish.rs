@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
+use crate::events::DurableEvent;
 use crate::{
     ActiveTaskGraph, DocumentAddress, DocumentPoint, DocumentWatch, Seq, SessionError,
     StorageError, StorageWrite, TaskStatus, WatchEnd,
@@ -124,7 +125,7 @@ impl CommitActor {
             Ok(addrs) => addrs,
             Err(err) => {
                 self.publish_snapshot_now();
-                self.sync_deferred_deadline_atomic();
+                let _moved = self.sync_deferred_deadline_atomic();
                 let _notify_res = self.notify_committed_prefix(notifications);
                 self.poison_and_notify(err.to_string(), prefix_finishes, Vec::new());
                 return;
@@ -137,7 +138,7 @@ impl CommitActor {
             self.rebuild_published_hot_docs();
         }
         self.publish_snapshot_now();
-        self.sync_deferred_deadline_atomic();
+        let _moved = self.sync_deferred_deadline_atomic();
 
         if let Err(err) = self.notify_committed_prefix(notifications) {
             self.poison_and_notify(err.to_string(), prefix_finishes, Vec::new());
@@ -218,6 +219,10 @@ impl CommitActor {
         }
 
         self.poison_and_notify(storage_err.to_string(), prefix_finishes, failed_finishes);
+        self.shared.emit_event(DurableEvent::StorageFailed {
+            operation: "commit".to_owned(),
+            detail: storage_err.to_string(),
+        });
     }
 
     pub(super) fn poison_and_notify(
@@ -340,12 +345,14 @@ impl CommitActor {
             .store(self.ws.hot_docs.len(), Ordering::Release);
     }
 
-    pub(super) fn sync_deferred_deadline_atomic(&self) {
+    pub(super) fn sync_deferred_deadline_atomic(&self) -> bool {
         let earliest = self.ws.earliest_deferred_deadline();
-        // ORDERING: SeqCst store pairs with run_deferred_timer's SeqCst exit check to prevent lost timer wakeups.
-        self.shared
+        // ORDERING: SeqCst swap pairs with run_deferred_timer's SeqCst exit check to prevent lost timer wakeups.
+        let prev = self
+            .shared
             .deferred_earliest_ms
-            .store(earliest, Ordering::SeqCst);
+            .swap(earliest, Ordering::SeqCst);
+        earliest < prev
     }
 
     pub(super) fn handle_watch_doc(
@@ -363,7 +370,13 @@ impl CommitActor {
                 {
                     Ok(Some(stored)) => Ok(Some(Arc::new(stored.value))),
                     Ok(None) => Ok(None),
-                    Err(err) => Err(SessionError::from(err)),
+                    Err(err) => {
+                        self.shared.emit_event(DurableEvent::StorageFailed {
+                            operation: "watch_doc".to_owned(),
+                            detail: err.to_string(),
+                        });
+                        Err(SessionError::from(err))
+                    }
                 }
             } else if let Some(doc_id) = self.ws.deferred_by_addr.get(&address)
                 && let Some(deferred) = self.ws.deferred.get(doc_id)
@@ -398,7 +411,13 @@ impl CommitActor {
                         Err(err) => Err(err),
                     },
                     Ok(None) => Ok(None),
-                    Err(err) => Err(SessionError::from(err)),
+                    Err(err) => {
+                        self.shared.emit_event(DurableEvent::StorageFailed {
+                            operation: "watch_doc".to_owned(),
+                            detail: err.to_string(),
+                        });
+                        Err(SessionError::from(err))
+                    }
                 }
             };
 
