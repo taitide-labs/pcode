@@ -190,6 +190,7 @@ fn assert_tool_call_and_events(response: &ModelResponse, collected: &[ModelStrea
                 content_index: 0,
                 delta: "llo!".to_owned(),
             },
+            ModelStreamEvent::TextEnd { content_index: 0 },
             ModelStreamEvent::ToolCallStart {
                 content_index: 1,
                 id: "call_1".to_owned(),
@@ -205,7 +206,6 @@ fn assert_tool_call_and_events(response: &ModelResponse, collected: &[ModelStrea
                 id: "call_1".to_owned(),
                 arguments_delta: "\"a.rs\"}".to_owned(),
             },
-            ModelStreamEvent::TextEnd { content_index: 0 },
             ModelStreamEvent::ToolCallEnd {
                 content_index: 1,
                 id: "call_1".to_owned(),

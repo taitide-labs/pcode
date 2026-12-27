@@ -4,3 +4,5 @@ mod flags_and_edges;
 mod helpers;
 #[path = "walking_skeleton_redteam/multi_turn_loop.rs"]
 mod multi_turn_loop;
+#[path = "walking_skeleton_redteam/security_and_isolation.rs"]
+mod security_and_isolation;

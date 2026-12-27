@@ -1,13 +1,16 @@
 use std::collections::BTreeSet;
 use std::env;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_TRUST_LEDGER_REL_PATH: &str = "pcode/trust.json";
 const TRUST_LEDGER_VERSION: u32 = 1;
+static TRUST_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
@@ -175,9 +178,10 @@ impl ProjectTrustGate {
         ledger
             .trusted_paths
             .insert(canonical.to_string_lossy().into_owned());
-        if let Some(parent) = ledger_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| ProjectTrustError::LedgerIo {
-                path: parent.to_path_buf(),
+        let parent = ledger_path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = parent {
+            std::fs::create_dir_all(dir).map_err(|source| ProjectTrustError::LedgerIo {
+                path: dir.to_path_buf(),
                 source,
             })?;
         }
@@ -187,11 +191,49 @@ impl ProjectTrustGate {
                 source,
             }
         })?;
-        std::fs::write(ledger_path, json).map_err(|source| ProjectTrustError::LedgerIo {
-            path: ledger_path.clone(),
-            source,
+        write_ledger_atomic(ledger_path, parent, &json).map_err(|source| {
+            ProjectTrustError::LedgerIo {
+                path: ledger_path.clone(),
+                source,
+            }
         })
     }
+}
+
+fn write_ledger_atomic(path: &Path, parent: Option<&Path>, bytes: &[u8]) -> io::Result<()> {
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let seq = TRUST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = dir.join(format!(".trust-tmp-{pid}-{seq}"));
+
+    let res = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        if let Ok(dir_handle) = std::fs::File::open(dir) {
+            let _ignored = dir_handle.sync_all();
+        }
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ignored = std::fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 fn load_ledger(path: &Path) -> Result<TrustLedger, ProjectTrustError> {

@@ -1,52 +1,59 @@
 mod bash;
 mod edit;
+mod edit_diff;
+mod find;
+mod grep;
+mod ls;
 mod read;
+mod read_image;
+mod walk;
 mod write;
 
-use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_extension::{ToolControl, ToolExecutionOutput, ToolHandler};
 use pcode_model::ToolResultContentBlock;
-use tokio::fs::OpenOptions;
-use tokio::io::AsyncWriteExt;
 
 use crate::CodingStdConfig;
-use crate::env::LocalExecutionEnv;
+use crate::env::ExecutionEnv;
 use crate::mutation_queue::FileMutationQueue;
 
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+pub const READ_ONLY_TOOL_NAMES: &[&str] = &["read", "grep", "find", "ls"];
+pub const ALL_TOOL_NAMES: &[&str] = &["read", "write", "edit", "bash", "grep", "find", "ls"];
 
 pub(crate) fn build_standard_tools(
-    env: &Arc<LocalExecutionEnv>,
+    env: &Arc<dyn ExecutionEnv>,
     mutation_queue: &Arc<FileMutationQueue>,
     config: &CodingStdConfig,
 ) -> Vec<Arc<dyn ToolHandler>> {
-    vec![
-        Arc::new(read::ReadTool::new(
-            Arc::clone(env),
-            config.max_read_bytes,
-            config.max_read_lines,
-        )),
-        Arc::new(write::WriteTool::new(
-            Arc::clone(env),
-            Arc::clone(mutation_queue),
-        )),
-        Arc::new(edit::EditTool::new(
+    let mut tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(read::ReadTool::new(
+        Arc::clone(env),
+        config.max_read_bytes,
+        config.max_read_lines,
+        config.max_image_bytes,
+    ))];
+    if !config.read_only {
+        tools.push(Arc::new(write::WriteTool::new(
             Arc::clone(env),
             Arc::clone(mutation_queue),
-        )),
-        Arc::new(bash::BashTool::new(
+        )));
+        tools.push(Arc::new(edit::EditTool::new(
+            Arc::clone(env),
+            Arc::clone(mutation_queue),
+        )));
+        tools.push(Arc::new(bash::BashTool::new(
             Arc::clone(env),
             config.default_bash_timeout_ms,
             config.max_bash_timeout_ms,
             config.max_bash_bytes,
             config.max_bash_lines,
-        )),
-    ]
+        )));
+    }
+    tools.push(Arc::new(grep::GrepTool::new(Arc::clone(env))));
+    tools.push(Arc::new(find::FindTool::new(Arc::clone(env))));
+    tools.push(Arc::new(ls::LsTool::new(Arc::clone(env))));
+    tools
 }
 
 pub(crate) fn error_result(message: impl Into<String>) -> ToolExecutionOutput {
@@ -82,36 +89,4 @@ pub(crate) fn path_subject(arguments: &JsonObject) -> Option<JsonObject> {
     let mut out = JsonObject::new();
     out.insert("path".to_owned(), path);
     Some(out)
-}
-
-pub(crate) async fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent"))?;
-    tokio::fs::create_dir_all(parent).await?;
-
-    let tmp_path = next_temp_path(parent);
-    let write_res = async {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&tmp_path, path).await
-    }
-    .await;
-
-    if write_res.is_err() {
-        let _ignored = tokio::fs::remove_file(&tmp_path).await;
-    }
-    write_res
-}
-
-fn next_temp_path(parent: &Path) -> PathBuf {
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    parent.join(format!(".pcode-tmp-{pid}-{seq}"))
 }

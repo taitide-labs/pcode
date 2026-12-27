@@ -238,6 +238,8 @@ jobs:
                   ("backend/platform/durable/core/", "durable/core", 85.0),
                   ("backend/platform/durable/engine/", "durable/engine", 75.0),
                   ("backend/platform/durable/sqlite/", "durable/sqlite", 75.0),
+                  ("backend/platform/model-providers/", "platform/model-providers", 75.0),
+                  ("backend/platform/coding-std/", "platform/coding-std", 75.0),
                   ("backend/contexts/harness/public/", "harness/public", 85.0),
                   ("backend/contexts/harness/domain/", "harness/domain", 85.0),
                   ("backend/contexts/harness/features/", "harness/features", 75.0),

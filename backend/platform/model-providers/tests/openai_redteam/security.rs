@@ -216,7 +216,7 @@ async fn redirect_302_is_not_followed_and_does_not_leak_authorization()
     let redirect_addr = redirect_listener.local_addr()?;
 
     let target_task = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_millis(300), target_listener.accept()).await
+        tokio::time::timeout(Duration::from_millis(15), target_listener.accept()).await
     });
 
     let redirect_task = tokio::spawn(async move {

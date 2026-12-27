@@ -192,6 +192,8 @@ async fn sensitive_path_denylist_blocks_variants_and_symlink_bypass()
     std::fs::write(ws.join("sub/.env.production"), "SECRET=3")?;
     std::fs::create_dir_all(ws.join(".git/hooks"))?;
     std::fs::write(ws.join(".git/hooks/pre-commit"), "#!/bin/sh\necho pwn\n")?;
+    std::fs::create_dir_all(ws.join(".git/modules/sub"))?;
+    std::fs::write(ws.join(".git/modules/sub/config"), "[core]\n")?;
     std::fs::create_dir_all(ws.join("tls"))?;
     std::fs::write(ws.join("tls/server.key"), "KEY")?;
     std::fs::write(ws.join("tls/ca.pem"), "PEM")?;
@@ -212,6 +214,7 @@ async fn sensitive_path_denylist_blocks_variants_and_symlink_bypass()
         "nested/.env/foo.txt",
         ".env.local/bar.txt",
         ".git/hooks/pre-commit",
+        ".git/modules/sub/config",
         "tls/server.key",
         "tls/ca.pem",
         "id_rsa",

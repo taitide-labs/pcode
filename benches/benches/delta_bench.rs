@@ -3,7 +3,7 @@
     reason = "benchmark setup fails loudly on invalid fixture"
 )]
 
-use pcode_delta::{NonEmptyPath, Segment, Tracker, apply, diff_revisions};
+use pcode_delta::{NonEmptyPath, PendingOps, Segment, Tracker, apply, diff_revisions};
 use pcode_harness_domain::{LiveGenerationMessage, LiveState, apply_stream_event_with_ops};
 use pcode_model::ModelStreamEvent;
 use serde_json::json;
@@ -34,6 +34,19 @@ fn tracker_streaming_append_text(bencher: divan::Bencher<'_, '_>, chunks: usize)
             let prepared = change.prepare();
             tracker.adopt(prepared).expect("adopt");
             tracker
+        });
+}
+
+#[divan::bench(args = [100, 1_000])]
+fn production_pending_ops_streaming_append_text(bencher: divan::Bencher<'_, '_>, chunks: usize) {
+    let path = NonEmptyPath::single(Segment::key("content").expect("valid key"));
+    bencher
+        .with_inputs(PendingOps::new)
+        .bench_values(|mut pending| {
+            for _ in 0..chunks {
+                pending.push_append_text(&path, "token ");
+            }
+            pending.take()
         });
 }
 

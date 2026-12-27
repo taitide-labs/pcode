@@ -1,9 +1,11 @@
+mod output;
 mod run;
+mod stream;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use pcode_coding_std::LocalExecutionEnvError;
+use pcode_coding_std::{LocalExecutionEnvError, ProjectTrustError};
 use pcode_contracts_core::ConversationId;
 use pcode_harness_domain::HarnessError;
 use pcode_model_providers::OpenAiConfigError;
@@ -26,6 +28,9 @@ pub enum CliError {
     #[error("failed to initialize coding-std environment: {0}")]
     CodingEnv(#[from] LocalExecutionEnvError),
 
+    #[error("failed to persist project trust: {0}")]
+    TrustLedger(#[from] ProjectTrustError),
+
     #[error("harness error: {0}")]
     Harness(#[from] HarnessError),
 
@@ -35,8 +40,11 @@ pub enum CliError {
     #[error("no existing root conversation found to continue")]
     NoConversationToContinue,
 
-    #[error("submission {submission_id} settled as unanswered")]
-    SubmissionUnanswered { submission_id: u64 },
+    #[error("submission {submission_id} failed: {detail}")]
+    SubmissionUnanswered { submission_id: u64, detail: String },
+
+    #[error("interrupted by signal")]
+    Interrupted,
 
     #[error("failed to prepare session directory `{path}`: {source}")]
     SessionDir {

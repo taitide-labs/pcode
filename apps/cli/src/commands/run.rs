@@ -4,55 +4,44 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pcode_backend_runtime::{BackendRuntime, SystemClock, wire_extensions, wire_models};
-use pcode_coding_std::{CodingStdConfig, CodingStdExtension, ProjectTrustGate};
-use pcode_contracts_core::{ConversationId, EntryId, EntryRecord, ModelMessage, SubmissionStatus};
+use pcode_coding_std::{
+    CodingStdConfig, CodingStdExtension, ProjectTrustGate, READ_ONLY_TOOL_NAMES,
+};
+use pcode_contracts_core::{
+    AbortScope, ConversationId, ConversationOwnership, SelectionFilter, SubmissionId,
+    SubmissionStatus,
+};
+use pcode_durable_engine::{DocumentWatch, SubmissionRecord, WatchEnd};
 use pcode_extension::{AgentPatch, ExtensionBundle, FieldPatch};
 use pcode_harness_adapters::Harness;
-use pcode_harness_public::{ConversationWindow, HarnessSettings, SubmitDraft, UsageState};
+use pcode_harness_domain::DOC_LIVE;
+use pcode_harness_public::{ConversationWindow, HarnessSettings, SubmitDraft};
 use pcode_model::{ModelProvider, ModelRef, ModelRouter};
 use pcode_model_providers::{
-    DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL, OpenAiChatCompletionsProvider, OpenAiConfig,
-    OpenAiConfigError,
+    DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL, OpenAiApiMode, OpenAiConfig, OpenAiConfigError,
+    OpenAiProvider,
 };
-use serde::Serialize;
 
 use crate::args::{CliArgs, OutputMode, usage_text};
+use crate::commands::output::{
+    SessionStartedEvent, TurnSummary, emit_turn_output, extract_latest_assistant_text,
+};
+use crate::commands::stream::LiveStreamTracker;
 use crate::commands::{CliError, write_json_line};
 
 const DEFAULT_SESSION_DB_REL: &str = ".pcode/session.sqlite";
 const ENV_API_KEY: &str = "OPENAI_API_KEY";
+const ENV_API_MODE: &str = "PCODE_OPENAI_API";
 const ENV_BASE_URL: &str = "OPENAI_BASE_URL";
 
-#[derive(Debug, Serialize)]
-struct SessionStartedEvent<'a> {
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    conversation_id: u64,
-    model: String,
-    cwd: &'a str,
-    trusted: bool,
-    resumed: bool,
-}
+const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are a concise, thorough software engineering agent working inside the user's repository. \
+Inspect files before editing, make minimal targeted changes, verify with tools when helpful, \
+and report exact results clearly.";
 
-#[derive(Debug, Serialize)]
-struct AssistantMessageEvent<'a> {
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    conversation_id: u64,
-    text: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-struct TurnCompletedEvent<'a> {
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    conversation_id: u64,
-    submission_id: u64,
-    status: &'static str,
-    usage: &'a UsageState,
-    text: Option<&'a str>,
-    error: Option<&'a str>,
-}
+const DEFAULT_READ_ONLY_SYSTEM_PROMPT: &str = "\
+You are a read-only software engineering agent analyzing an untrusted repository. \
+You may inspect files using read, grep, find, and ls only. File edits and shell execution are disabled.";
 
 struct TurnPlan<'a> {
     args: &'a CliArgs,
@@ -62,15 +51,7 @@ struct TurnPlan<'a> {
     model_ref: &'a ModelRef,
     canonical_cwd: &'a str,
     trusted: bool,
-}
-
-struct TurnSummary<'a> {
-    mode: OutputMode,
-    conversation_id: ConversationId,
-    submission_id: u64,
-    status: SubmissionStatus,
-    usage: &'a UsageState,
-    assistant_text: Option<&'a str>,
+    read_only: bool,
 }
 
 pub async fn run_with_io(
@@ -83,7 +64,7 @@ pub async fn run_with_io(
         stdout.flush()?;
         return Ok(());
     }
-    let openai_config = resolve_openai_config(args.model.as_deref())?;
+    let openai_config = resolve_openai_config(args.model.as_deref(), args.api_mode)?;
     run_with_openai_config_and_io(args, openai_config, stdout, stderr).await
 }
 
@@ -105,17 +86,40 @@ pub async fn run_with_openai_config_and_io(
         return Err(CliError::MissingPrompt);
     }
 
-    let model_ref = openai_config.default_model().clone();
-    let provider: Arc<dyn ModelProvider> =
-        Arc::new(OpenAiChatCompletionsProvider::new(openai_config)?);
+    let effective_config = match args.api_mode {
+        Some(mode) => openai_config.with_api_mode(mode),
+        None => openai_config,
+    };
+    let model_ref = effective_config.default_model().clone();
+    let provider: Arc<dyn ModelProvider> = Arc::new(OpenAiProvider::new(effective_config)?);
 
-    let coding_cfg =
-        CodingStdConfig::new(&args.cwd).with_include_context_files(!args.no_context_files);
+    let trust_gate = ProjectTrustGate::from_env(args.trust || args.trust_save);
+    let canonical_path = std::fs::canonicalize(&args.cwd).map_err(|source| {
+        pcode_coding_std::LocalExecutionEnvError::InvalidWorkspaceRoot {
+            path: args.cwd.clone(),
+            source,
+        }
+    })?;
+    if args.trust_save {
+        trust_gate.record_trust(&canonical_path)?;
+    }
+    let trusted = trust_gate.evaluate(&canonical_path).is_trusted();
+    let read_only = !trusted;
+
+    if !trusted {
+        let _ignored = writeln!(
+            stderr,
+            "warning: workspace `{}` is untrusted; running in read-only mode (AGENTS.md disabled, bash/write/edit blocked). Pass --trust or --trust-save to enable full tools.",
+            canonical_path.display()
+        );
+        let _ignored = stderr.flush();
+    }
+
+    let coding_cfg = CodingStdConfig::new(&canonical_path)
+        .with_include_context_files(trusted && !args.no_context_files)
+        .with_read_only(read_only);
     let coding_ext = Arc::new(CodingStdExtension::new(coding_cfg)?);
     let canonical_cwd = coding_ext.env().root().to_string_lossy().into_owned();
-    let trusted = ProjectTrustGate::from_env(args.trust)
-        .evaluate(coding_ext.env().root())
-        .is_trusted();
 
     let runtime = open_runtime(args, &coding_ext, &model_ref)?;
     let extension: Arc<dyn ExtensionBundle> = coding_ext;
@@ -127,6 +131,7 @@ pub async fn run_with_openai_config_and_io(
         model_ref: &model_ref,
         canonical_cwd: &canonical_cwd,
         trusted,
+        read_only,
     };
     let run_res = execute_turn(&runtime, plan, stdout, stderr).await;
     let close_res = runtime.close().await;
@@ -180,28 +185,20 @@ async fn execute_turn(
     stderr: &mut dyn Write,
 ) -> Result<(), CliError> {
     let harness = runtime.harness();
-    harness.reconcile_on_open().await?;
     wire_models(
         harness,
-        [(plan.model_ref.provider().to_owned(), plan.provider)],
+        [(
+            plan.model_ref.provider().to_owned(),
+            Arc::clone(&plan.provider),
+        )],
     )?;
-    wire_extensions(harness, [plan.extension])?;
+    wire_extensions(harness, [Arc::clone(&plan.extension)])?;
+    harness.reconcile_on_open().await?;
 
     let (conversation_id, resumed) = resolve_conversation(harness, plan.args).await?;
-    let patch = AgentPatch {
-        model: FieldPatch::Set(plan.model_ref.clone()),
-        cwd: FieldPatch::Set(plan.canonical_cwd.to_owned()),
-        max_tokens: plan
-            .args
-            .max_tokens
-            .map_or(FieldPatch::Unchanged, FieldPatch::Set),
-        temperature: plan
-            .args
-            .temperature
-            .map_or(FieldPatch::Unchanged, FieldPatch::Set),
-        ..AgentPatch::default()
-    };
-    harness.configure_agent(conversation_id, patch).await?;
+    harness
+        .configure_agent(conversation_id, build_agent_patch(&plan))
+        .await?;
 
     if plan.args.mode == OutputMode::Json {
         write_json_line(
@@ -212,6 +209,7 @@ async fn execute_turn(
                 model: plan.model_ref.qualified_name(),
                 cwd: plan.canonical_cwd,
                 trusted: plan.trusted,
+                read_only: plan.read_only,
                 resumed,
             },
         )?;
@@ -224,13 +222,25 @@ async fn execute_turn(
         .last()
         .map(|entry| entry.id);
 
+    let mut live_watch = harness.watch_live(conversation_id).await?;
+    let mut tracker = LiveStreamTracker::new(plan.args.mode, conversation_id, live_watch.value());
+
     let submit_outcome = harness
         .submit(conversation_id, SubmitDraft::input_text(plan.prompt))
         .await?;
-    let settled = harness
-        .wait_submission(submit_outcome.submission_id)
-        .await?;
+
+    let settled = await_submission_with_streaming(
+        harness,
+        conversation_id,
+        submit_outcome.submission_id,
+        &mut live_watch,
+        &mut tracker,
+        stdout,
+    )
+    .await?;
+    drain_remaining_frames(&mut live_watch, &mut tracker, stdout)?;
     harness.wait_for_idle(conversation_id).await?;
+    drain_remaining_frames(&mut live_watch, &mut tracker, stdout)?;
 
     let view = harness
         .conversation_view(conversation_id, ConversationWindow::default())
@@ -239,6 +249,15 @@ async fn execute_turn(
     let after_entry_id = submit_outcome.entry_id.or(pre_submit_last_entry);
     let assistant_text = if settled.status == SubmissionStatus::Done {
         extract_latest_assistant_text(&view.entries, after_entry_id)
+    } else {
+        None
+    };
+    let error_detail = if settled.status == SubmissionStatus::Unanswered {
+        Some(
+            tracker
+                .latest_failure_detail(view.docs.get(DOC_LIVE))
+                .unwrap_or_else(|| "submission settled as unanswered".to_owned()),
+        )
     } else {
         None
     };
@@ -251,10 +270,115 @@ async fn execute_turn(
             status: settled.status,
             usage: &usage,
             assistant_text: assistant_text.as_deref(),
+            error_detail: error_detail.as_deref(),
+            wrote_streamed_text: tracker.wrote_any_text,
+            last_char_newline: tracker.last_char_newline,
         },
         stdout,
         stderr,
     )
+}
+
+fn build_agent_patch(plan: &TurnPlan<'_>) -> AgentPatch {
+    let default_prompt = if plan.read_only {
+        DEFAULT_READ_ONLY_SYSTEM_PROMPT
+    } else {
+        DEFAULT_SYSTEM_PROMPT
+    };
+    let instructions = plan
+        .args
+        .system_prompt
+        .as_deref()
+        .unwrap_or(default_prompt)
+        .to_owned();
+    let tools = if plan.read_only {
+        FieldPatch::Set(SelectionFilter::Exact(
+            READ_ONLY_TOOL_NAMES
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        ))
+    } else {
+        FieldPatch::Clear
+    };
+    AgentPatch {
+        model: FieldPatch::Set(plan.model_ref.clone()),
+        cwd: FieldPatch::Set(plan.canonical_cwd.to_owned()),
+        instructions: FieldPatch::Set(instructions),
+        tools,
+        thinking_level: plan
+            .args
+            .thinking
+            .as_ref()
+            .map_or(FieldPatch::Unchanged, |lvl| FieldPatch::Set(lvl.clone())),
+        max_tokens: plan
+            .args
+            .max_tokens
+            .map_or(FieldPatch::Unchanged, FieldPatch::Set),
+        temperature: plan
+            .args
+            .temperature
+            .map_or(FieldPatch::Unchanged, FieldPatch::Set),
+        ..AgentPatch::default()
+    }
+}
+
+async fn await_submission_with_streaming(
+    harness: &Harness,
+    conversation_id: ConversationId,
+    submission_id: SubmissionId,
+    live_watch: &mut DocumentWatch,
+    tracker: &mut LiveStreamTracker,
+    stdout: &mut dyn Write,
+) -> Result<SubmissionRecord, CliError> {
+    let wait_fut = harness.wait_submission(submission_id);
+    tokio::pin!(wait_fut);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let mut watch_active = true;
+
+    loop {
+        tokio::select! {
+            settled = &mut wait_fut => {
+                return Ok(settled?);
+            }
+            _signal = &mut ctrl_c => {
+                let _aborted = harness
+                    .abort_conversation(conversation_id, AbortScope::IncludeBackground)
+                    .await;
+                return Err(CliError::Interrupted);
+            }
+            frame_res = live_watch.next_frame(), if watch_active => {
+                match frame_res {
+                    Ok(frame) => {
+                        tracker.on_frame(&frame.value, stdout)?;
+                    }
+                    Err(WatchEnd::Lagged) => {
+                        if let Ok(new_watch) = harness.watch_live(conversation_id).await {
+                            *live_watch = new_watch;
+                            tracker.on_frame(live_watch.value(), stdout)?;
+                        } else {
+                            watch_active = false;
+                        }
+                    }
+                    Err(WatchEnd::Stopped | WatchEnd::Ended | WatchEnd::Failed { .. }) => {
+                        watch_active = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn drain_remaining_frames(
+    live_watch: &mut DocumentWatch,
+    tracker: &mut LiveStreamTracker,
+    stdout: &mut dyn Write,
+) -> Result<(), CliError> {
+    while let Some(Ok(frame)) = live_watch.try_next_frame() {
+        tracker.on_frame(&frame.value, stdout)?;
+    }
+    Ok(())
 }
 
 async fn resolve_conversation(
@@ -288,11 +412,49 @@ async fn resolve_conversation(
         };
         return Ok((target_id, true));
     }
-    let root_id = harness.root().await?;
-    Ok((root_id, false))
+    let fresh_id = harness
+        .create_conversation(ConversationOwnership::Ownerless, None)
+        .await?;
+    Ok((fresh_id, false))
 }
 
-fn resolve_openai_config(model_override: Option<&str>) -> Result<OpenAiConfig, OpenAiConfigError> {
+fn resolve_openai_config(
+    model_override: Option<&str>,
+    api_mode_override: Option<OpenAiApiMode>,
+) -> Result<OpenAiConfig, CliError> {
+    let config = resolve_openai_base_config(model_override)?;
+    if let Some(mode) = api_mode_override {
+        return Ok(config.with_api_mode(mode));
+    }
+    match env::var(ENV_API_MODE) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(config);
+            }
+            let mode = match trimmed {
+                "responses" => OpenAiApiMode::Responses,
+                "completions" => OpenAiApiMode::Completions,
+                other => {
+                    return Err(CliError::InvalidArgs {
+                        detail: format!(
+                            "invalid `{ENV_API_MODE}` value `{other}`; expected `responses` or `completions`"
+                        ),
+                    });
+                }
+            };
+            Ok(config.with_api_mode(mode))
+        }
+        Err(env::VarError::NotPresent) => Ok(config),
+        Err(env::VarError::NotUnicode(_)) => Err(CliError::InvalidArgs {
+            detail: format!("`{ENV_API_MODE}` must be valid UTF-8"),
+        }),
+    }
+}
+
+fn resolve_openai_base_config(
+    model_override: Option<&str>,
+) -> Result<OpenAiConfig, OpenAiConfigError> {
     let Some(model) = model_override else {
         return OpenAiConfig::from_env();
     };
@@ -319,90 +481,4 @@ fn resolve_openai_config(model_override: Option<&str>) -> Result<OpenAiConfig, O
         model
     };
     OpenAiConfig::new(base_url, api_key, chosen_model)
-}
-
-fn extract_latest_assistant_text(
-    entries: &[EntryRecord],
-    after_entry_id: Option<EntryId>,
-) -> Option<String> {
-    for entry in entries.iter().rev() {
-        if let Some(boundary) = after_entry_id
-            && entry.id <= boundary
-        {
-            continue;
-        }
-        if entry.kind != "sys.assistant" {
-            continue;
-        }
-        let Some(ref messages) = entry.model else {
-            continue;
-        };
-        let mut combined = String::new();
-        for message in messages {
-            if let ModelMessage::Assistant(assistant) = message {
-                combined.push_str(&assistant.text_content());
-            }
-        }
-        if !combined.is_empty() {
-            return Some(combined);
-        }
-    }
-    None
-}
-
-fn emit_turn_output(
-    summary: &TurnSummary<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> Result<(), CliError> {
-    let unanswered = summary.status == SubmissionStatus::Unanswered;
-    let error_msg = unanswered.then_some("submission settled as unanswered");
-
-    match summary.mode {
-        OutputMode::Text => {
-            if let Some(text) = summary.assistant_text {
-                stdout.write_all(text.as_bytes())?;
-                if !text.ends_with('\n') {
-                    stdout.write_all(b"\n")?;
-                }
-                stdout.flush()?;
-            }
-            if unanswered {
-                stderr.write_all(b"error: submission settled as unanswered\n")?;
-                stderr.flush()?;
-            }
-        }
-        OutputMode::Json => {
-            if let Some(text) = summary.assistant_text {
-                write_json_line(
-                    stdout,
-                    &AssistantMessageEvent {
-                        event_type: "assistant_message",
-                        conversation_id: summary.conversation_id.get(),
-                        text,
-                    },
-                )?;
-            }
-            write_json_line(
-                stdout,
-                &TurnCompletedEvent {
-                    event_type: "turn_completed",
-                    conversation_id: summary.conversation_id.get(),
-                    submission_id: summary.submission_id,
-                    status: summary.status.as_str(),
-                    usage: summary.usage,
-                    text: summary.assistant_text,
-                    error: error_msg,
-                },
-            )?;
-        }
-    }
-
-    if unanswered {
-        Err(CliError::SubmissionUnanswered {
-            submission_id: summary.submission_id,
-        })
-    } else {
-        Ok(())
-    }
 }

@@ -35,8 +35,8 @@ fn assert_bundle_and_env(
 ) {
     assert_eq!(
         tool_names,
-        &["read", "write", "edit", "bash"],
-        "coding-std bundle must expose read, write, edit, bash"
+        &["read", "write", "edit", "bash", "grep", "find", "ls"],
+        "coding-std bundle must expose read, write, edit, bash, grep, find, ls"
     );
     assert_eq!(
         section_keys,

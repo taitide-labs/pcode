@@ -118,6 +118,7 @@ fn assert_turn_3_resumed(req3: &str, events3: &[Value], conv_id: u64) {
 fn assert_turn_4_no_stale_echo(
     status: std::process::ExitStatus,
     out4_stdout: &str,
+    out4_stderr: &str,
     events4: &[Value],
 ) {
     assert!(
@@ -136,6 +137,19 @@ fn assert_turn_4_no_stale_echo(
     assert!(
         !out4_stdout.contains("Turn 3 complete."),
         "failed turn 4 stdout must NOT stale-echo turn 3 assistant text: {out4_stdout}"
+    );
+    let err_field = events4
+        .last()
+        .and_then(|v| v.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        err_field.contains("invalid_api_key") || err_field.contains("401"),
+        "turn_completed.error must expose real failure reason, got: {err_field}"
+    );
+    assert!(
+        out4_stderr.contains("invalid_api_key") || out4_stderr.contains("401"),
+        "stderr must expose real failure reason, got: {out4_stderr}"
     );
 }
 
@@ -274,8 +288,9 @@ async fn full_multi_turn_durable_loop_and_no_stale_echo_on_fatal_error()
     )
     .await?;
     let out4_stdout = String::from_utf8_lossy(&out4.stdout);
+    let out4_stderr = String::from_utf8_lossy(&out4.stderr);
     let events4 = parse_jsonl(&out4.stdout)?;
-    assert_turn_4_no_stale_echo(out4.status, &out4_stdout, &events4);
+    assert_turn_4_no_stale_echo(out4.status, &out4_stdout, &out4_stderr, &events4);
 
     let _ignored = std::fs::remove_dir_all(&ws);
     Ok(())

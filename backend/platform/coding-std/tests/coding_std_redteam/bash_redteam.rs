@@ -191,7 +191,7 @@ async fn bash_timeout_terminates_promptly_and_marks_error() -> Result<(), Box<dy
             "bash",
             obj(&[
                 ("command", JsonValue::String("sleep 10".to_owned())),
-                ("timeout_ms", JsonValue::from(200_u64)),
+                ("timeout_ms", JsonValue::from(80_u64)),
             ]),
             &ctx,
         )

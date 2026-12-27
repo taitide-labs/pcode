@@ -1,9 +1,16 @@
+mod local;
+mod shell;
+
+use std::fmt::Debug;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 
+use pcode_extension::BoxFuture;
 use thiserror::Error;
-use tokio::process::{Child, Command};
+use tokio::io::AsyncRead;
+use tokio::process::Child;
+
+pub use local::LocalExecutionEnv;
 
 pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
@@ -13,12 +20,79 @@ pub const STRIPPED_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
     "GITHUB_TOKEN",
     "GH_TOKEN",
+    "NPM_TOKEN",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AZURE_OPENAI_API_KEY",
+    "DATABASE_URL",
 ];
+
+const ALLOWED_ENV_EXAMPLES: &[&str] = &[".env.example", ".env.template", ".env.sample"];
+const SENSITIVE_FILE_NAMES: &[&str] = &[
+    ".bashrc",
+    ".zshrc",
+    ".bash_profile",
+    ".zprofile",
+    ".mcp.json",
+    ".gitmodules",
+];
+const SECRET_ENV_SUFFIXES: &[&str] = &["_API_KEY", "_TOKEN", "_PASSWORD", "_PRIVATE_KEY"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMeta {
+    pub size: u64,
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+}
+
+pub type BoxedAsyncRead = Box<dyn AsyncRead + Send + Unpin>;
+
+pub trait ExecutionEnv: Send + Sync + Debug {
+    fn root(&self) -> &Path;
+
+    fn resolve_path(&self, requested: &str) -> Result<PathBuf, LocalExecutionEnvError>;
+
+    fn display_relative(&self, canonical: &Path) -> String;
+
+    fn is_sensitive(&self, path: &Path) -> bool {
+        is_sensitive_path(path)
+    }
+
+    fn metadata<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<FileMeta>>;
+
+    fn symlink_metadata<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<FileMeta>>;
+
+    fn canonicalize<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<PathBuf>>;
+
+    fn open_read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<BoxedAsyncRead>>;
+
+    fn read_to_string<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<String>>;
+
+    fn write_file_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> BoxFuture<'a, io::Result<()>>;
+
+    fn read_dir<'a>(&'a self, dir: &'a Path) -> BoxFuture<'a, io::Result<Vec<DirEntryInfo>>>;
+
+    fn spawn_shell(&self, command: &str) -> Result<Child, LocalExecutionEnvError>;
+
+    fn terminate_shell<'a>(&'a self, child: &'a mut Child) -> BoxFuture<'a, ()>;
+}
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -60,200 +134,8 @@ pub enum LocalExecutionEnvError {
     },
 }
 
-#[derive(Debug, Clone)]
-pub struct LocalExecutionEnv {
-    root: PathBuf,
-}
-
-impl LocalExecutionEnv {
-    pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, LocalExecutionEnvError> {
-        let root_path = workspace_root.as_ref();
-        let canonical = std::fs::canonicalize(root_path).map_err(|source| {
-            LocalExecutionEnvError::InvalidWorkspaceRoot {
-                path: root_path.to_path_buf(),
-                source,
-            }
-        })?;
-        Ok(Self { root: canonical })
-    }
-
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub fn resolve_path(&self, requested: &str) -> Result<PathBuf, LocalExecutionEnvError> {
-        if requested.trim().is_empty() {
-            return Err(LocalExecutionEnvError::EmptyPath);
-        }
-        if requested.contains('\0') {
-            return Err(LocalExecutionEnvError::InvalidPath {
-                requested: requested.to_owned(),
-            });
-        }
-
-        let raw_path = Path::new(requested);
-        if is_sensitive_path(raw_path) {
-            return Err(LocalExecutionEnvError::SensitivePathDenied {
-                path: requested.to_owned(),
-            });
-        }
-
-        let joined = if raw_path.is_absolute() {
-            raw_path.to_path_buf()
-        } else {
-            self.root.join(raw_path)
-        };
-
-        let resolved = self.resolve_components(&joined, requested)?;
-        if !resolved.starts_with(&self.root) {
-            return Err(LocalExecutionEnvError::PathEscapesWorkspace {
-                requested: requested.to_owned(),
-                workspace_root: self.root.clone(),
-            });
-        }
-
-        let rel = resolved
-            .strip_prefix(&self.root)
-            .unwrap_or(resolved.as_path());
-        if is_sensitive_path(rel) {
-            return Err(LocalExecutionEnvError::SensitivePathDenied {
-                path: requested.to_owned(),
-            });
-        }
-
-        Ok(resolved)
-    }
-
-    #[must_use]
-    pub fn display_relative(&self, canonical: &Path) -> String {
-        canonical.strip_prefix(&self.root).map_or_else(
-            |_| canonical.display().to_string(),
-            |rel| rel.display().to_string(),
-        )
-    }
-
-    pub fn spawn_shell(&self, command: &str) -> Result<Child, LocalExecutionEnvError> {
-        let mut cmd = build_shell_command(command);
-        cmd.current_dir(&self.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for var in STRIPPED_ENV_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.spawn()
-            .map_err(|source| LocalExecutionEnvError::SpawnFailed {
-                command: command.to_owned(),
-                source,
-            })
-    }
-
-    fn resolve_components(
-        &self,
-        joined: &Path,
-        requested: &str,
-    ) -> Result<PathBuf, LocalExecutionEnvError> {
-        let mut current = PathBuf::new();
-        let mut missing = false;
-
-        for component in joined.components() {
-            match component {
-                Component::Prefix(prefix) => {
-                    current.push(prefix.as_os_str());
-                }
-                Component::RootDir => {
-                    current.push(component.as_os_str());
-                }
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !missing {
-                        current = self.canonicalize_or_escape(&current, requested)?;
-                    }
-                    if !current.pop() {
-                        return Err(LocalExecutionEnvError::PathEscapesWorkspace {
-                            requested: requested.to_owned(),
-                            workspace_root: self.root.clone(),
-                        });
-                    }
-                    if missing && current.exists() {
-                        current = self.canonicalize_or_escape(&current, requested)?;
-                        missing = false;
-                    }
-                }
-                Component::Normal(segment) => {
-                    current.push(segment);
-                    if !missing {
-                        missing = self.canonicalize_if_symlink(&mut current, requested)?;
-                    }
-                }
-            }
-        }
-
-        if !missing {
-            current = self.canonicalize_or_escape(&current, requested)?;
-        }
-
-        Ok(current)
-    }
-
-    fn canonicalize_or_escape(
-        &self,
-        path: &Path,
-        requested: &str,
-    ) -> Result<PathBuf, LocalExecutionEnvError> {
-        std::fs::canonicalize(path).map_err(|source| {
-            if source.kind() == io::ErrorKind::NotFound {
-                LocalExecutionEnvError::PathEscapesWorkspace {
-                    requested: requested.to_owned(),
-                    workspace_root: self.root.clone(),
-                }
-            } else {
-                LocalExecutionEnvError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                }
-            }
-        })
-    }
-
-    fn canonicalize_if_symlink(
-        &self,
-        current: &mut PathBuf,
-        requested: &str,
-    ) -> Result<bool, LocalExecutionEnvError> {
-        match std::fs::symlink_metadata(&*current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    *current = self.canonicalize_or_escape(current, requested)?;
-                }
-                Ok(false)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(source) => Err(LocalExecutionEnvError::Io {
-                path: current.clone(),
-                source,
-            }),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn build_shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c").arg(command);
-    cmd
-}
-
-#[cfg(windows)]
-fn build_shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("cmd");
-    cmd.arg("/C").arg(command);
-    cmd
-}
-
-pub(crate) fn is_sensitive_path(path: &Path) -> bool {
+#[must_use]
+pub fn is_sensitive_path(path: &Path) -> bool {
     let segments: Vec<String> = path
         .components()
         .filter_map(|comp| match comp {
@@ -265,27 +147,38 @@ pub(crate) fn is_sensitive_path(path: &Path) -> bool {
         })
         .collect();
 
-    for pair in segments.windows(2) {
-        if let [first, second] = pair
-            && first == ".git"
-            && second == "hooks"
-        {
-            return true;
-        }
-    }
-
-    if segments.iter().any(|seg| is_env_segment(seg)) {
+    if segments.iter().any(|seg| seg == ".git") {
         return true;
     }
-
-    if let Some(file_name) = segments.last() {
-        return is_sensitive_file_name(file_name);
+    if segments.iter().any(|seg| is_sensitive_env_or_dotfile(seg)) {
+        return true;
     }
-
-    false
+    segments
+        .last()
+        .is_some_and(|file_name| is_sensitive_file_name(file_name))
 }
 
-fn is_env_segment(lower_name: &str) -> bool {
+#[must_use]
+pub fn is_secret_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if STRIPPED_ENV_VARS.contains(&upper.as_str()) {
+        return true;
+    }
+    if upper == "DATABASE_URL" || upper.contains("_SECRET") {
+        return true;
+    }
+    SECRET_ENV_SUFFIXES
+        .iter()
+        .any(|suffix| upper.ends_with(suffix))
+}
+
+fn is_sensitive_env_or_dotfile(lower_name: &str) -> bool {
+    if SENSITIVE_FILE_NAMES.contains(&lower_name) {
+        return true;
+    }
+    if ALLOWED_ENV_EXAMPLES.contains(&lower_name) {
+        return false;
+    }
     lower_name == ".env" || lower_name.starts_with(".env.")
 }
 

@@ -8,12 +8,18 @@ use reqwest::Url;
 use reqwest::header::HeaderValue;
 use thiserror::Error;
 
+use crate::compat::{
+    OpenAiApiMode, OpenAiCompat, default_api_mode_for_url, is_known_reasoning_model,
+};
+use crate::pricing::ModelPricing;
+
 pub const DEFAULT_OPENAI_API: &str = "openai-completions";
+pub const DEFAULT_OPENAI_RESPONSES_API: &str = "openai-responses";
 pub const DEFAULT_OPENAI_PROVIDER: &str = "openai";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
-pub const DEFAULT_OPENAI_CONTEXT_WINDOW: usize = 128_000;
-pub const DEFAULT_OPENAI_MAX_OUTPUT_TOKENS: usize = 16_384;
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6-luna";
+pub const DEFAULT_OPENAI_CONTEXT_WINDOW: usize = 272_000;
+pub const DEFAULT_OPENAI_MAX_OUTPUT_TOKENS: usize = 128_000;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -64,6 +70,9 @@ pub struct OpenAiConfig {
     api_key: Option<String>,
     base_url: Url,
     default_model: ModelRef,
+    api_mode: OpenAiApiMode,
+    compat: Option<OpenAiCompat>,
+    pricing: Option<ModelPricing>,
     context_window: usize,
     max_output_tokens: usize,
     supports_reasoning: bool,
@@ -100,18 +109,41 @@ impl OpenAiConfig {
         let loopback = is_loopback_host(&parsed_url);
         let validated_key = validate_api_key(api_key, &parsed_url, loopback)?;
         let parsed_model = parse_model_ref(default_model.as_ref())?;
+        let api_mode = default_api_mode_for_url(&parsed_url);
+        let supports_reasoning = is_known_reasoning_model(parsed_model.model_id());
 
         Ok(Self {
             api_key: validated_key,
             base_url: parsed_url,
             default_model: parsed_model,
+            api_mode,
+            compat: None,
+            pricing: None,
             context_window: DEFAULT_OPENAI_CONTEXT_WINDOW,
             max_output_tokens: DEFAULT_OPENAI_MAX_OUTPUT_TOKENS,
-            supports_reasoning: false,
+            supports_reasoning,
             input_modalities: vec![ModelInputModality::Text, ModelInputModality::Image],
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
+    }
+
+    #[must_use]
+    pub const fn with_api_mode(mut self, api_mode: OpenAiApiMode) -> Self {
+        self.api_mode = api_mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_compat(mut self, compat: OpenAiCompat) -> Self {
+        self.compat = Some(compat);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_pricing(mut self, pricing: ModelPricing) -> Self {
+        self.pricing = Some(pricing);
+        self
     }
 
     #[must_use]
@@ -166,6 +198,33 @@ impl OpenAiConfig {
     }
 
     #[must_use]
+    pub const fn api_mode(&self) -> OpenAiApiMode {
+        self.api_mode
+    }
+
+    #[must_use]
+    pub const fn compat(&self) -> Option<OpenAiCompat> {
+        self.compat
+    }
+
+    #[must_use]
+    pub fn effective_compat(&self, model_id: &str) -> OpenAiCompat {
+        self.compat
+            .unwrap_or_else(|| OpenAiCompat::for_endpoint(&self.base_url, model_id))
+    }
+
+    #[must_use]
+    pub const fn pricing(&self) -> Option<ModelPricing> {
+        self.pricing
+    }
+
+    #[must_use]
+    pub fn effective_pricing(&self, model_id: &str) -> Option<ModelPricing> {
+        self.pricing
+            .or_else(|| ModelPricing::for_openai_model(model_id))
+    }
+
+    #[must_use]
     pub const fn context_window(&self) -> usize {
         self.context_window
     }
@@ -197,11 +256,19 @@ impl OpenAiConfig {
 
     #[must_use]
     pub fn chat_completions_url(&self) -> Url {
+        self.join_endpoint_url("/chat/completions")
+    }
+
+    #[must_use]
+    pub fn responses_url(&self) -> Url {
+        self.join_endpoint_url("/responses")
+    }
+
+    fn join_endpoint_url(&self, suffix: &str) -> Url {
         let mut path = self.base_url.path().trim_end_matches('/').to_owned();
-        path.push_str("/chat/completions");
+        path.push_str(suffix);
         let mut url = self.base_url.clone();
         url.set_path(&path);
-        url.set_query(None);
         url.set_fragment(None);
         url
     }
@@ -215,8 +282,11 @@ impl fmt::Debug for OpenAiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiConfig")
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("base_url", &self.base_url.as_str())
+            .field("base_url", &redact_url_for_debug(&self.base_url))
             .field("default_model", &self.default_model)
+            .field("api_mode", &self.api_mode)
+            .field("compat", &self.compat)
+            .field("pricing", &self.pricing)
             .field("context_window", &self.context_window)
             .field("max_output_tokens", &self.max_output_tokens)
             .field("supports_reasoning", &self.supports_reasoning)
@@ -225,6 +295,19 @@ impl fmt::Debug for OpenAiConfig {
             .field("request_timeout", &self.request_timeout)
             .finish()
     }
+}
+
+pub(crate) fn redact_url_for_debug(url: &Url) -> String {
+    let mut redacted = url.clone();
+    if !redacted.username().is_empty() || redacted.password().is_some() {
+        let _ignored_user = redacted.set_username("REDACTED");
+        let _ignored_pass = redacted.set_password(Some("REDACTED"));
+    }
+    if redacted.query().is_some() {
+        redacted.set_query(Some("[REDACTED]"));
+    }
+    redacted.set_fragment(None);
+    redacted.into()
 }
 
 fn read_optional_env(
@@ -241,12 +324,12 @@ fn read_optional_env(
 fn parse_and_validate_base_url(raw: &str) -> Result<Url, OpenAiConfigError> {
     let trimmed = raw.trim();
     let url = Url::parse(trimmed).map_err(|err| OpenAiConfigError::InvalidBaseUrl {
-        url: raw.to_owned(),
+        url: redact_raw_url(raw),
         detail: err.to_string(),
     })?;
     if url.host().is_none() {
         return Err(OpenAiConfigError::InvalidBaseUrl {
-            url: raw.to_owned(),
+            url: redact_url_for_debug(&url),
             detail: "URL must include a host".to_owned(),
         });
     }
@@ -254,12 +337,19 @@ fn parse_and_validate_base_url(raw: &str) -> Result<Url, OpenAiConfigError> {
         "https" => Ok(url),
         "http" if is_loopback_host(&url) => Ok(url),
         "http" => Err(OpenAiConfigError::InsecureBaseUrl {
-            url: raw.to_owned(),
+            url: redact_url_for_debug(&url),
         }),
         other => Err(OpenAiConfigError::InvalidBaseUrl {
-            url: raw.to_owned(),
+            url: redact_url_for_debug(&url),
             detail: format!("unsupported URL scheme `{other}`"),
         }),
+    }
+}
+
+fn redact_raw_url(raw: &str) -> String {
+    match Url::parse(raw.trim()) {
+        Ok(url) => redact_url_for_debug(&url),
+        Err(_) => "<unparsable-url>".to_owned(),
     }
 }
 
@@ -290,7 +380,7 @@ fn validate_api_key(
     match api_key {
         None if is_loopback => Ok(None),
         None => Err(OpenAiConfigError::MissingApiKey {
-            url: url.as_str().to_owned(),
+            url: redact_url_for_debug(url),
         }),
         Some(raw) => {
             let trimmed = raw.trim();

@@ -14,6 +14,13 @@ impl SseEvent {
     pub fn is_done(&self) -> bool {
         self.data == "[DONE]"
     }
+
+    #[must_use]
+    pub fn is_error_event(&self) -> bool {
+        self.event
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("error"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -120,12 +127,19 @@ impl SseParser {
     }
 
     fn finalize_line(&mut self) -> Result<Option<SseEvent>, SseParseError> {
-        let raw_line = std::mem::take(&mut self.line_buf);
+        let result = self.parse_current_line();
+        self.line_buf.clear();
+        result
+    }
+
+    fn parse_current_line(&mut self) -> Result<Option<SseEvent>, SseParseError> {
         let stripped = if self.at_stream_start {
             self.at_stream_start = false;
-            raw_line.strip_prefix(&UTF8_BOM).unwrap_or(&raw_line)
+            self.line_buf
+                .strip_prefix(&UTF8_BOM)
+                .unwrap_or(&self.line_buf)
         } else {
-            &raw_line
+            &self.line_buf
         };
 
         let line = std::str::from_utf8(stripped).map_err(|err| SseParseError::InvalidUtf8 {
@@ -141,43 +155,15 @@ impl SseParser {
 
         let (field, raw_value) = line.split_once(':').unwrap_or((line, ""));
         let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
-        self.apply_field(field, value)?;
+        apply_field(
+            field,
+            value,
+            self.max_event_bytes,
+            &mut self.event_bytes,
+            &mut self.event_name,
+            &mut self.data_lines,
+        )?;
         Ok(None)
-    }
-
-    fn apply_field(&mut self, field: &str, value: &str) -> Result<(), SseParseError> {
-        match field {
-            "data" => {
-                let sep_len = usize::from(!self.data_lines.is_empty());
-                let next_bytes = self
-                    .event_bytes
-                    .saturating_add(sep_len)
-                    .saturating_add(value.len());
-                if next_bytes > self.max_event_bytes {
-                    return Err(SseParseError::EventTooLarge {
-                        max_bytes: self.max_event_bytes,
-                    });
-                }
-                self.event_bytes = next_bytes;
-                self.data_lines.push(value.to_owned());
-            }
-            "event" => {
-                let prev_len = self.event_name.as_ref().map_or(0, String::len);
-                let next_bytes = self
-                    .event_bytes
-                    .saturating_sub(prev_len)
-                    .saturating_add(value.len());
-                if next_bytes > self.max_event_bytes {
-                    return Err(SseParseError::EventTooLarge {
-                        max_bytes: self.max_event_bytes,
-                    });
-                }
-                self.event_bytes = next_bytes;
-                self.event_name = Some(value.to_owned());
-            }
-            _ => {}
-        }
-        Ok(())
     }
 
     fn take_event(&mut self) -> Option<SseEvent> {
@@ -186,7 +172,48 @@ impl SseParser {
         if self.data_lines.is_empty() {
             return None;
         }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
+        let data = self.data_lines.join("\n");
+        self.data_lines.clear();
         Some(SseEvent { event, data })
     }
+}
+
+fn apply_field(
+    field: &str,
+    value: &str,
+    max_event_bytes: usize,
+    event_bytes: &mut usize,
+    event_name: &mut Option<String>,
+    data_lines: &mut Vec<String>,
+) -> Result<(), SseParseError> {
+    match field {
+        "data" => {
+            let sep_len = usize::from(!data_lines.is_empty());
+            let next_bytes = event_bytes
+                .saturating_add(sep_len)
+                .saturating_add(value.len());
+            if next_bytes > max_event_bytes {
+                return Err(SseParseError::EventTooLarge {
+                    max_bytes: max_event_bytes,
+                });
+            }
+            *event_bytes = next_bytes;
+            data_lines.push(value.to_owned());
+        }
+        "event" => {
+            let prev_len = event_name.as_ref().map_or(0, String::len);
+            let next_bytes = event_bytes
+                .saturating_sub(prev_len)
+                .saturating_add(value.len());
+            if next_bytes > max_event_bytes {
+                return Err(SseParseError::EventTooLarge {
+                    max_bytes: max_event_bytes,
+                });
+            }
+            *event_bytes = next_bytes;
+            *event_name = Some(value.to_owned());
+        }
+        _ => {}
+    }
+    Ok(())
 }

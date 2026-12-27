@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use self::support::{
-    build_current_thread_runtime, entry_draft, live_doc_spec, open_seeded_wal_session,
-    seed_conv_and_doc,
+    build_current_thread_runtime, build_multi_thread_runtime, entry_draft, live_doc_spec,
+    open_seeded_wal_session, seed_conv_and_doc, seed_idle_conversations_disk,
 };
 
 #[global_allocator]
@@ -135,7 +135,7 @@ fn sqlite_wal_concurrent_commit_and_read_pool(bencher: divan::Bencher<'_, '_>, c
     };
     bencher
         .with_inputs(|| {
-            let rt = build_current_thread_runtime();
+            let rt = build_multi_thread_runtime(4);
             let (storage, session, temp) = open_seeded_wal_session("read-pool", 200);
             (rt, storage, session, temp)
         })
@@ -201,7 +201,7 @@ fn sqlite_wal_session_read_and_commit_contention(
     };
     bencher
         .with_inputs(|| {
-            let rt = build_current_thread_runtime();
+            let rt = build_multi_thread_runtime(4);
             let (storage, session, temp) = open_seeded_wal_session("session-rw", 200);
             (rt, storage, session, temp)
         })
@@ -407,5 +407,32 @@ fn sqlite_doc_change_after_load_no_rev_idx(bencher: divan::Bencher<'_, '_>, revi
             storage
                 .commit(&[&batch], &mut |_, _| {})
                 .expect("doc change no rev_idx")
+        });
+}
+
+#[divan::bench(sample_count = 10, sample_size = 1)]
+fn sqlite_cold_open_500_idle_conversations(bencher: divan::Bencher<'_, '_>) {
+    bencher
+        .with_inputs(|| {
+            let rt = build_current_thread_runtime();
+            let temp = seed_idle_conversations_disk("cold-open-500", 500);
+            (rt, temp)
+        })
+        .bench_values(|(rt, temp)| {
+            let _enter = rt.enter();
+            let storage: Arc<dyn Storage> =
+                Arc::new(SqliteStorage::open_file(temp.path()).expect("reopen wal sqlite"));
+            let clock = Arc::new(pcode_backend_core::SimClock::new(10_000));
+            let session = pcode_durable_engine::Session::open(
+                storage,
+                pcode_durable_engine::SessionOptions {
+                    clock,
+                    read_only: false,
+                    document_retention_ms: 600_000,
+                    default_persist_within_ms: 500,
+                },
+            )
+            .expect("cold open session");
+            (rt, temp, session)
         });
 }

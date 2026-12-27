@@ -16,6 +16,7 @@ workspace = true
 pcode-backend-runtime.workspace = true
 pcode-coding-std.workspace = true
 pcode-contracts-core.workspace = true
+pcode-durable-engine.workspace = true
 pcode-extension.workspace = true
 pcode-harness-adapters.workspace = true
 pcode-harness-domain.workspace = true
@@ -25,7 +26,7 @@ pcode-model-providers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }

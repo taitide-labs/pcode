@@ -7,21 +7,18 @@ use pcode_extension::{
 };
 use serde_json::json;
 
-use crate::env::LocalExecutionEnv;
+use crate::env::ExecutionEnv;
 use crate::mutation_queue::FileMutationQueue;
-use crate::tools::{error_result, path_subject, text_result_with_details, write_file_atomic};
+use crate::tools::{error_result, path_subject, text_result_with_details};
 
 #[derive(Debug)]
 pub(crate) struct WriteTool {
-    env: Arc<LocalExecutionEnv>,
+    env: Arc<dyn ExecutionEnv>,
     mutation_queue: Arc<FileMutationQueue>,
 }
 
 impl WriteTool {
-    pub(crate) const fn new(
-        env: Arc<LocalExecutionEnv>,
-        mutation_queue: Arc<FileMutationQueue>,
-    ) -> Self {
+    pub(crate) fn new(env: Arc<dyn ExecutionEnv>, mutation_queue: Arc<FileMutationQueue>) -> Self {
         Self {
             env,
             mutation_queue,
@@ -33,7 +30,7 @@ impl ToolHandler for WriteTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "write".to_owned(),
-            description: "Writes UTF-8 content to a file inside the workspace, creating parent directories if needed.".to_owned(),
+            description: "Writes UTF-8 content to a file inside the workspace, creating parent directories if needed and preserving existing file permissions.".to_owned(),
             parameters_schema: json!({
                 "type": "object",
                 "required": ["path", "content"],
@@ -77,7 +74,7 @@ impl ToolHandler for WriteTool {
 
             let _guard = mutation_queue.lock(&resolved).await;
             let bytes = body.len();
-            if let Err(err) = write_file_atomic(&resolved, body.as_bytes()).await {
+            if let Err(err) = env.write_file_atomic(&resolved, body.as_bytes()).await {
                 return Ok(error_result(format!(
                     "failed to write `{requested}`: {err}"
                 )));

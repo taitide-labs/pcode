@@ -6,3 +6,5 @@ mod concurrency_context_trust;
 mod helpers;
 #[path = "coding_std_redteam/path_and_secrets.rs"]
 mod path_and_secrets;
+#[path = "coding_std_redteam/tools_overhaul.rs"]
+mod tools_overhaul;

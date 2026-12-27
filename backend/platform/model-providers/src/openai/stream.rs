@@ -1,113 +1,30 @@
 use std::collections::BTreeMap;
 
-use pcode_delta::{JsonObject, JsonValue};
 use pcode_model::{
-    AssistantContentBlock, AssistantMessage, AssistantStopReason, ModelCost, ModelInfo,
-    ModelProviderError, ModelResponse, ModelStreamEvent, ModelStreamSink, ModelUsage, TextBlock,
-    ThinkingBlock, ToolCallBlock,
+    AssistantContentBlock, AssistantMessage, ModelInfo, ModelProviderError, ModelResponse,
+    ModelStreamEvent, ModelStreamSink, ModelUsage, TextBlock, ThinkingBlock, ToolCallBlock,
 };
-use serde::Deserialize;
 
-use super::error::classify_stream_error;
+use super::wire::{
+    WireChunk, WireDelta, WireToolCallDelta, decode_sse_error_event, map_finish_reason, map_usage,
+};
 use crate::config::DEFAULT_OPENAI_API;
+use crate::error::{classify_stream_error, is_silent_overflow};
+use crate::http::parse_tool_arguments;
+use crate::pricing::ModelPricing;
+use crate::sse::SseEvent;
 
-#[derive(Debug, Deserialize)]
-struct WireChunk {
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    choices: Vec<WireChoice>,
-    #[serde(default)]
-    usage: Option<WireUsage>,
-    #[serde(default)]
-    error: Option<WireError>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveBlock {
+    Thinking(usize),
+    Text(usize),
+    ToolCall,
 }
 
-#[derive(Debug, Deserialize)]
-struct WireError {
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireChoice {
-    #[serde(default)]
-    delta: Option<WireDelta>,
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireDelta {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    reasoning_content: Option<String>,
-    #[serde(default)]
-    reasoning: Option<String>,
-    #[serde(default)]
-    tool_calls: Vec<WireToolCallDelta>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireToolCallDelta {
-    index: usize,
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    function: Option<WireFunctionDelta>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireFunctionDelta {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    arguments: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireUsage {
-    #[serde(default)]
-    prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-    #[serde(default)]
-    total_tokens: u64,
-    #[serde(default)]
-    prompt_tokens_details: Option<WirePromptTokensDetails>,
-    #[serde(default)]
-    completion_tokens_details: Option<WireCompletionTokensDetails>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WirePromptTokensDetails {
-    #[serde(default)]
-    cached_tokens: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireCompletionTokensDetails {
-    #[serde(default)]
-    reasoning_tokens: Option<u64>,
-}
-
-enum BlockSlotKind {
-    Text,
-    Thinking,
+enum CompletedBlock {
+    Text(String),
+    Thinking(String),
     ToolCall(usize),
-}
-
-struct TextSlot {
-    content_index: usize,
-    text: String,
-}
-
-struct ThinkingSlot {
-    content_index: usize,
-    thinking: String,
 }
 
 struct ToolSlot {
@@ -121,28 +38,38 @@ struct ToolSlot {
 pub(crate) struct StreamAccumulator {
     provider: String,
     model_id: String,
+    context_window: usize,
+    expect_usage: bool,
+    pricing: Option<ModelPricing>,
     observed_model: Option<String>,
-    block_order: Vec<BlockSlotKind>,
-    text_slot: Option<TextSlot>,
-    thinking_slot: Option<ThinkingSlot>,
+    active_block: Option<ActiveBlock>,
+    blocks: Vec<CompletedBlock>,
     tool_slots: BTreeMap<usize, ToolSlot>,
+    tool_key_by_id: BTreeMap<String, usize>,
+    next_tool_key: usize,
     finish_reason: Option<String>,
     usage: ModelUsage,
+    saw_usage: bool,
     saw_done: bool,
 }
 
 impl StreamAccumulator {
-    pub(crate) fn new(info: &ModelInfo) -> Self {
+    pub(crate) fn new(info: &ModelInfo, expect_usage: bool, pricing: Option<ModelPricing>) -> Self {
         Self {
             provider: info.provider.clone(),
             model_id: info.model_id.clone(),
+            context_window: info.context_window,
+            expect_usage,
+            pricing,
             observed_model: None,
-            block_order: Vec::new(),
-            text_slot: None,
-            thinking_slot: None,
+            active_block: None,
+            blocks: Vec::new(),
             tool_slots: BTreeMap::new(),
+            tool_key_by_id: BTreeMap::new(),
+            next_tool_key: 0,
             finish_reason: None,
             usage: ModelUsage::default(),
+            saw_usage: false,
             saw_done: false,
         }
     }
@@ -151,11 +78,22 @@ impl StreamAccumulator {
         self.saw_done = true;
     }
 
-    pub(crate) const fn is_complete(&self) -> bool {
-        self.saw_done || self.finish_reason.is_some()
+    pub(crate) async fn ingest_event(
+        &mut self,
+        event: &SseEvent,
+        sink: &ModelStreamSink,
+    ) -> Result<(), ModelProviderError> {
+        let trimmed = event.data.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if event.is_error_event() {
+            return Err(decode_sse_error_event(trimmed));
+        }
+        self.ingest_data(trimmed, sink).await
     }
 
-    pub(crate) async fn ingest_data(
+    async fn ingest_data(
         &mut self,
         data: &str,
         sink: &ModelStreamSink,
@@ -176,32 +114,40 @@ impl StreamAccumulator {
         }
 
         if let Some(usage) = chunk.usage {
-            self.usage = map_usage(usage);
+            self.usage = map_usage(usage, self.pricing);
+            self.saw_usage = true;
         }
 
-        for choice in chunk.choices {
-            if let Some(reason) = choice.finish_reason
-                && !reason.is_empty()
-            {
-                self.finish_reason = Some(reason);
-            }
-            if let Some(delta) = choice.delta {
-                self.ingest_delta(delta, sink).await?;
-            }
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return Ok(());
+        };
+
+        if !self.saw_usage
+            && let Some(usage) = choice.usage
+        {
+            self.usage = map_usage(usage, self.pricing);
+            self.saw_usage = true;
+        }
+
+        if let Some(reason) = choice.finish_reason
+            && !reason.is_empty()
+        {
+            self.finish_reason = Some(reason);
+        }
+
+        if let Some(delta) = choice.delta {
+            self.ingest_delta(delta, sink).await;
         }
 
         Ok(())
     }
 
-    async fn ingest_delta(
-        &mut self,
-        delta: WireDelta,
-        sink: &ModelStreamSink,
-    ) -> Result<(), ModelProviderError> {
-        let reasoning = delta.reasoning_content.or(delta.reasoning);
-        if let Some(reasoning_delta) = reasoning
-            && !reasoning_delta.is_empty()
-        {
+    async fn ingest_delta(&mut self, delta: WireDelta, sink: &ModelStreamSink) {
+        let reasoning = delta
+            .reasoning_content
+            .filter(|s| !s.is_empty())
+            .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
+        if let Some(reasoning_delta) = reasoning {
             self.push_thinking(reasoning_delta, sink).await;
         }
 
@@ -214,21 +160,31 @@ impl StreamAccumulator {
         for tool_delta in delta.tool_calls {
             self.push_tool_delta(tool_delta, sink).await;
         }
+    }
 
-        Ok(())
+    async fn close_active_text_or_thinking(&mut self, sink: &ModelStreamSink) {
+        match self.active_block.take() {
+            Some(ActiveBlock::Text(idx)) => {
+                sink(ModelStreamEvent::TextEnd { content_index: idx }).await;
+            }
+            Some(ActiveBlock::Thinking(idx)) => {
+                sink(ModelStreamEvent::ThinkingEnd { content_index: idx }).await;
+            }
+            Some(ActiveBlock::ToolCall) | None => {}
+        }
     }
 
     async fn push_thinking(&mut self, delta: String, sink: &ModelStreamSink) {
-        let content_index = if let Some(ref mut slot) = self.thinking_slot {
-            slot.thinking.push_str(&delta);
-            slot.content_index
+        let content_index = if let Some(ActiveBlock::Thinking(idx)) = self.active_block {
+            if let Some(CompletedBlock::Thinking(buf)) = self.blocks.get_mut(idx) {
+                buf.push_str(&delta);
+            }
+            idx
         } else {
-            let idx = self.block_order.len();
-            self.block_order.push(BlockSlotKind::Thinking);
-            self.thinking_slot = Some(ThinkingSlot {
-                content_index: idx,
-                thinking: delta.clone(),
-            });
+            self.close_active_text_or_thinking(sink).await;
+            let idx = self.blocks.len();
+            self.blocks.push(CompletedBlock::Thinking(delta.clone()));
+            self.active_block = Some(ActiveBlock::Thinking(idx));
             idx
         };
         sink(ModelStreamEvent::ThinkingDelta {
@@ -239,16 +195,16 @@ impl StreamAccumulator {
     }
 
     async fn push_text(&mut self, delta: String, sink: &ModelStreamSink) {
-        let content_index = if let Some(ref mut slot) = self.text_slot {
-            slot.text.push_str(&delta);
-            slot.content_index
+        let content_index = if let Some(ActiveBlock::Text(idx)) = self.active_block {
+            if let Some(CompletedBlock::Text(buf)) = self.blocks.get_mut(idx) {
+                buf.push_str(&delta);
+            }
+            idx
         } else {
-            let idx = self.block_order.len();
-            self.block_order.push(BlockSlotKind::Text);
-            self.text_slot = Some(TextSlot {
-                content_index: idx,
-                text: delta.clone(),
-            });
+            self.close_active_text_or_thinking(sink).await;
+            let idx = self.blocks.len();
+            self.blocks.push(CompletedBlock::Text(delta.clone()));
+            self.active_block = Some(ActiveBlock::Text(idx));
             idx
         };
         sink(ModelStreamEvent::TextDelta {
@@ -258,11 +214,44 @@ impl StreamAccumulator {
         .await;
     }
 
+    fn resolve_tool_key(&mut self, tool_delta: &WireToolCallDelta) -> usize {
+        if let Some(idx) = tool_delta.index {
+            if let Some(id) = tool_delta.id.as_deref()
+                && !id.is_empty()
+            {
+                self.tool_key_by_id.insert(id.to_owned(), idx);
+            }
+            if idx >= self.next_tool_key {
+                self.next_tool_key = idx.saturating_add(1);
+            }
+            return idx;
+        }
+        if let Some(id) = tool_delta.id.as_deref()
+            && !id.is_empty()
+            && let Some(&existing) = self.tool_key_by_id.get(id)
+        {
+            return existing;
+        }
+        let allocated = self.next_tool_key;
+        self.next_tool_key = self.next_tool_key.saturating_add(1);
+        if let Some(id) = tool_delta.id.as_deref()
+            && !id.is_empty()
+        {
+            self.tool_key_by_id.insert(id.to_owned(), allocated);
+        }
+        allocated
+    }
+
     async fn push_tool_delta(&mut self, tool_delta: WireToolCallDelta, sink: &ModelStreamSink) {
-        let next_idx = self.block_order.len();
-        let slot = self.tool_slots.entry(tool_delta.index).or_insert_with(|| {
-            self.block_order
-                .push(BlockSlotKind::ToolCall(tool_delta.index));
+        if !matches!(self.active_block, Some(ActiveBlock::ToolCall)) {
+            self.close_active_text_or_thinking(sink).await;
+            self.active_block = Some(ActiveBlock::ToolCall);
+        }
+
+        let key = self.resolve_tool_key(&tool_delta);
+        let next_idx = self.blocks.len();
+        let slot = self.tool_slots.entry(key).or_insert_with(|| {
+            self.blocks.push(CompletedBlock::ToolCall(key));
             ToolSlot {
                 content_index: next_idx,
                 id: String::new(),
@@ -274,6 +263,7 @@ impl StreamAccumulator {
 
         if let Some(id) = tool_delta.id
             && !id.is_empty()
+            && slot.id.is_empty()
         {
             slot.id = id;
         }
@@ -281,9 +271,10 @@ impl StreamAccumulator {
         let mut arg_chunk = None;
         if let Some(function) = tool_delta.function {
             if let Some(name) = function.name
+                && slot.name.is_empty()
                 && !name.is_empty()
             {
-                slot.name.push_str(&name);
+                slot.name = name;
             }
             if let Some(arguments) = function.arguments
                 && !arguments.is_empty()
@@ -293,93 +284,32 @@ impl StreamAccumulator {
             }
         }
 
-        if !slot.started && !slot.id.is_empty() && !slot.name.is_empty() {
-            slot.started = true;
-            sink(ModelStreamEvent::ToolCallStart {
-                content_index: slot.content_index,
-                id: slot.id.clone(),
-                name: slot.name.clone(),
-            })
-            .await;
-            if !slot.raw_arguments.is_empty() {
-                sink(ModelStreamEvent::ToolCallDelta {
-                    content_index: slot.content_index,
-                    id: slot.id.clone(),
-                    arguments_delta: slot.raw_arguments.clone(),
-                })
-                .await;
-            }
-        } else if slot.started
-            && let Some(arguments_delta) = arg_chunk
-        {
-            sink(ModelStreamEvent::ToolCallDelta {
-                content_index: slot.content_index,
-                id: slot.id.clone(),
-                arguments_delta,
-            })
-            .await;
-        }
+        emit_tool_delta_events(slot, arg_chunk, sink).await;
     }
 
     pub(crate) async fn finalize(
         mut self,
         sink: &ModelStreamSink,
     ) -> Result<ModelResponse, ModelProviderError> {
-        if !self.is_complete() {
-            return Err(ModelProviderError::retryable(
-                "upstream SSE stream ended before finish_reason or [DONE]",
-            ));
-        }
+        self.validate_stream_completion()?;
+        self.close_active_text_or_thinking(sink).await;
 
         let has_tool_calls = !self.tool_slots.is_empty();
-        let mut content = Vec::with_capacity(self.block_order.len());
+        let mut content = Vec::with_capacity(self.blocks.len());
 
-        for kind in self.block_order {
-            match kind {
-                BlockSlotKind::Text => {
-                    if let Some(slot) = self.text_slot.take() {
-                        sink(ModelStreamEvent::TextEnd {
-                            content_index: slot.content_index,
-                        })
-                        .await;
-                        content.push(AssistantContentBlock::Text(TextBlock::new(slot.text)));
-                    }
+        for block in self.blocks {
+            match block {
+                CompletedBlock::Text(text) => {
+                    content.push(AssistantContentBlock::Text(TextBlock::new(text)));
                 }
-                BlockSlotKind::Thinking => {
-                    if let Some(slot) = self.thinking_slot.take() {
-                        sink(ModelStreamEvent::ThinkingEnd {
-                            content_index: slot.content_index,
-                        })
-                        .await;
-                        content.push(AssistantContentBlock::Thinking(ThinkingBlock::new(
-                            slot.thinking,
-                        )));
-                    }
+                CompletedBlock::Thinking(thinking) => {
+                    content.push(AssistantContentBlock::Thinking(ThinkingBlock::new(
+                        thinking,
+                    )));
                 }
-                BlockSlotKind::ToolCall(tc_idx) => {
-                    if let Some(mut slot) = self.tool_slots.remove(&tc_idx) {
-                        if !slot.started {
-                            slot.started = true;
-                            sink(ModelStreamEvent::ToolCallStart {
-                                content_index: slot.content_index,
-                                id: slot.id.clone(),
-                                name: slot.name.clone(),
-                            })
-                            .await;
-                            if !slot.raw_arguments.is_empty() {
-                                sink(ModelStreamEvent::ToolCallDelta {
-                                    content_index: slot.content_index,
-                                    id: slot.id.clone(),
-                                    arguments_delta: slot.raw_arguments.clone(),
-                                })
-                                .await;
-                            }
-                        }
-                        sink(ModelStreamEvent::ToolCallEnd {
-                            content_index: slot.content_index,
-                            id: slot.id.clone(),
-                        })
-                        .await;
+                CompletedBlock::ToolCall(key) => {
+                    if let Some(mut slot) = self.tool_slots.remove(&key) {
+                        finalize_tool_slot(&mut slot, sink).await;
                         let (arguments, arguments_error) =
                             parse_tool_arguments(&slot.raw_arguments);
                         content.push(AssistantContentBlock::ToolCall(ToolCallBlock {
@@ -396,9 +326,16 @@ impl StreamAccumulator {
         }
 
         let (stop_reason, error_message) =
-            map_finish_reason(self.finish_reason.as_deref(), has_tool_calls);
-        let model = self.observed_model.unwrap_or(self.model_id);
+            map_finish_reason(self.finish_reason.as_deref(), has_tool_calls)?;
 
+        if is_silent_overflow(&self.usage, self.context_window, stop_reason) {
+            return Err(ModelProviderError::context_overflow(format!(
+                "prompt token count exceeded model context window ({})",
+                self.context_window
+            )));
+        }
+
+        let model = self.observed_model.unwrap_or(self.model_id);
         Ok(ModelResponse {
             message: AssistantMessage {
                 api: DEFAULT_OPENAI_API.to_owned(),
@@ -414,66 +351,82 @@ impl StreamAccumulator {
             },
         })
     }
-}
 
-fn parse_tool_arguments(raw: &str) -> (JsonObject, Option<String>) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (JsonObject::new(), None);
-    }
-    match serde_json::from_str::<JsonValue>(trimmed) {
-        Ok(JsonValue::Object(obj)) => (obj, None),
-        Ok(other) => (
-            JsonObject::new(),
-            Some(format!(
-                "expected JSON object for tool arguments, got {other}"
-            )),
-        ),
-        Err(err) => (
-            JsonObject::new(),
-            Some(format!("malformed tool arguments JSON: {err}")),
-        ),
-    }
-}
-
-fn map_finish_reason(
-    reason: Option<&str>,
-    has_tool_calls: bool,
-) -> (AssistantStopReason, Option<String>) {
-    match reason {
-        Some("tool_calls") => (AssistantStopReason::ToolUse, None),
-        Some("length") => (AssistantStopReason::Length, None),
-        Some("content_filter") => (
-            AssistantStopReason::Error,
-            Some("response stopped due to content_filter".to_owned()),
-        ),
-        None if has_tool_calls => (AssistantStopReason::ToolUse, None),
-        Some("stop") | None => (AssistantStopReason::Stop, None),
-        Some(other) => (
-            AssistantStopReason::Error,
-            Some(format!("unexpected finish_reason `{other}`")),
-        ),
+    fn validate_stream_completion(&self) -> Result<(), ModelProviderError> {
+        let has_any_output = !self.blocks.is_empty() || !self.tool_slots.is_empty();
+        if !self.saw_done && self.finish_reason.is_none() {
+            return Err(ModelProviderError::retryable(
+                "upstream SSE stream ended before finish_reason or [DONE]",
+            ));
+        }
+        if self.saw_done && self.finish_reason.is_none() && !has_any_output {
+            return Err(ModelProviderError::retryable(
+                "upstream SSE stream returned empty response before [DONE]",
+            ));
+        }
+        if self.expect_usage && self.finish_reason.is_some() && !self.saw_done && !self.saw_usage {
+            return Err(ModelProviderError::retryable(
+                "upstream SSE stream ended after finish_reason before usage chunk and [DONE]",
+            ));
+        }
+        Ok(())
     }
 }
 
-fn map_usage(usage: WireUsage) -> ModelUsage {
-    let cached = usage
-        .prompt_tokens_details
-        .and_then(|d| d.cached_tokens)
-        .unwrap_or(0);
-    let reasoning = usage
-        .completion_tokens_details
-        .and_then(|d| d.reasoning_tokens);
-    let input_tokens = usage.prompt_tokens.saturating_sub(cached);
-
-    ModelUsage {
-        input_tokens,
-        output_tokens: usage.completion_tokens,
-        cache_read_tokens: cached,
-        cache_write_tokens: 0,
-        cache_write_1h_tokens: None,
-        reasoning_tokens: reasoning,
-        total_tokens: usage.total_tokens,
-        cost: ModelCost::default(),
+async fn emit_tool_delta_events(
+    slot: &mut ToolSlot,
+    arg_chunk: Option<String>,
+    sink: &ModelStreamSink,
+) {
+    if !slot.started && !slot.id.is_empty() && !slot.name.is_empty() {
+        slot.started = true;
+        sink(ModelStreamEvent::ToolCallStart {
+            content_index: slot.content_index,
+            id: slot.id.clone(),
+            name: slot.name.clone(),
+        })
+        .await;
+        if !slot.raw_arguments.is_empty() {
+            sink(ModelStreamEvent::ToolCallDelta {
+                content_index: slot.content_index,
+                id: slot.id.clone(),
+                arguments_delta: slot.raw_arguments.clone(),
+            })
+            .await;
+        }
+    } else if slot.started
+        && let Some(arguments_delta) = arg_chunk
+    {
+        sink(ModelStreamEvent::ToolCallDelta {
+            content_index: slot.content_index,
+            id: slot.id.clone(),
+            arguments_delta,
+        })
+        .await;
     }
+}
+
+async fn finalize_tool_slot(slot: &mut ToolSlot, sink: &ModelStreamSink) {
+    if !slot.started {
+        slot.started = true;
+        sink(ModelStreamEvent::ToolCallStart {
+            content_index: slot.content_index,
+            id: slot.id.clone(),
+            name: slot.name.clone(),
+        })
+        .await;
+        if !slot.raw_arguments.is_empty() {
+            sink(ModelStreamEvent::ToolCallDelta {
+                content_index: slot.content_index,
+                id: slot.id.clone(),
+                arguments_delta: slot.raw_arguments.clone(),
+            })
+            .await;
+        }
+    }
+    sink(ModelStreamEvent::ToolCallEnd {
+        content_index: slot.content_index,
+        id: slot.id.clone(),
+    })
+    .await;
 }

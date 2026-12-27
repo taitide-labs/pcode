@@ -269,7 +269,7 @@ async fn agents_md_ordering_dedup_utf8_truncation_and_disable()
     let huge_utf8 = "界".repeat(DEFAULT_MAX_CONTEXT_BYTES / 2);
     std::fs::write(child.join("AGENTS.md"), &huge_utf8)?;
 
-    let ext = make_ext(&child)?;
+    let ext = CodingStdExtension::new(CodingStdConfig::new(&child).with_trust_root(&base))?;
     let ctx = StubToolCtx::default();
     let sections = ext.sections();
     let rendered = match sections.first() {
@@ -277,6 +277,17 @@ async fn agents_md_ordering_dedup_utf8_truncation_and_disable()
         None => None,
     };
     let text = rendered.unwrap_or_default();
+
+    let strict_ext = make_ext(&child)?;
+    let strict_rendered = match strict_ext.sections().first() {
+        Some(sec) => sec.render(&prompt_input(), &ctx).await,
+        None => None,
+    };
+    let strict_text = strict_rendered.unwrap_or_default();
+    assert_flag(
+        !strict_text.contains("PARENT_RULE_MARKER"),
+        "AgentsMdSectionHandler must NOT walk past default workspace trust root",
+    );
 
     let disabled_ext =
         CodingStdExtension::new(CodingStdConfig::new(&child).with_include_context_files(false))?;

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use pcode_contracts_core::ConversationId;
 use pcode_extension::SamplingTemperature;
+use pcode_model_providers::OpenAiApiMode;
 
 use crate::commands::CliError;
 
@@ -10,19 +11,23 @@ const USAGE: &str = "\
 Usage: pcode-cli [OPTIONS] [PROMPT]
 
 Options:
-  -p, --print <PROMPT>    Prompt to execute headlessly
-      --mode <text|json>  Output format (default: text)
-      --cwd <DIR>         Workspace root directory (default: current directory)
-      --db <PATH>         SQLite session database path (default: <cwd>/.pcode/session.sqlite)
-      --no-session        Run with an ephemeral in-memory session
-      --resume <ID>       Resume an existing conversation ID
-      --continue          Continue the most recent root conversation
-      --model <REF>       Model identifier (overrides PCODE_MODEL)
-      --max-tokens <N>    Maximum output tokens per turn
-      --temperature <F>   Sampling temperature
-      --trust             Mark the project directory trusted for this run
-      --no-context-files  Disable AGENTS.md / CLAUDE.md discovery
-  -h, --help              Show this help text
+  -p, --print <PROMPT>         Prompt to execute headlessly (use `-` to read from stdin)
+      --mode <text|json>       Output format (default: text)
+      --cwd <DIR>              Workspace root directory (default: current directory)
+      --db <PATH>              SQLite session database path (default: <cwd>/.pcode/session.sqlite)
+      --no-session             Run with an ephemeral in-memory session
+      --resume <ID>            Resume an existing conversation ID
+      --continue               Continue the most recent root conversation
+      --model <REF>            Model identifier (overrides PCODE_MODEL)
+      --api <MODE>             OpenAI API mode: responses or completions (overrides PCODE_OPENAI_API)
+      --system-prompt <TEXT>   Override default coding system prompt
+      --thinking <LEVEL>       Thinking/reasoning level (e.g. low, medium, high)
+      --max-tokens <N>         Maximum output tokens per turn
+      --temperature <F>        Sampling temperature
+      --trust                  Mark the project directory trusted for this run
+      --trust-save             Trust and persist the directory in the trust ledger
+      --no-context-files       Disable AGENTS.md / CLAUDE.md discovery
+  -h, --help                   Show this help text
 ";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -47,9 +52,13 @@ pub struct CliArgs {
     pub resume: Option<ConversationId>,
     pub continue_latest: bool,
     pub model: Option<String>,
+    pub api_mode: Option<OpenAiApiMode>,
+    pub system_prompt: Option<String>,
+    pub thinking: Option<String>,
     pub max_tokens: Option<usize>,
     pub temperature: Option<SamplingTemperature>,
     pub trust: bool,
+    pub trust_save: bool,
     pub no_context_files: bool,
     pub help: bool,
 }
@@ -65,9 +74,13 @@ impl Default for CliArgs {
             resume: None,
             continue_latest: false,
             model: None,
+            api_mode: None,
+            system_prompt: None,
+            thinking: None,
             max_tokens: None,
             temperature: None,
             trust: false,
+            trust_save: false,
             no_context_files: false,
             help: false,
         }
@@ -99,63 +112,20 @@ where
             stop_flags = true;
             continue;
         }
-        match flag.as_str() {
-            "-h" | "--help" => {
-                args.help = true;
-            }
-            "--no-session" => {
-                args.no_session = true;
-            }
-            "--continue" => {
-                args.continue_latest = true;
-            }
-            "--trust" => {
-                args.trust = true;
-            }
-            "--no-context-files" => {
-                args.no_context_files = true;
-            }
-            "-p" | "--print" => {
-                let value = next_value(&mut iter, "--print")?;
-                args.prompt = Some(value);
-            }
-            "--mode" => {
-                let value = next_value(&mut iter, "--mode")?;
-                args.mode = parse_mode(&value)?;
-            }
-            "--cwd" => {
-                let value = next_value(&mut iter, "--cwd")?;
-                args.cwd = PathBuf::from(value);
-            }
-            "--db" => {
-                let value = next_value(&mut iter, "--db")?;
-                args.db = Some(PathBuf::from(value));
-            }
-            "--resume" => {
-                let value = next_value(&mut iter, "--resume")?;
-                args.resume = Some(parse_conversation_id(&value)?);
-            }
-            "--model" => {
-                let value = next_value(&mut iter, "--model")?;
-                args.model = Some(value);
-            }
-            "--max-tokens" => {
-                let value = next_value(&mut iter, "--max-tokens")?;
-                args.max_tokens = Some(parse_max_tokens(&value)?);
-            }
-            "--temperature" => {
-                let value = next_value(&mut iter, "--temperature")?;
-                args.temperature = Some(parse_temperature(&value)?);
-            }
-            other if other.starts_with('-') => {
-                return Err(CliError::InvalidArgs {
-                    detail: format!("unknown flag `{other}`"),
-                });
-            }
-            _ => {
-                positional.push(flag);
-            }
+        if flag == "-" {
+            positional.push(flag);
+            continue;
         }
+        let (name, inline_val) = split_long_flag(&flag);
+        if apply_flag(&mut args, name, inline_val, &mut iter)? {
+            continue;
+        }
+        if flag.starts_with('-') {
+            return Err(CliError::InvalidArgs {
+                detail: format!("unknown flag `{flag}`"),
+            });
+        }
+        positional.push(flag);
     }
 
     if args.prompt.is_none() && !positional.is_empty() {
@@ -168,6 +138,113 @@ where
 
     validate_args(&args)?;
     Ok(args)
+}
+
+fn split_long_flag(flag: &str) -> (&str, Option<&str>) {
+    if flag.starts_with("--")
+        && let Some((name, val)) = flag.split_once('=')
+    {
+        return (name, Some(val));
+    }
+    (flag, None)
+}
+
+fn apply_flag(
+    args: &mut CliArgs,
+    name: &str,
+    inline_val: Option<&str>,
+    iter: &mut impl Iterator<Item = OsString>,
+) -> Result<bool, CliError> {
+    match name {
+        "-h" | "--help" => {
+            ensure_no_inline_value(name, inline_val)?;
+            args.help = true;
+        }
+        "--no-session" => {
+            ensure_no_inline_value(name, inline_val)?;
+            args.no_session = true;
+        }
+        "--continue" => {
+            ensure_no_inline_value(name, inline_val)?;
+            args.continue_latest = true;
+        }
+        "--trust" => {
+            ensure_no_inline_value(name, inline_val)?;
+            args.trust = true;
+        }
+        "--trust-save" => {
+            ensure_no_inline_value(name, inline_val)?;
+            args.trust_save = true;
+            args.trust = true;
+        }
+        "--no-context-files" => {
+            ensure_no_inline_value(name, inline_val)?;
+            args.no_context_files = true;
+        }
+        "-p" | "--print" => {
+            args.prompt = Some(take_value(iter, inline_val, "--print")?);
+        }
+        "--mode" => {
+            let value = take_value(iter, inline_val, "--mode")?;
+            args.mode = parse_mode(&value)?;
+        }
+        "--cwd" => {
+            args.cwd = PathBuf::from(take_value(iter, inline_val, "--cwd")?);
+        }
+        "--db" => {
+            args.db = Some(PathBuf::from(take_value(iter, inline_val, "--db")?));
+        }
+        "--resume" => {
+            let value = take_value(iter, inline_val, "--resume")?;
+            args.resume = Some(parse_conversation_id(&value)?);
+        }
+        "--model" => {
+            args.model = Some(take_value(iter, inline_val, "--model")?);
+        }
+        "--api" => {
+            let value = take_value(iter, inline_val, "--api")?;
+            args.api_mode = Some(parse_api_mode(&value)?);
+        }
+        "--system-prompt" => {
+            args.system_prompt = Some(take_value(iter, inline_val, "--system-prompt")?);
+        }
+        "--thinking" => {
+            args.thinking = Some(take_value(iter, inline_val, "--thinking")?);
+        }
+        "--max-tokens" => {
+            let value = take_value(iter, inline_val, "--max-tokens")?;
+            args.max_tokens = Some(parse_max_tokens(&value)?);
+        }
+        "--temperature" => {
+            let value = take_value(iter, inline_val, "--temperature")?;
+            args.temperature = Some(parse_temperature(&value)?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn ensure_no_inline_value(flag: &str, inline_val: Option<&str>) -> Result<(), CliError> {
+    if inline_val.is_some() {
+        return Err(CliError::InvalidArgs {
+            detail: format!("flag `{flag}` does not take a value"),
+        });
+    }
+    Ok(())
+}
+
+fn take_value(
+    iter: &mut impl Iterator<Item = OsString>,
+    inline_val: Option<&str>,
+    flag: &str,
+) -> Result<String, CliError> {
+    if let Some(val) = inline_val {
+        return Ok(val.to_owned());
+    }
+    let raw = iter.next().ok_or_else(|| CliError::InvalidArgs {
+        detail: format!("missing value for `{flag}`"),
+    })?;
+    os_to_string(raw, flag)
 }
 
 fn validate_args(args: &CliArgs) -> Result<(), CliError> {
@@ -185,13 +262,6 @@ fn validate_args(args: &CliArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn next_value(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<String, CliError> {
-    let raw = iter.next().ok_or_else(|| CliError::InvalidArgs {
-        detail: format!("missing value for `{flag}`"),
-    })?;
-    os_to_string(raw, flag)
-}
-
 fn os_to_string(raw: OsString, label: &str) -> Result<String, CliError> {
     raw.into_string()
         .map_err(|_non_utf8| CliError::InvalidArgs {
@@ -205,6 +275,18 @@ fn parse_mode(raw: &str) -> Result<OutputMode, CliError> {
         "json" => Ok(OutputMode::Json),
         other => Err(CliError::InvalidArgs {
             detail: format!("invalid output mode `{other}`; expected `text` or `json`"),
+        }),
+    }
+}
+
+fn parse_api_mode(raw: &str) -> Result<OpenAiApiMode, CliError> {
+    match raw {
+        "responses" => Ok(OpenAiApiMode::Responses),
+        "completions" => Ok(OpenAiApiMode::Completions),
+        other => Err(CliError::InvalidArgs {
+            detail: format!(
+                "invalid `--api` mode `{other}`; expected `responses` or `completions`"
+            ),
         }),
     }
 }
