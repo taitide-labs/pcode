@@ -10,6 +10,7 @@ use pcode_harness_features::ModelProviderError;
 use pcode_harness_public::{
     CompactionSettings, HarnessSettings, OnAbortPolicy, RetrySettings, WhenBusy,
 };
+use pcode_model::ModelStreamEvent;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -156,9 +157,31 @@ impl ExtensionBundle for ReviewAndAuditExt {
 #[tokio::test]
 async fn streaming_generation_publishes_deferred_deltas_on_sys_live() {
     TestEnv::run_scenario(HarnessSettings::default(), |env| async move {
-        env.provider.push_streaming_response(
-            vec!["Hello".to_owned(), " ".to_owned(), "world".to_owned()],
-            text_response("Hello world"),
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::clone(&observed);
+        env.provider.push_streaming_events_with_after_hook(
+            vec![
+                ModelStreamEvent::TextDelta {
+                    content_index: 0,
+                    delta: "Hello".to_owned(),
+                },
+                ModelStreamEvent::TextDelta {
+                    content_index: 0,
+                    delta: " ".to_owned(),
+                },
+                ModelStreamEvent::TextDelta {
+                    content_index: 0,
+                    delta: "world".to_owned(),
+                },
+                ModelStreamEvent::TextEnd { content_index: 0 },
+            ],
+            Ok(text_response("Hello world")),
+            Arc::new(move || {
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    release.notified().await;
+                })
+            }),
         );
 
         let cid = env
@@ -180,12 +203,12 @@ async fn streaming_generation_publishes_deferred_deltas_on_sys_live() {
                     })
                 {
                     saw_partial = true;
+                    observed.notify_one();
                     break;
                 }
             }
             saw_partial
         });
-        tokio::task::yield_now().await;
 
         let _ = env
             .harness
@@ -195,7 +218,16 @@ async fn streaming_generation_publishes_deferred_deltas_on_sys_live() {
             )
             .await
             .expect("submit greet");
-        env.harness.run_until_idle().await.expect("run until idle");
+        let run_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            env.harness.run_until_idle(),
+        )
+        .await;
+        assert!(
+            run_res.is_ok(),
+            "run_until_idle timed out waiting for watcher to observe in-flight generationMessage"
+        );
+        run_res.expect("checked ok").expect("run until idle");
         let saw_partial = tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
             .await
             .expect("watcher completed before timeout")

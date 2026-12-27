@@ -271,7 +271,7 @@ struct StreamCoalescer {
     pending: Vec<ModelStreamEvent>,
     payload_bytes: usize,
     raw_events: usize,
-    first_buffered_ms: Option<u64>,
+    last_flush_ms: Option<u64>,
 }
 
 impl StreamCoalescer {
@@ -339,19 +339,25 @@ impl StreamCoalescer {
         }
         self.raw_events = self.raw_events.saturating_add(1);
         self.payload_bytes = self.payload_bytes.saturating_add(added_bytes);
-        let first_ms = *self.first_buffered_ms.get_or_insert(now_ms);
         let flush_interval_ms = within_ms.min(STREAM_FLUSH_INTERVAL_MS);
+        // INVARIANT: First delta flushes immediately when last_flush_ms is None for 0ms added TTFT; subsequent deltas coalesce until interval, byte, event, or boundary thresholds trip.
+        let interval_elapsed = self
+            .last_flush_ms
+            .is_none_or(|prev| now_ms.saturating_sub(prev) >= flush_interval_ms);
         is_boundary
             || within_ms == 0
             || self.raw_events >= STREAM_FLUSH_MAX_EVENTS
             || self.payload_bytes >= STREAM_FLUSH_MAX_BYTES
-            || now_ms.saturating_sub(first_ms) >= flush_interval_ms
+            || interval_elapsed
     }
 
-    fn drain(&mut self) -> Vec<ModelStreamEvent> {
+    fn drain(&mut self, now_ms: u64) -> Vec<ModelStreamEvent> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
         self.payload_bytes = 0;
         self.raw_events = 0;
-        self.first_buffered_ms = None;
+        self.last_flush_ms = Some(now_ms);
         std::mem::take(&mut self.pending)
     }
 }
@@ -371,10 +377,11 @@ struct StreamSinkState {
 impl StreamSinkState {
     async fn flush(&self) {
         let events = {
+            let now_ms = self.session.clock().now_ms();
             let Ok(mut buf) = self.buffer.lock() else {
                 return;
             };
-            buf.drain()
+            buf.drain(now_ms)
         };
         if events.is_empty() {
             return;

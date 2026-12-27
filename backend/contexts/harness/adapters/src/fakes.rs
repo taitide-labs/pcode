@@ -15,6 +15,7 @@ struct ScriptedTurn {
     outcome: Result<ModelResponse, ModelProviderError>,
     events: Vec<ModelStreamEvent>,
     on_start: Option<MidRequestHook>,
+    on_after_events: Option<MidRequestHook>,
 }
 
 #[derive(Clone)]
@@ -75,6 +76,7 @@ impl FakeModelProvider {
                 outcome: response,
                 events: Vec::new(),
                 on_start: None,
+                on_after_events: None,
             });
         }
     }
@@ -85,6 +87,7 @@ impl FakeModelProvider {
                 outcome: Ok(response),
                 events,
                 on_start: None,
+                on_after_events: None,
             });
         }
     }
@@ -113,6 +116,7 @@ impl FakeModelProvider {
                 outcome: response,
                 events: Vec::new(),
                 on_start: Some(hook),
+                on_after_events: None,
             });
         }
     }
@@ -128,6 +132,23 @@ impl FakeModelProvider {
                 outcome: response,
                 events,
                 on_start: Some(hook),
+                on_after_events: None,
+            });
+        }
+    }
+
+    pub fn push_streaming_events_with_after_hook(
+        &self,
+        events: Vec<ModelStreamEvent>,
+        response: Result<ModelResponse, ModelProviderError>,
+        after_events: MidRequestHook,
+    ) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(ScriptedTurn {
+                outcome: response,
+                events,
+                on_start: None,
+                on_after_events: Some(after_events),
             });
         }
     }
@@ -350,6 +371,9 @@ impl ModelProvider for FakeModelProvider {
                         () = sink(event) => {}
                     }
                     yield_once().await;
+                }
+                if let Some(after_hook) = t.on_after_events {
+                    run_hook_cancellable(after_hook, options).await?;
                 }
                 if options.cancel.is_cancelled() {
                     return Err(ModelProviderError::Cancelled);

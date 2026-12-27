@@ -82,6 +82,7 @@ jobs:
                 | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/platform/durable/(core|engine|sqlite)/|backend/contexts/harness/(domain|features|adapters)/)")) | .name' \
                 | sort
             )
+            pkg_args+=(-p pcode-extension-contract-e2e)
           fi
           cargo nextest run --no-run --locked "${pkg_args[@]}"
 
@@ -143,35 +144,97 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          pkg_args=()
-          if [ -n "$INPUT_PACKAGE" ]; then
-            pkg_args=(-p "$INPUT_PACKAGE")
-          else
-            while IFS= read -r pkg; do
-              pkg_args+=(-p "$pkg")
-            done < <(
-              cargo metadata --no-deps --format-version 1 \
-                | jq -r '.packages[] | select(.manifest_path | test("/(contracts/|backend/platform/durable/(core|engine|sqlite)/|backend/contexts/harness/(domain|features|adapters)/)")) | .name' \
-                | sort
-            )
-          fi
-          mkdir -p target/mutants
-          set +e
-          cargo mutants \
-            "${pkg_args[@]}" \
-            --cap-lints=false \
-            --in-place \
-            --sharding round-robin \
-            --build-timeout 180 \
-            --shard "${SHARD}/10"
-          rc=$?
-          set -e
           mkdir -p target/mutants/mutants.out
-          echo "$rc" > target/mutants/mutants.out/exit_code.txt
-          case "$rc" in
-            0|2|3) ;;
-            *) exit "$rc" ;;
-          esac
+          if [ -n "$INPUT_PACKAGE" ]; then
+            set +e
+            cargo mutants \
+              -p "$INPUT_PACKAGE" \
+              --cap-lints=false \
+              --in-place \
+              --sharding round-robin \
+              --build-timeout 180 \
+              --shard "${SHARD}/10"
+            rc=$?
+            set -e
+            echo "$rc" > target/mutants/mutants.out/exit_code.txt
+            case "$rc" in
+              0|2|3) ;;
+              *) exit "$rc" ;;
+            esac
+          else
+            for key in caught missed timeout unviable; do
+              : > "target/mutants/mutants.out/${key}.txt"
+            done
+            combined_rc=0
+            run_group() {
+              local group_name="$1"
+              shift
+              local group_out="target/mutants/group-${group_name}"
+              local rc
+              mkdir -p "$group_out"
+              echo "::group::mutants group=${group_name} shard=${SHARD}/10"
+              set +e
+              cargo mutants \
+                "$@" \
+                --cap-lints=false \
+                --in-place \
+                --sharding round-robin \
+                --build-timeout 180 \
+                --shard "${SHARD}/10" \
+                -o "$group_out"
+              rc=$?
+              set -e
+              echo "::endgroup::"
+              for key in caught missed timeout unviable; do
+                if [ -f "${group_out}/mutants.out/${key}.txt" ]; then
+                  cat "${group_out}/mutants.out/${key}.txt" >> "target/mutants/mutants.out/${key}.txt"
+                fi
+              done
+              case "$rc" in
+                0) ;;
+                2)
+                  if [ "$combined_rc" -lt 2 ]; then
+                    combined_rc=2
+                  fi
+                  ;;
+                3)
+                  combined_rc=3
+                  ;;
+                *)
+                  echo "$rc" > target/mutants/mutants.out/exit_code.txt
+                  exit "$rc"
+                  ;;
+              esac
+            }
+
+            run_group self \
+              -p pcode-contracts-core \
+              -p pcode-delta \
+              -p pcode-model \
+              -p pcode-durable-core \
+              -p pcode-durable-sqlite \
+              -p pcode-harness-domain \
+              -p pcode-harness-adapters
+
+            run_group harness-features \
+              -p pcode-harness-features \
+              --test-package pcode-harness-features \
+              --test-package pcode-harness-adapters
+
+            run_group extension \
+              -p pcode-extension \
+              --test-package pcode-extension \
+              --test-package pcode-extension-contract-e2e \
+              --test-package pcode-harness-adapters
+
+            run_group durable-engine \
+              -p pcode-durable-engine \
+              --test-package pcode-durable-engine \
+              --test-package pcode-durable-sqlite \
+              --test-package pcode-harness-adapters
+
+            echo "$combined_rc" > target/mutants/mutants.out/exit_code.txt
+          fi
       - name: Write shard summary
         if: always()
         shell: bash
