@@ -41,6 +41,20 @@ pub struct ConversationRecord {
     pub id: ConversationId,
     pub parent: Option<ConversationParent>,
     pub owner: Option<ConversationOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_conversation_id: Option<ConversationId>,
+}
+
+impl ConversationRecord {
+    /// Returns the immutable root conversation identifier for this lineage,
+    /// defaulting to [`Self::id`] when this conversation is itself a root.
+    #[must_use]
+    pub const fn effective_root_id(&self) -> ConversationId {
+        match self.root_conversation_id {
+            Some(root_id) => root_id,
+            None => self.id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

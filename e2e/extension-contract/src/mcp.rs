@@ -310,6 +310,7 @@ impl ExtensionBundle for CompositeMcpExtension {
         ExtensionMetadata {
             name: "composite-mcp".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -319,6 +320,7 @@ impl ExtensionBundle for CompositeMcpExtension {
             description: Some("Mock MCP namespace".to_owned()),
             instructions: None,
             pending: false,
+            wait_timeout_ms: None,
         }]
     }
 

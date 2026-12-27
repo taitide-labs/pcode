@@ -1466,6 +1466,7 @@ impl pcode_extension::ExtensionBundle for TypedAgentPatchExt {
         pcode_extension::ExtensionMetadata {
             name: "ext.typed-agent-patch".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

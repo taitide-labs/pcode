@@ -25,6 +25,10 @@ use std::sync::Arc;
 
 pub(crate) use pcode_durable_sqlite::{FaultInjectingStorage, SqliteStorage};
 
+pub(crate) fn bind_matrix_case(id: &str) {
+    assert_ne!(id, "", "matrix case id must be non-empty");
+}
+
 pub(crate) struct TestEnv {
     pub harness: Harness,
     pub provider: Arc<FakeModelProvider>,

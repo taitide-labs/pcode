@@ -109,6 +109,7 @@ pub(crate) struct ScopedContextConfig {
     pub(crate) output_limits: Option<ToolOutputLimits>,
     pub(crate) progress: bool,
     pub(crate) extension_name: Option<String>,
+    pub(crate) is_root_conversation: Option<bool>,
 }
 
 impl Default for ScopedContextConfig {
@@ -122,6 +123,7 @@ impl Default for ScopedContextConfig {
             output_limits: None,
             progress: true,
             extension_name: None,
+            is_root_conversation: None,
         }
     }
 }
@@ -362,6 +364,14 @@ impl HookContext for ScopedTaskContext<'_> {
         self.runtime.is_cancelled()
     }
 
+    fn wake(&self) -> Option<&WakeReason> {
+        self.config.wake.as_ref()
+    }
+
+    fn is_root_conversation(&self) -> bool {
+        self.config.is_root_conversation.unwrap_or(true)
+    }
+
     fn read_signal<'a>(
         &'a self,
         spec: &'a SignalSpec,
@@ -430,7 +440,13 @@ impl HookContext for ScopedTaskContext<'_> {
             let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT)
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))?;
-            let resolved = self.extensions.resolve_agent(&agent);
+            let ceiling =
+                pcode_harness_features::doc_ops::resolve_agent_ceiling_session(&self.session, cid)
+                    .await
+                    .map_err(|err| ExtensionError::execution(err.to_string()))?;
+            let resolved = self
+                .extensions
+                .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
             let effective_model = agent
                 .model
                 .clone()

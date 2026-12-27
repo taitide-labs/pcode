@@ -27,6 +27,17 @@ use self::stream::{
     run_before_request_hooks,
 };
 
+fn apply_agent_request_params(request: &mut ModelRequest, agent: &AgentState) {
+    request.max_tokens = agent.max_tokens;
+    request.temperature = agent
+        .temperature
+        .map(pcode_extension::SamplingTemperature::get);
+    request.thinking_level.clone_from(&agent.thinking_level);
+    request.thinking_budgets = agent.thinking_budgets;
+    request.cache_retention = agent.cache_retention;
+    request.sampling_params.clone_from(&agent.sampling_params);
+}
+
 pub(super) fn context_has_pending_prompt(messages: &[ModelMessage]) -> bool {
     for msg in messages.iter().rev() {
         if msg.is_system() {
@@ -68,7 +79,11 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let offered_tools: Vec<String> = resolved.tools.keys().cloned().collect();
         let deferred_handle = self.parse_deferred_handle(&model, &handle);
         let options = ModelCallOptions {
@@ -268,6 +283,19 @@ impl GenerationTaskHandler {
         }
     }
 
+    async fn resolve_agent_with_ceiling(
+        &self,
+        cid: ConversationId,
+    ) -> Result<(AgentState, ResolvedAgent), SessionError> {
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
+        Ok((agent, resolved))
+    }
+
     pub(super) async fn run_request(
         &self,
         task: &TaskRecord,
@@ -279,10 +307,9 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
-        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let (agent, resolved) = self.resolve_agent_with_ceiling(cid).await?;
         let provider_state: ProviderState =
             read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
         let derived = self.context_cache.derived_at_shared(cid, cutoff).await?;
 
         if !context_has_pending_prompt(&derived.messages) {
@@ -293,9 +320,15 @@ impl GenerationTaskHandler {
 
         let model_ref =
             ModelRef::parse(&model).unwrap_or_else(|| self.settings.default_model.clone());
-        let hook_ctx = self
-            .extensions
-            .tool_context(runtime, ToolContextOptions::default());
+        let is_root_conversation =
+            crate::shared::doc_ops::is_root_conversation(&self.session, cid).await?;
+        let hook_ctx = self.extensions.tool_context(
+            runtime,
+            ToolContextOptions {
+                is_root_conversation: Some(is_root_conversation),
+                ..ToolContextOptions::default()
+            },
+        );
         let offered_tools: Vec<String> = resolved.tools.keys().cloned().collect();
         let initial_messages = match Arc::try_unwrap(derived) {
             Ok(owned) => owned.messages,
@@ -311,7 +344,7 @@ impl GenerationTaskHandler {
             .map(|t| t.descriptor().to_model_declaration())
             .collect();
         request.session_id = provider_state.session_id;
-        request.thinking_level.clone_from(&agent.thinking_level);
+        apply_agent_request_params(&mut request, &agent);
 
         let owned_ctx = Arc::new(OwnedGenerationHookContext {
             session: self.session.clone(),
@@ -319,6 +352,8 @@ impl GenerationTaskHandler {
             conversation_id: cid,
             task_id: tid,
             default_model: self.settings.default_model.clone(),
+            cancel_token: runtime.cancel_token(),
+            is_root_conversation,
         });
         let options = ModelCallOptions {
             cancel: runtime.cancel_token(),
@@ -327,7 +362,7 @@ impl GenerationTaskHandler {
 
         let final_model_name = request.model.qualified_name();
         let live_addr = conv_doc_addr(cid, DOC_LIVE)?;
-        let on_event = build_stream_sink(
+        let (on_event, stream_handle) = build_stream_sink(
             self.session.clone(),
             live_addr,
             request.model.clone(),
@@ -335,11 +370,13 @@ impl GenerationTaskHandler {
             self.settings.stream_persist_within_ms,
         );
 
-        let response = match self
+        let stream_result = self
             .provider
             .complete_streaming(&request, &options, on_event)
-            .await
-        {
+            .await;
+        stream_handle.flush().await;
+
+        let response = match stream_result {
             Ok(resp) => resp,
             Err(err) => {
                 return self

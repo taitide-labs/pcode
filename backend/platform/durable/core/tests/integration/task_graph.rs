@@ -83,6 +83,7 @@ fn ownership_traversal_crosses_owned_conversations_and_stops_at_background_bound
             id: cid(1),
             parent: None,
             owner: None,
+            root_conversation_id: None,
         },
         ConversationRecord {
             id: cid(2),
@@ -91,6 +92,7 @@ fn ownership_traversal_crosses_owned_conversations_and_stops_at_background_bound
                 conversation_id: cid(1),
                 task_id: tid(1),
             }),
+            root_conversation_id: None,
         },
     ];
     let p = pending_env();
@@ -123,6 +125,7 @@ fn wait_cycle_detection_catches_direct_mutual_and_ownership_cycles_while_allowin
             id: cid(1),
             parent: None,
             owner: None,
+            root_conversation_id: None,
         },
         ConversationRecord {
             id: cid(2),
@@ -131,6 +134,7 @@ fn wait_cycle_detection_catches_direct_mutual_and_ownership_cycles_while_allowin
                 conversation_id: cid(1),
                 task_id: tid(1),
             }),
+            root_conversation_id: None,
         },
     ];
     let p = pending_env();
@@ -159,6 +163,7 @@ fn cascade_abort_and_fail_fast_marks_follow_cancellation_intent_rules() {
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     }];
     let p = pending_env();
     let mut parent = mk_task(1, 1, None, ABORTED, &p);
@@ -265,6 +270,7 @@ fn wait_policy_and_host_wake_reflect_parked_and_blocked_tasks() {
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     }];
     let sleep_future_env = TaskEnvelopeState::Sleeping {
         checkpoint: json!({"phase": "after"}),
@@ -331,6 +337,7 @@ fn detect_wait_cycle_handles_20000_deep_ownership_chain_without_stack_overflow()
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     }];
     let mut tasks = Vec::with_capacity(usize::try_from(depth).expect("fits usize"));
     for i in 1..=depth {
@@ -357,6 +364,7 @@ fn build_fail_fast_fixture() -> (
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     let conv2 = ConversationRecord {
         id: cid(2),
@@ -368,6 +376,7 @@ fn build_fail_fast_fixture() -> (
             conversation_id: cid(1),
             task_id: tid(10),
         }),
+        root_conversation_id: None,
     };
     let failed_term = mk_task(
         11,
@@ -479,6 +488,7 @@ fn active_task_graph_wake_and_prefix_durability_cover_boundaries() {
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     let mut clean_graph = ActiveTaskGraph::default();
     clean_graph.upsert_conversation(conv1.clone());
@@ -600,6 +610,7 @@ fn durable_core_doc_policies_entries_and_envelope_states_hold() {
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     let conv2 = ConversationRecord {
         id: cid(2),
@@ -608,6 +619,7 @@ fn durable_core_doc_policies_entries_and_envelope_states_hold() {
             at: EntryId::new(2).expect("eid"),
         }),
         owner: None,
+        root_conversation_id: None,
     };
     let mk_entry = |id: u64, c: u64| EntryRecord {
         id: EntryId::new(id).expect("eid"),
@@ -689,6 +701,7 @@ fn legacy_compute_wake_and_transitive_owned_work_hold() {
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     assert!(
         compute_wake(
@@ -778,6 +791,7 @@ fn compute_wake_wait_any_stays_inactive_when_no_target_is_terminal() {
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     let t_live_a = mk_task(50, 1, None, ORDINARY, &pending_env());
     let t_live_b = mk_task(51, 1, None, ORDINARY, &pending_env());
@@ -814,6 +828,7 @@ fn reached_conversations_respects_include_background_for_nested_background_child
         id: cid(1),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     };
     let conv_fg_child = ConversationRecord {
         id: cid(2),
@@ -822,6 +837,7 @@ fn reached_conversations_respects_include_background_for_nested_background_child
             conversation_id: cid(1),
             task_id: tid(10),
         }),
+        root_conversation_id: None,
     };
     let conv_bg_child = ConversationRecord {
         id: cid(3),
@@ -830,6 +846,7 @@ fn reached_conversations_respects_include_background_for_nested_background_child
             conversation_id: cid(1),
             task_id: tid(11),
         }),
+        root_conversation_id: None,
     };
     let conv_under_term = ConversationRecord {
         id: cid(4),
@@ -838,6 +855,7 @@ fn reached_conversations_respects_include_background_for_nested_background_child
             conversation_id: cid(2),
             task_id: tid(12),
         }),
+        root_conversation_id: None,
     };
 
     let t_root = mk_task(10, 1, None, ORDINARY, &pending_env());

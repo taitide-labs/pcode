@@ -79,6 +79,7 @@ impl ExtensionBundle for EphemeralExt {
         ExtensionMetadata {
             name: "ext.ephemeral-bundle".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

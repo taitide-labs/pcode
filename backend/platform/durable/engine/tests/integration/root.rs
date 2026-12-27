@@ -1,7 +1,12 @@
 mod commit_line_faults;
 mod concurrent_scheduler;
 mod convergence_and_lag;
+mod disk_task_migration;
 mod documents_and_watches;
+mod group_overlay_and_hydration;
+mod migration_and_events;
+mod red_team_scheduler_events;
 mod session_engine;
 mod spec_matrix_acceptance;
+mod support;
 mod task_scheduler_dst;

@@ -127,7 +127,11 @@ impl CompactionTaskHandler {
                 .await;
         };
 
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let mut decision = None;
         if !resolved.hooks.is_empty() {
             let active_entries = self.context_cache.active_entries(cid).await?;

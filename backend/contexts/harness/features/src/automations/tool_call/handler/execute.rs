@@ -160,10 +160,12 @@ async fn invoke_tool_handler(
     tool: &Arc<ResolvedTool>,
     args: &JsonObject,
     ctx: &dyn ToolWrapContext,
-) -> (ToolExecutionOutput, ToolInvokeOutcome) {
+    runtime: &TaskRuntime,
+) -> Result<(ToolExecutionOutput, ToolInvokeOutcome), SessionError> {
     match tool.execute(args, ctx).await {
-        Ok(out) => (out, ToolInvokeOutcome::Returned),
-        Err(err) => (
+        Ok(out) => Ok((out, ToolInvokeOutcome::Returned)),
+        Err(_) if runtime.is_cancelled() => Err(SessionError::InvocationEnded),
+        Err(err) => Ok((
             ToolExecutionOutput::Result {
                 output: Some(vec![ToolResultContentBlock::text(err.to_string())]),
                 structured_output: None,
@@ -177,7 +179,7 @@ async fn invoke_tool_handler(
                 control: ToolControl::default(),
             },
             ToolInvokeOutcome::Failed,
-        ),
+        )),
     }
 }
 
@@ -303,6 +305,7 @@ async fn handle_interrupted_tool(
                 parent: parent.clone(),
                 output_limits: descriptor.output_limits,
                 progress: ctx.input.nested().map(|n| n.progress),
+                is_root_conversation: None,
             },
         );
         if let Err(err) = ctx.tool.cancel(&ctx.args, &*cancel_ctx).await {
@@ -329,6 +332,18 @@ async fn handle_interrupted_tool(
     .await
 }
 
+async fn resolve_agent_for_tool(
+    handler: &ToolTaskHandler,
+    cid: ConversationId,
+) -> Result<ResolvedAgent, SessionError> {
+    let agent: AgentState = read_doc_typed(&handler.session, cid, DOC_AGENT).await?;
+    let ceiling =
+        crate::shared::doc_ops::resolve_agent_ceiling_session(&handler.session, cid).await?;
+    Ok(handler
+        .extensions
+        .resolve_agent_with_ceiling(&agent, ceiling.as_ref()))
+}
+
 pub(super) async fn execute_committed_intent(
     handler: &ToolTaskHandler,
     task: &TaskRecord,
@@ -347,8 +362,7 @@ pub(super) async fn execute_committed_intent(
     let input = ParsedToolInput::parse(&task.input)?;
     let call_id = input.call_id().to_owned();
     let parent = input.parent();
-    let agent: AgentState = read_doc_typed(&handler.session, cid, DOC_AGENT).await?;
-    let resolved = handler.extensions.resolve_agent(&agent);
+    let resolved = resolve_agent_for_tool(handler, cid).await?;
 
     let Some(tool) = resolve_tool_handler(&resolved, &input, &tool_name) else {
         let payload = ToolResultPayload::error_with_code(
@@ -383,6 +397,9 @@ pub(super) async fn execute_committed_intent(
     }
 
     let limits = ResolvedOutputLimits::from_descriptor(Some(descriptor));
+    let is_root = crate::shared::doc_ops::is_root_conversation(&handler.session, cid)
+        .await
+        .unwrap_or(true);
     let ctx = handler.extensions.tool_context(
         runtime,
         ToolContextOptions {
@@ -394,34 +411,35 @@ pub(super) async fn execute_committed_intent(
             parent: parent.clone(),
             output_limits: Some(limits.to_tool_output_limits()),
             progress: input.nested().map(|n| n.progress),
+            is_root_conversation: Some(is_root),
         },
     );
 
-    let (output, invoke_outcome) = invoke_tool_handler(&tool, &args, &*ctx).await;
+    let mut pin_guard = handler.pin_tool_guard(tid, Arc::clone(&tool));
+    let (output, invoke_outcome) = invoke_tool_handler(&tool, &args, &*ctx, runtime).await?;
     let (result_out, invoke_outcome) = match output {
         ToolExecutionOutput::Park(ticket) => match ticket.into_park_for_call(&call_id) {
             Ok(park) => {
-                return commit_tool_park(cid, tid, tool_name, args, park, runtime).await;
+                commit_tool_park(cid, tid, tool_name, args, park, runtime).await?;
+                pin_guard.retain();
+                return Ok(());
             }
             Err(err) => invalid_park_ticket_output(handler, cid, tid, &call_id, &err),
         },
         result_out @ ToolExecutionOutput::Result { .. } => (result_out, invoke_outcome),
     };
-    let payload = build_executed_payload(
-        &handler.session,
-        ExecutedPayloadInput {
-            cid,
-            tid,
-            call_id,
-            tool_name,
-            arguments: args,
-            parent,
-            ctx: &*ctx,
-            output: result_out,
-            invoke_outcome,
-        },
-    )
-    .await?;
+    let payload_in = ExecutedPayloadInput {
+        cid,
+        tid,
+        call_id,
+        tool_name,
+        arguments: args,
+        parent,
+        ctx: &*ctx,
+        output: result_out,
+        invoke_outcome,
+    };
+    let payload = build_executed_payload(&handler.session, payload_in).await?;
     commit_tool_result(
         handler,
         task,

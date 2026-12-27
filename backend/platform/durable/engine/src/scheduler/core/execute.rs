@@ -9,7 +9,7 @@ use tokio::task::{Id as TokioTaskId, JoinError, JoinSet};
 use crate::{CommitOptions, Session, TaskRuntime, TerminalCleanupFn};
 
 use super::super::SchedulerInner;
-use super::super::reconcile::{ResolvedHandler, resolve_handler_for_task, write_scheduler_outcome};
+use super::super::reconcile::{HandlerCheck, check_handler_for_task, write_scheduler_outcome};
 use super::{ReservedAbort, ReservedInvocation, ReservedNormal};
 
 struct InFlightGuard {
@@ -211,8 +211,8 @@ async fn execute_reserved_normal(
             .await?;
             return Ok(());
         }
-        if let ResolvedHandler::Ready { def_gen, .. } =
-            resolve_handler_for_task(&inner.registry, &after)
+        if let HandlerCheck::Ready { def_gen, .. } | HandlerCheck::NeedsMigration { def_gen, .. } =
+            check_handler_for_task(&inner.registry, &after)
             && def_gen != reserved.start_gen
         {
             reset_running_to_pending(&inner.session, task_id).await?;

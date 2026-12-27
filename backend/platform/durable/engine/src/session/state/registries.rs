@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Notify, mpsc};
 
+use crate::events::{DurableEvent, DurableEventSink, emit_durable_event};
 use crate::watch::{ObserverSender, WatchSender};
 use crate::{
     CommitPublication, DocumentAddress, Seq, SessionError, SessionOptions, Storage, StorageError,
@@ -165,6 +166,7 @@ pub(in super::super) struct SessionShared {
     pub(in super::super) deferred_timer_notify: Arc<Notify>,
     pub(in super::super) runtime_handle: std::sync::OnceLock<tokio::runtime::Handle>,
     close_listeners_fired: AtomicBool,
+    event_sink: Mutex<Option<Arc<dyn DurableEventSink>>>,
     pub(in super::super) close_registry: Mutex<CloseRegistry>,
     pub(in super::super) watch_registry: Mutex<WatchRegistry>,
     pub(in super::super) observer_registry: Mutex<ObserverRegistry>,
@@ -188,6 +190,7 @@ impl SessionShared {
             deferred_timer_notify: Arc::new(Notify::new()),
             runtime_handle: std::sync::OnceLock::new(),
             close_listeners_fired: AtomicBool::new(false),
+            event_sink: Mutex::new(None),
             close_registry: Mutex::new(CloseRegistry::new()),
             watch_registry: Mutex::new(WatchRegistry::new()),
             observer_registry: Mutex::new(ObserverRegistry::new()),
@@ -276,20 +279,40 @@ impl SessionShared {
         }
     }
 
+    pub(in super::super) fn set_event_sink(&self, sink: Option<Arc<dyn DurableEventSink>>) {
+        if let Ok(mut guard) = self.event_sink.lock() {
+            *guard = sink;
+        }
+    }
+
+    pub(in super::super) fn emit_event(&self, event: DurableEvent) {
+        let sink = self.event_sink.lock().ok().and_then(|guard| guard.clone());
+        emit_durable_event(sink.as_ref(), event);
+    }
+
     pub(in super::super) async fn run_storage<T, F>(&self, f: F) -> Result<T, SessionError>
     where
         T: Send + 'static,
         F: FnOnce(&dyn Storage) -> Result<T, StorageError> + Send + 'static,
     {
         let storage = Arc::clone(&self.storage);
-        tokio::task::spawn_blocking(move || f(storage.as_ref()))
+        let result = tokio::task::spawn_blocking(move || f(storage.as_ref()))
             .await
             .map_err(|err| {
                 SessionError::Storage(StorageError::Backend {
                     detail: format!("storage read task panicked: {err}"),
                 })
-            })?
-            .map_err(SessionError::from)
+            })?;
+        match result {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                self.emit_event(DurableEvent::StorageFailed {
+                    operation: "read".to_owned(),
+                    detail: err.to_string(),
+                });
+                Err(SessionError::from(err))
+            }
+        }
     }
 }
 

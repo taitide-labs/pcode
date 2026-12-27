@@ -263,6 +263,7 @@ impl ExtensionBundle for WriteOpsExt {
         ExtensionMetadata {
             name: "ext.write-ops".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -660,6 +661,7 @@ impl ExtensionBundle for MultiConvCreatedExt {
         ExtensionMetadata {
             name: self.name.to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -1098,6 +1100,7 @@ impl ExtensionBundle for ParkAndSchemaExt {
         ExtensionMetadata {
             name: "ext.park-schema".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -1130,6 +1133,7 @@ impl ExtensionBundle for InvalidSchemaExt {
         ExtensionMetadata {
             name: "ext.bad-schema".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

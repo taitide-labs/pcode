@@ -50,7 +50,7 @@ fn validate_waiting_state(
         });
     }
     let all_tasks = w.collect_candidate_tasks()?;
-    let all_convs = w.collect_candidate_conversations()?;
+    let all_convs = w.collect_active_conversations_for_tasks(&all_tasks, None);
     let by_id: BTreeMap<TaskId, &TaskRecord> = all_tasks.iter().map(|t| (t.id, t)).collect();
     for &target_id in on {
         if let Some(target) = by_id.get(&target_id)
@@ -169,10 +169,9 @@ fn apply_next_task_state(
             w.upsert_task(record)?;
         }
         NextTaskState::Terminal { outcome } => {
-            let mut graph = ActiveTaskGraph::from_records(
-                w.collect_candidate_tasks()?,
-                w.collect_candidate_conversations()?,
-            );
+            let tasks = w.collect_candidate_tasks()?;
+            let convs = w.collect_active_conversations_for_tasks(&tasks, None);
+            let mut graph = ActiveTaskGraph::from_records(tasks, convs);
             let Some(mut updated) = graph.apply_task_outcome(task_id, outcome, now_ms) else {
                 return Err(SessionError::TaskNotFound { id: task_id });
             };

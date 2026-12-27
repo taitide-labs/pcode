@@ -385,7 +385,11 @@ impl GenerationTaskHandler {
         let cid = task.conversation_id;
         let tid = task.id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let summary = self.derive_run_summary(cid, answer_eid).await?;
         let hook_ctx = self
             .extensions

@@ -34,6 +34,7 @@ impl ExtensionBundle for CustomCompactExt {
         ExtensionMetadata {
             name: "ext.compact".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

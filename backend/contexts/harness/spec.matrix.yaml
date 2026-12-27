@@ -57,3 +57,33 @@ cases:
   - id: HARNESS-L4-MULTI-EXT-ON-CONV-CREATED
     layer: L4
     summary: 多扩展同步 on_conversation_created 在创建与分叉同事务内按序合并并重映射 LocalConvRef 无碰撞
+  - id: HARNESS-L4-HOOK-PIPELINE-TOCTOU
+    layer: L4
+    summary: 三阶段 Transform->Policy/Sleep->Observe 管道精确一次执行、Sleep.batch 原子性、篡改拒绝与热重载断点漂移防御
+  - id: HARNESS-L2-ATTENUATION-ESCALATION
+    layer: L2
+    summary: 跨全部写路径拦截 FieldPatch::Clear 与 SelectionFilter::Patch 权限放大并强制保留 mandatory 扩展
+  - id: HARNESS-L4-WAIT-NAMESPACE-EARLY-WAKE
+    layer: L4
+    summary: WaitNamespace 对直接 Model 与嵌套 Nested 调用支持 register_extension 提前唤醒与自定义超时
+  - id: HARNESS-L4-NESTED-ERROR-ROOT-IDEMPOTENCY
+    layer: L4
+    summary: Nested error_text 保真、真实 SQLite 重开下 root_conversation_id 树、CreateOwnedConversation.key 幂等与 Rewindable 文档分叉语义
+  - id: HARNESS-L4-HOT-RELOAD-ABORT-AND-CANCEL
+    layer: L4
+    summary: 热重载移除或替换挂起工具时 abort 调用原固定处理器 cancel 且 before_provider_request 观测实时 cancel_token
+  - id: HARNESS-L2-SCHEMA-DOS-BOUNDS
+    layer: L2
+    summary: compile_tool_schema 拦截深度 65+、超 4096 节点、超 64 KiB JSON、循环 $ref 与宽 anyOf 并放行深度 40
+  - id: HARNESS-L3-CONTEXT-CACHE-ADVERSARIAL-PBT
+    layer: L3
+    summary: 随机多回合交错 ToolResult/编辑/压缩/倒带下 ContextWindowCache::advance 与 derive_context 字节级差分等价
+  - id: HARNESS-L2-FULL-ATTENUATION-AND-OWNERSHIP
+    layer: L2
+    summary: 延迟工具解锁、自有分叉衰减继承、add_tools 自清除与跨会话批写逃逸拦截
+  - id: HARNESS-L4-GATE-HOT-RELOAD-AND-TRANSFORM-SCHEMA
+    layer: L4
+    summary: 门禁热重载阻塞策略执行、唤醒信号隔离与 Transform 阶段后置 Schema 重校验
+  - id: HARNESS-L3-CONVERSATION-VIEW-DEFERRED-STREAM
+    layer: L3
+    summary: ConversationViewWatch 在 Deferred 流式写入窗口内实时收到增量帧且无大比例丢帧

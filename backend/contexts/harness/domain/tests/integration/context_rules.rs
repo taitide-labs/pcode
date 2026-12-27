@@ -66,6 +66,7 @@ fn fork_traversal_respects_parent_at_cap_across_generations() {
             id: cid(1),
             parent: None,
             owner: None,
+            root_conversation_id: None,
         },
         ConversationRecord {
             id: cid(2),
@@ -74,6 +75,7 @@ fn fork_traversal_respects_parent_at_cap_across_generations() {
                 at: eid(2),
             }),
             owner: None,
+            root_conversation_id: None,
         },
         ConversationRecord {
             id: cid(3),
@@ -82,6 +84,7 @@ fn fork_traversal_respects_parent_at_cap_across_generations() {
                 at: eid(4),
             }),
             owner: None,
+            root_conversation_id: None,
         },
     ];
     let entries = vec![
@@ -340,14 +343,14 @@ fn custom_entry_multi_message_group_hoists_together_only_when_preceded_solely_by
         ctx_user_only
             .contributions
             .first()
-            .map(|c| (c.entry_id, c.messages.len())),
+            .map(|c| (c.entry_id, c.len())),
         Some((eid(2), 3))
     );
     assert_eq!(
         ctx_user_only
             .contributions
             .get(1)
-            .map(|c| (c.entry_id, c.messages.len())),
+            .map(|c| (c.entry_id, c.len())),
         Some((eid(1), 2))
     );
 
@@ -425,4 +428,120 @@ fn back_to_back_tool_calling_assistants_keep_their_own_results_isolated() {
         },
         Some(("c2", false))
     );
+}
+
+fn build_incremental_tool_loop_fixture() -> Vec<EntryRecord> {
+    use pcode_harness_domain::ModelToolDeclaration;
+
+    vec![
+        mk_entry(
+            1,
+            1,
+            "sys.system",
+            Some(vec![ModelMessage::System(SystemMessage {
+                content: String::new(),
+                sections: vec![("base".to_owned(), Some("rules".to_owned()))],
+                tools_added: vec![ModelToolDeclaration {
+                    name: "read".to_owned(),
+                    description: "read file".to_owned(),
+                    parameters_schema: serde_json::json!({ "type": "object" }),
+                }],
+                tools_removed: Vec::new(),
+            })]),
+        ),
+        mk_entry(
+            2,
+            1,
+            "sys.tool-result",
+            Some(vec![tool_result_msg("ghost", "read", "drop", false)]),
+        ),
+        mk_entry(
+            3,
+            1,
+            "sys.assistant",
+            Some(vec![ModelMessage::Assistant(AssistantMessage {
+                model: "m1".to_owned(),
+                stop_reason: AssistantStopReason::ToolUse,
+                content: vec![tool_call_block("c1", "read"), tool_call_block("c2", "edit")],
+                ..AssistantMessage::default()
+            })]),
+        ),
+        mk_entry(4, 1, "sys.user", Some(vec![user_msg("intervening")])),
+        mk_entry(
+            5,
+            1,
+            "sys.tool-result",
+            Some(vec![tool_result_msg("c2", "edit", "ok2", false)]),
+        ),
+        mk_entry(
+            6,
+            1,
+            "sys.tool-result",
+            Some(vec![tool_result_msg("c2", "edit", "dup", false)]),
+        ),
+        mk_entry(
+            7,
+            1,
+            "sys.assistant",
+            Some(vec![
+                tool_result_msg("c1", "read", "ok1", false),
+                ModelMessage::Assistant(AssistantMessage {
+                    model: "m1".to_owned(),
+                    stop_reason: AssistantStopReason::ToolUse,
+                    content: vec![tool_call_block("c3", "bash")],
+                    ..AssistantMessage::default()
+                }),
+            ]),
+        ),
+        mk_entry(8, 1, "sys.user", Some(vec![user_msg("steer")])),
+        mk_entry(
+            9,
+            1,
+            "sys.assistant",
+            Some(vec![asst_msg(AssistantStopReason::Stop, "done")]),
+        ),
+    ]
+}
+
+#[test]
+fn context_window_cache_incremental_tool_turns_and_metadata_match_stateless() {
+    use pcode_harness_domain::{ContextWindowCache, replay_active_tools, replay_sections};
+
+    let seq = build_incremental_tool_loop_fixture();
+    let mut cache = ContextWindowCache::default();
+    for i in 0..seq.len() {
+        let item = seq.get(i).expect("item");
+        cache.advance(std::slice::from_ref(item));
+        let prefix = seq.get(..=i).expect("prefix");
+        let expected = derive_context(prefix);
+        assert_eq!(cache.derived(), &expected, "step {i} derived mismatch");
+        assert_eq!(
+            cache.shown_sections(),
+            replay_sections(&expected.messages).as_slice(),
+            "step {i} shown_sections mismatch"
+        );
+        assert_eq!(
+            cache.active_tools(),
+            replay_active_tools(&expected.messages).as_slice(),
+            "step {i} active_tools mismatch"
+        );
+        assert_eq!(
+            cache.get_entry(item.id).map(|e| e.id),
+            Some(item.id),
+            "step {i} get_entry hit mismatch"
+        );
+        assert!(
+            cache.get_entry(eid(999)).is_none(),
+            "step {i} get_entry miss mismatch"
+        );
+    }
+
+    let unsorted = vec![
+        seq.get(4).expect("4").clone(),
+        seq.get(2).expect("2").clone(),
+    ];
+    let unsorted_cache = ContextWindowCache::from_active_entries(unsorted);
+    assert_eq!(unsorted_cache.get_entry(eid(3)).map(|e| e.id), Some(eid(3)));
+    assert_eq!(unsorted_cache.get_entry(eid(5)).map(|e| e.id), Some(eid(5)));
+    assert!(unsorted_cache.get_entry(eid(999)).is_none());
 }

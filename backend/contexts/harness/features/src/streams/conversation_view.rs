@@ -1,14 +1,16 @@
 use pcode_delta::{JsonValue, apply};
 use pcode_durable_engine::{
     CommitObservation, CommitPublication, ConversationId, DocumentContent, DocumentId,
-    DocumentScope, Session, SessionError, StorageWrite, WatchEnd,
+    DocumentScope, DocumentWatch, Session, SessionError, StorageWrite, WatchEnd, WatchFrame,
 };
-use pcode_harness_domain::{HarnessError, ValidatedWindow};
+use pcode_harness_domain::{DOC_LIVE, HarnessError, ValidatedWindow};
 use pcode_harness_public::{ConversationView, ConversationWindow};
 use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::task::Poll;
 
 use crate::queries::load_conversation_view_in_read_tx;
-use crate::shared::doc_ops::{is_builtin_doc_kind, json_object_from_value};
+use crate::shared::doc_ops::{conv_doc_addr, is_builtin_doc_kind, json_object_from_value};
 
 #[derive(Debug)]
 pub struct ConversationViewWatch {
@@ -19,6 +21,36 @@ pub struct ConversationViewWatch {
     doc_ids: BTreeMap<DocumentId, (String, u32)>,
     doc_by_kind: BTreeMap<String, (DocumentId, u32)>,
     commits: CommitObservation,
+    live_watch: Option<DocumentWatch>,
+}
+
+async fn open_live_watch(
+    session: &Session,
+    conversation_id: ConversationId,
+) -> Result<Option<DocumentWatch>, SessionError> {
+    let addr = conv_doc_addr(conversation_id, DOC_LIVE)?;
+    session.watch_doc(&addr).await
+}
+
+fn sync_live_from_watch(current: &mut ConversationView, live_watch: Option<&DocumentWatch>) {
+    if let Some(watch) = live_watch {
+        current
+            .docs
+            .insert(DOC_LIVE.to_owned(), watch.value().clone());
+    }
+}
+
+fn apply_live_frame_to(current: &mut ConversationView, frame: &WatchFrame) -> bool {
+    if frame.retired {
+        let _removed = current.docs.remove(DOC_LIVE);
+        return true;
+    }
+    let next = (*frame.value).clone();
+    if current.docs.get(DOC_LIVE) == Some(&next) {
+        return false;
+    }
+    current.docs.insert(DOC_LIVE.to_owned(), next);
+    true
 }
 
 impl ConversationViewWatch {
@@ -30,7 +62,7 @@ impl ConversationViewWatch {
     async fn resync_from_snapshot(&mut self) -> Result<(), WatchEnd> {
         let conversation_id = self.conversation_id;
         let window = self.window;
-        let (loaded, commits) = self
+        let (mut loaded, commits) = self
             .session
             .read_and_observe_commits(move |tx| {
                 load_conversation_view_in_read_tx(tx, conversation_id, window)
@@ -45,6 +77,11 @@ impl ConversationViewWatch {
                     }
                 }
             })?;
+        let live_watch = open_live_watch(&self.session, conversation_id)
+            .await
+            .ok()
+            .flatten();
+        sync_live_from_watch(&mut loaded.view, live_watch.as_ref());
 
         let mut doc_ids = BTreeMap::new();
         for (kind, &(doc_id, version)) in &loaded.doc_incarnations {
@@ -54,6 +91,7 @@ impl ConversationViewWatch {
         self.doc_ids = doc_ids;
         self.doc_by_kind = loaded.doc_incarnations;
         self.commits = commits;
+        self.live_watch = live_watch;
         Ok(())
     }
 
@@ -62,41 +100,111 @@ impl ConversationViewWatch {
         Ok(self.current.clone())
     }
 
+    fn apply_live_frame(&mut self, frame: &WatchFrame) -> bool {
+        apply_live_frame_to(&mut self.current, frame)
+    }
+
+    fn drain_pending_now(&mut self) -> Result<bool, WatchEnd> {
+        let mut changed = false;
+        while let Some(res) = self.commits.try_next_commit() {
+            let publication = res?;
+            if self.apply_publication(&publication) {
+                changed = true;
+            }
+        }
+        let mut live_ended = false;
+        if let Some(ref mut watch) = self.live_watch {
+            while let Some(res) = watch.try_next_frame() {
+                match res {
+                    Ok(frame) => {
+                        if apply_live_frame_to(&mut self.current, &frame) {
+                            changed = true;
+                        }
+                    }
+                    Err(WatchEnd::Stopped | WatchEnd::Ended | WatchEnd::Lagged) => {
+                        live_ended = true;
+                        break;
+                    }
+                    Err(end) => return Err(end),
+                }
+            }
+        }
+        if live_ended {
+            self.live_watch = None;
+        }
+        Ok(changed)
+    }
+
     pub async fn next_view(&mut self) -> Result<ConversationView, WatchEnd> {
         loop {
-            match self.commits.next_commit().await {
-                Ok(publication) => {
-                    if self.apply_publication(&publication) {
-                        return Ok(self.current.clone());
-                    }
-                }
+            match self.drain_pending_now() {
+                Ok(true) => return Ok(self.current.clone()),
+                Ok(false) => {}
                 Err(WatchEnd::Lagged) => {
                     self.resync_from_snapshot().await?;
                     return Ok(self.current.clone());
                 }
                 Err(end) => return Err(end),
             }
+
+            let event = {
+                let commits = &mut self.commits;
+                let live_watch = &mut self.live_watch;
+                let mut commit_fut = Box::pin(commits.next_commit());
+                let mut live_fut = live_watch.as_mut().map(|w| Box::pin(w.next_frame()));
+
+                std::future::poll_fn(|cx| {
+                    if let Poll::Ready(res) = Pin::as_mut(&mut commit_fut).poll(cx) {
+                        return Poll::Ready(Ok(res));
+                    }
+                    if let Some(ref mut lf) = live_fut
+                        && let Poll::Ready(res) = Pin::as_mut(lf).poll(cx)
+                    {
+                        return Poll::Ready(Err(res));
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+
+            let changed = match event {
+                Ok(Ok(publication)) => self.apply_publication(&publication),
+                Ok(Err(WatchEnd::Lagged)) => {
+                    self.resync_from_snapshot().await?;
+                    return Ok(self.current.clone());
+                }
+                Err(Ok(frame)) => self.apply_live_frame(&frame),
+                Err(Err(WatchEnd::Stopped | WatchEnd::Ended | WatchEnd::Lagged)) => {
+                    self.live_watch = None;
+                    false
+                }
+                Ok(Err(end)) | Err(Err(end)) => return Err(end),
+            };
+            if changed {
+                return Ok(self.current.clone());
+            }
         }
     }
 
     pub fn try_next_view(&mut self) -> Option<Result<ConversationView, WatchEnd>> {
-        loop {
-            match self.commits.try_next_commit()? {
-                Ok(publication) => {
-                    if self.apply_publication(&publication) {
-                        return Some(Ok(self.current.clone()));
-                    }
-                }
-                Err(end) => return Some(Err(end)),
-            }
+        match self.drain_pending_now() {
+            Ok(true) => Some(Ok(self.current.clone())),
+            Ok(false) => None,
+            Err(end) => Some(Err(end)),
         }
     }
 
     pub fn stop(&mut self) {
         self.commits.detach();
+        if let Some(ref mut watch) = self.live_watch {
+            let _end = watch.stop();
+        }
     }
 
     fn apply_doc_create(&mut self, id: DocumentId, kind: &str, content: &DocumentContent) -> bool {
+        if kind == DOC_LIVE && self.live_watch.is_some() {
+            return false;
+        }
         match content {
             DocumentContent::Base { version, value } => {
                 if let Some((old_id, _)) = self.doc_by_kind.insert(kind.to_owned(), (id, *version))
@@ -116,6 +224,9 @@ impl ConversationViewWatch {
         let Some((kind, current_ver)) = self.doc_ids.get(&id).cloned() else {
             return false;
         };
+        if kind == DOC_LIVE && self.live_watch.is_some() {
+            return false;
+        }
         match content {
             DocumentContent::Base { version, value } => {
                 self.doc_ids.insert(id, (kind.clone(), *version));
@@ -146,6 +257,9 @@ impl ConversationViewWatch {
         let Some((kind, _)) = self.doc_ids.remove(&id) else {
             return false;
         };
+        if kind == DOC_LIVE && self.live_watch.is_some() {
+            return false;
+        }
         if self
             .doc_by_kind
             .get(&kind)
@@ -227,11 +341,13 @@ pub async fn watch_conversation_view(
     window: ConversationWindow,
 ) -> Result<ConversationViewWatch, HarnessError> {
     let validated = ValidatedWindow::try_from(window)?;
-    let (loaded, commits) = session
+    let (mut loaded, commits) = session
         .read_and_observe_commits(move |tx| {
             load_conversation_view_in_read_tx(tx, conversation_id, validated)
         })
         .await?;
+    let live_watch = open_live_watch(session, conversation_id).await?;
+    sync_live_from_watch(&mut loaded.view, live_watch.as_ref());
 
     let mut doc_ids = BTreeMap::new();
     for (kind, &(doc_id, version)) in &loaded.doc_incarnations {
@@ -246,5 +362,6 @@ pub async fn watch_conversation_view(
         doc_ids,
         doc_by_kind: loaded.doc_incarnations,
         commits,
+        live_watch,
     })
 }

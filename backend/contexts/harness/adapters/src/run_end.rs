@@ -140,6 +140,11 @@ impl RunEndDispatcher {
         let inner_ref = Arc::clone(&self.inner);
 
         let Ok(mut state) = self.inner.state.lock() else {
+            reporter.emit_host_error(
+                Some(conversation_id),
+                None,
+                "RunEndDispatcher state lock poisoned while dispatching on_run_end",
+            );
             return;
         };
         let Some(rt) = state
@@ -147,6 +152,11 @@ impl RunEndDispatcher {
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
         else {
+            reporter.emit_host_error(
+                Some(conversation_id),
+                None,
+                "RunEndDispatcher has no active Tokio runtime handle to dispatch on_run_end",
+            );
             return;
         };
         let dispatch_id = state.next_id;

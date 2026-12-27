@@ -2,11 +2,14 @@ use pcode_durable_engine::{
     CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ROOT_CONVERSATION_ID,
     Session, SessionError, WriteTx,
 };
-use pcode_harness_domain::{DOC_AGENT, HarnessError};
+use pcode_harness_domain::{HarnessError, attenuate_agent_state_with_ceiling};
 use pcode_harness_public::{AgentPatch, AgentState};
 use std::sync::Arc;
 
-use crate::shared::doc_ops::{create_builtin_docs_for_new_conversation, read_candidate_doc_typed};
+use crate::shared::doc_ops::{
+    create_builtin_docs_for_new_conversation, prefetch_agent_ceiling_in_read_tx,
+    read_candidate_agent_ceiling_in_tx,
+};
 
 pub trait ConversationCreatedPort: Send + Sync {
     fn on_conversation_created_in_tx(
@@ -26,10 +29,13 @@ pub fn create_conversation_in_tx_with_hook(
 ) -> Result<ConversationId, SessionError> {
     let effective_agent = match &ownership {
         ConversationOwnership::Task(owner) => {
-            let mut inherited: AgentState =
-                read_candidate_doc_typed(w, owner.conversation_id, DOC_AGENT)?;
+            let ceiling = read_candidate_agent_ceiling_in_tx(w, &[owner.conversation_id])?;
+            let mut inherited = ceiling.as_ref().map_or_default(|c| c.effective.clone());
             if let Some(patch) = agent_patch {
                 patch.apply_to(&mut inherited);
+                if let Some(ref c) = ceiling {
+                    inherited = attenuate_agent_state_with_ceiling(c, &inherited);
+                }
             }
             Some(inherited)
         }
@@ -46,11 +52,16 @@ pub fn create_conversation_in_tx_with_hook(
     let cid = w.create_conversation(ownership)?;
     create_builtin_docs_for_new_conversation(w, cid, effective_agent.as_ref(), true, now_ms)?;
     if let Some(hook) = on_created {
-        let record = ConversationRecord {
-            id: cid,
-            parent: None,
-            owner,
-        };
+        let record = w
+            .collect_candidate_conversations()?
+            .into_iter()
+            .find(|c| c.id == cid)
+            .unwrap_or(ConversationRecord {
+                id: cid,
+                parent: None,
+                root_conversation_id: owner.as_ref().map(|o| o.conversation_id),
+                owner,
+            });
         hook.on_conversation_created_in_tx(w, &record, now_ms)?;
     }
     Ok(cid)
@@ -74,6 +85,9 @@ pub async fn create_conversation_with_hook(
     let now_ms = session.clock().now_ms();
     let cid = session
         .commit(CommitOptions::default(), move |tx| {
+            if let ConversationOwnership::Task(ref owner) = ownership {
+                let _prefetched = prefetch_agent_ceiling_in_read_tx(&tx, &[owner.conversation_id])?;
+            }
             tx.write(move |w| {
                 create_conversation_in_tx_with_hook(
                     w,

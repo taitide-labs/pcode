@@ -68,8 +68,18 @@ impl WriteTx<'_> {
         })
     }
 
-    pub(super) fn conversation_exists(&self, id: ConversationId) -> bool {
-        self.staged_convs.contains_key(&id) || self.ws.conversations.contains_key(&id)
+    pub(super) fn conversation_exists(&mut self, id: ConversationId) -> Result<bool, SessionError> {
+        if self.staged_convs.contains_key(&id)
+            || self.ws.conversations.contains_key(&id)
+            || self.prefetched.conversations.contains_key(&id)
+        {
+            return Ok(true);
+        }
+        if let Some(conv) = self.storage.get_conversation(id)? {
+            self.prefetched.conversations.insert(id, conv);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn validate_live_conversation_owner(
@@ -104,7 +114,7 @@ impl WriteTx<'_> {
 
     pub fn create_root_conversation(&mut self) -> Result<ConversationRecord, SessionError> {
         let id = ROOT_CONVERSATION_ID;
-        if self.conversation_exists(id) {
+        if self.conversation_exists(id)? {
             return Err(SessionError::Refused(
                 StorageRefusal::DuplicateConversationId { id },
             ));
@@ -116,6 +126,7 @@ impl WriteTx<'_> {
             id,
             parent: None,
             owner: None,
+            root_conversation_id: None,
         };
         self.staged_convs.insert(id, record.clone());
         self.actions.push(StagedAction::Direct {
@@ -139,11 +150,19 @@ impl WriteTx<'_> {
                 Some(owner)
             }
         };
+        let root_conversation_id = owner.as_ref().map(|o| {
+            self.staged_convs
+                .get(&o.conversation_id)
+                .or_else(|| self.ws.conversations.get(&o.conversation_id))
+                .or_else(|| self.prefetched.conversations.get(&o.conversation_id))
+                .map_or(o.conversation_id, ConversationRecord::effective_root_id)
+        });
         let id = self.alloc_conv_id()?;
         let record = ConversationRecord {
             id,
             parent: None,
             owner,
+            root_conversation_id,
         };
         self.staged_convs.insert(id, record.clone());
         self.actions.push(StagedAction::Direct {
@@ -159,7 +178,7 @@ impl WriteTx<'_> {
         conversation_id: ConversationId,
         draft: EntryDraft,
     ) -> Result<EntryId, SessionError> {
-        if !self.conversation_exists(conversation_id) {
+        if !self.conversation_exists(conversation_id)? {
             return Err(SessionError::ConversationNotFound {
                 id: conversation_id,
             });
@@ -209,6 +228,7 @@ impl WriteTx<'_> {
             .ws
             .conv_latest_head
             .get(&conversation_id)
+            .or_else(|| self.prefetched.conv_heads.get(&conversation_id))
             .copied()
             .flatten())
     }
@@ -216,6 +236,9 @@ impl WriteTx<'_> {
     pub fn candidate_task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
         if let Some(staged) = self.staged_tasks.get(&id) {
             return Ok(Some(staged.clone()));
+        }
+        if let Some(overlay) = self.ws.group_overlay.tasks.get(&id) {
+            return Ok(Some(overlay.clone()));
         }
         if let Some(live) = self.ws.live_tasks.get(&id) {
             return Ok(Some(live.clone()));
@@ -228,6 +251,9 @@ impl WriteTx<'_> {
         for (id, task) in &self.prefetched.tasks {
             by_id.entry(*id).or_insert_with(|| task.clone());
         }
+        for (id, task) in &self.ws.group_overlay.tasks {
+            by_id.insert(*id, task.clone());
+        }
         for (id, task) in &self.staged_tasks {
             by_id.insert(*id, task.clone());
         }
@@ -236,10 +262,40 @@ impl WriteTx<'_> {
 
     pub fn collect_candidate_conversations(&self) -> Result<Vec<ConversationRecord>, SessionError> {
         let mut by_id: BTreeMap<ConversationId, ConversationRecord> = self.ws.conversations.clone();
+        for (id, conv) in &self.prefetched.conversations {
+            by_id.entry(*id).or_insert_with(|| conv.clone());
+        }
         for (id, conv) in &self.staged_convs {
             by_id.insert(*id, conv.clone());
         }
         Ok(by_id.into_values().collect())
+    }
+
+    pub(crate) fn collect_active_conversations_for_tasks(
+        &self,
+        tasks: &[TaskRecord],
+        extra_seed: Option<ConversationId>,
+    ) -> Vec<ConversationRecord> {
+        let seeds = tasks
+            .iter()
+            .map(|task| task.conversation_id)
+            .chain(extra_seed);
+        let ids = super::super::state::collect_reachable_conversation_ids(seeds, |cid| {
+            self.staged_convs
+                .get(&cid)
+                .or_else(|| self.ws.conversations.get(&cid))
+                .or_else(|| self.prefetched.conversations.get(&cid))
+                .cloned()
+        });
+        ids.into_iter()
+            .filter_map(|cid| {
+                self.staged_convs
+                    .get(&cid)
+                    .or_else(|| self.ws.conversations.get(&cid))
+                    .or_else(|| self.prefetched.conversations.get(&cid))
+                    .cloned()
+            })
+            .collect()
     }
 
     pub(crate) fn failed_terminal_wait_targets(&self) -> &BTreeSet<TaskId> {
@@ -257,6 +313,8 @@ impl WriteTx<'_> {
             touched_deferred_ids: self.touched_deferred_ids,
             touched_deferred_addrs: self.touched_deferred_addrs,
             next_counters: self.counters,
+            prefetched_conversations: self.prefetched.conversations,
+            prefetched_conv_heads: self.prefetched.conv_heads,
             prefetched_docs: self.prefetched.docs_by_id,
             prefetched_entries: self.prefetched.entries,
             extra_failed_terminal_wait_targets: self.extra_failed_terminal_wait_targets,
@@ -271,7 +329,7 @@ impl WriteTx<'_> {
         initial_checkpoint: JsonValue,
         options: &crate::TaskCreateOptions,
     ) -> Result<TaskId, SessionError> {
-        if !self.conversation_exists(options.conversation_id) {
+        if !self.conversation_exists(options.conversation_id)? {
             return Err(SessionError::ConversationNotFound {
                 id: options.conversation_id,
             });
@@ -426,6 +484,9 @@ impl WriteTx<'_> {
     ) -> Result<Option<SubmissionRecord>, SessionError> {
         if let Some(staged) = self.staged_submissions.get(&id) {
             return Ok(Some(staged.clone()));
+        }
+        if let Some(overlay) = self.ws.group_overlay.submissions.get(&id) {
+            return Ok(Some(overlay.clone()));
         }
         if let Some(active) = self.ws.active_submissions.get(&id) {
             return Ok(Some(active.clone()));

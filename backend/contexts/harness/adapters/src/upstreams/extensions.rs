@@ -5,11 +5,14 @@ mod task_adapter;
 
 use pcode_backend_core::MonotonicCounter;
 use pcode_contracts_core::{ConversationId, ConversationRecord};
-use pcode_durable_engine::{Session, SessionError, TaskRegistry, TaskRuntime, WriteTx};
-use pcode_extension::{
-    ExtensionBundle, ExtensionError, ExtensionHooks, HookContext, PromptSectionHandler,
-    RunEndContext, ToolDescriptor, ToolHandler, ToolWrapContext,
+use pcode_durable_engine::{
+    BoxFuture, NextTaskState, Session, SessionError, TaskId, TaskRegistry, TaskRuntime, WriteTx,
 };
+use pcode_extension::{
+    ExtensionBundle, ExtensionCommitBatch, ExtensionError, ExtensionHooks, HookContext,
+    PromptSectionHandler, RunEndContext, ToolDescriptor, ToolHandler, ToolWrapContext,
+};
+use pcode_harness_domain::{AgentCeiling, attenuate_agent_state_with_ceiling};
 use pcode_harness_features::{
     CompactionExtensionPort, CompiledJsonSchema, ConversationCreatedPort, GenerationExtensionPort,
     Reporter, ResolvedAgent, ToolContextOptions, ToolExtensionPort,
@@ -19,7 +22,9 @@ use pcode_model::ModelRouter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
-use self::commit_batch::run_on_conversation_created_in_tx;
+use self::commit_batch::{
+    GateSleepSlotTarget, execute_gate_sleep_with_batch, run_on_conversation_created_in_tx,
+};
 use self::hook_ctx::{ScopedContextConfig, ScopedRunEndContext, ScopedTaskContext};
 use self::resolve::{
     apply_section_wrappers, apply_tool_wrappers, classify_agent_tools, select_extensions,
@@ -233,7 +238,48 @@ impl ExtensionRegistry {
     }
 
     #[must_use]
+    pub fn is_namespace_pending(&self, namespace: &str) -> bool {
+        let Ok(guard) = self.inner.read() else {
+            return false;
+        };
+        let mut pending = false;
+        for name in &guard.bundle_order {
+            if let Some(entry) = guard.bundles.get(name) {
+                for ns in entry.bundle.namespaces() {
+                    if ns.name == namespace {
+                        pending = ns.pending;
+                    }
+                }
+            }
+        }
+        pending
+    }
+
+    #[must_use]
+    pub fn resolve_agent_with_ceiling(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
+        match ceiling {
+            Some(parent_ceiling) => {
+                let clamped = attenuate_agent_state_with_ceiling(parent_ceiling, agent);
+                self.resolve_agent_inner(&clamped, Some(parent_ceiling))
+            }
+            None => self.resolve_agent_inner(agent, None),
+        }
+    }
+
+    #[must_use]
     pub fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
+        self.resolve_agent_inner(agent, None)
+    }
+
+    fn resolve_agent_inner(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
         let (generation, selected): (u64, Vec<RegisteredBundle>) = {
             let Ok(guard) = self.inner.read() else {
                 return ResolvedAgent::default();
@@ -273,12 +319,19 @@ impl ExtensionRegistry {
                 section_map.insert(key, section);
             }
             if let Some(hooks) = entry.bundle.hooks() {
+                resolved.hook_extensions.push(entry.bundle.metadata().name);
                 resolved.hooks.push(hooks);
             }
         }
 
         let wrapped_tools = apply_tool_wrappers(&self.reporter, raw_tools, &selected);
-        classify_agent_tools(agent, &raw_tool_order, &wrapped_tools, &mut resolved);
+        classify_agent_tools(
+            agent,
+            ceiling,
+            &raw_tool_order,
+            &wrapped_tools,
+            &mut resolved,
+        );
         resolved.sections =
             apply_section_wrappers(&self.reporter, section_order, section_map, &selected);
         resolved
@@ -305,6 +358,7 @@ impl ExtensionRegistry {
                 output_limits: options.output_limits,
                 progress: options.progress.unwrap_or(true),
                 extension_name: None,
+                is_root_conversation: options.is_root_conversation,
             },
         )
     }
@@ -333,6 +387,14 @@ impl ConversationCreatedPort for ExtensionRegistry {
 impl GenerationExtensionPort for ExtensionRegistry {
     fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
         Self::resolve_agent(self, agent)
+    }
+
+    fn resolve_agent_with_ceiling(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
+        Self::resolve_agent_with_ceiling(self, agent, ceiling)
     }
 
     fn task_registry(&self) -> TaskRegistry {
@@ -365,6 +427,14 @@ impl CompactionExtensionPort for ExtensionRegistry {
         Self::resolve_agent(self, agent)
     }
 
+    fn resolve_agent_with_ceiling(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
+        Self::resolve_agent_with_ceiling(self, agent, ceiling)
+    }
+
     fn hook_context<'a>(&self, runtime: &'a TaskRuntime) -> Box<dyn HookContext + 'a> {
         Box::new(self.build_tool_context(runtime, ToolContextOptions::default()))
     }
@@ -375,11 +445,47 @@ impl ToolExtensionPort for ExtensionRegistry {
         Self::resolve_agent(self, agent)
     }
 
+    fn resolve_agent_with_ceiling(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
+        Self::resolve_agent_with_ceiling(self, agent, ceiling)
+    }
+
     fn tool_context<'a>(
         &self,
         runtime: &'a TaskRuntime,
         options: ToolContextOptions,
     ) -> Box<dyn ToolWrapContext + 'a> {
         Box::new(self.build_tool_context(runtime, options))
+    }
+
+    fn commit_sleep_with_batch<'a>(
+        &'a self,
+        runtime: &'a TaskRuntime,
+        batch: ExtensionCommitBatch,
+        next_state: NextTaskState,
+        conversation_id: ConversationId,
+        task_id: TaskId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        let hooks = self.all_hooks();
+        let registry = self.task_registry.clone();
+        let settings = self.settings.clone();
+        Box::pin(async move {
+            execute_gate_sleep_with_batch(
+                runtime,
+                &registry,
+                hooks,
+                &settings,
+                batch,
+                next_state,
+                GateSleepSlotTarget {
+                    cid: conversation_id,
+                    tid: task_id,
+                },
+            )
+            .await
+        })
     }
 }

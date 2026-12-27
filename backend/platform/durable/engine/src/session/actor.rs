@@ -55,6 +55,8 @@ fn finish_commit_decision<R: Send + 'static>(
                 touched_deferred_ids: decision.touched_deferred_ids,
                 touched_deferred_addrs: decision.touched_deferred_addrs,
                 next_counters: decision.next_counters,
+                prefetched_conversations: decision.prefetched_conversations,
+                prefetched_conv_heads: decision.prefetched_conv_heads,
                 prefetched_docs: decision.prefetched_docs,
                 prefetched_entries: decision.prefetched_entries,
                 extra_failed_terminal_wait_targets: decision.extra_failed_terminal_wait_targets,
@@ -242,6 +244,7 @@ struct CommitActor {
     published_state: PublishedSnapshot,
     rx: mpsc::Receiver<ActorMsg>,
     pending: VecDeque<ActorMsg>,
+    deferred_commits_since_evict: usize,
 }
 
 pub(super) fn spawn_commit_actor(
@@ -261,6 +264,7 @@ pub(super) fn spawn_commit_actor(
                 published_state,
                 rx,
                 pending: VecDeque::new(),
+                deferred_commits_since_evict: 0,
             };
             actor.run();
         })

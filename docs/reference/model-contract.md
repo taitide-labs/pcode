@@ -43,3 +43,12 @@ flowchart LR
   - `on_payload: Option<PayloadTransformFn>`：签名为 `Fn(&ModelInfo, JsonValue) -> BoxFuture<Result<JsonValue, ModelProviderError>>`，由具体供应商适配器在拼装完厂商原生线级请求体后、发送前执行（含内部重试重建载荷时重跑），将 `before_provider_request` 精确落在厂商原生协议面上。
 - **`ModelStreamEvent`**：携带显式 `content_index: usize` 的结构化流式事件（`TextDelta`、`TextEnd`、`ThinkingDelta`、`ThinkingSignature`、`ThinkingEnd`、`ToolCallStart`、`ToolCallDelta`、`ToolCallEnd`），消除隐式尾块假设；默认非流式降级路径按索引统一补发工具参数 `ToolCallDelta` 与 `ToolCallEnd`，支撑实时流按块增量落盘与中断后部分输出转换。
 - **`ModelRouter`**：线程安全共享句柄（`Clone + Send + Sync`），支持运行时按 `provider` 名称热注册、覆写、注销与路由分发，并在释放内部读锁后再调用具体 `ModelProvider` 方法，杜绝持锁跨外部回调或跨 `.await` 点。
+
+## 官方外层供应商适配器（`pcode-model-providers`）
+
+`backend/platform/model-providers`（包名 `pcode-model-providers`）位于 `contracts/model` 之外，仅依赖纯协议契约而不反向侵入内核（决策见 [ADR-0012](/docs/adr/0012-outer-walking-skeleton-and-env-boundary.md)），提供生产级双协议 OpenAI 适配实现：
+
+- **双协议路由与默认模型**：`OpenAiProvider` 按 `OpenAiApiMode` 统一封装 `OpenAiResponsesProvider`（`/v1/responses`，API 标识 `openai-responses`）与加固版 `OpenAiChatCompletionsProvider`（`/v1/chat/completions`，API 标识 `openai-completions`）；默认模型为 `gpt-6-luna`（默认上下文窗口 `272_000`、最大输出 `128_000`），并严格在注入鉴权头前执行 `ModelCallOptions::on_payload`。
+- **端点特性自动探测（`OpenAiCompat`）**：`OpenAiCompat::for_endpoint(base_url, model_id)` 自动识别 OpenAI 官方、Azure、OpenRouter、DeepSeek、Moonshot、Z.ai、Together、NVIDIA、Chutes、Cloudflare、xAI、Cerebras 等端点差异，动态决定 `max_completion_tokens` / `max_tokens` 字段、`developer` 角色、`stream_options`、`reasoning_effort`、`prompt_cache_key`、长缓存保留、`store` 与 `replay_reasoning_content` 推理内容回放。
+- **定点 `PicoUsd` 计费模型（`ModelPricing`）**：通过 `ModelPricing` 与 `ModelPricingRates` 按标准与长上下文阈值（如 `272_000` Token）精确核算定点 `PicoUsd` 费用，避免浮点漂移。
+- **零抖动 SSE 流与错误分类**：内置有界 `SseParser`（`MAX_SSE_EVENT_BYTES = 4 MiB`，支持 UTF-8 BOM 与 CR/LF/CRLF 跨块分片流式解析，避免高频分配抖动）；完整支持工具结果多模态图片（`ImageBlock`）与推理块（`ThinkingBlock`）回放；覆盖 30+ 厂商上下文溢出模式、不可重试配额/账单耗尽识别与流式可重试瞬态错误分类。

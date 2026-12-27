@@ -130,6 +130,27 @@ pub fn replay_sections(messages: &[ModelMessage]) -> Vec<(String, String)> {
 }
 
 #[must_use]
+pub fn replay_active_tools(messages: &[ModelMessage]) -> Vec<ModelToolDeclaration> {
+    let mut ordered: Vec<ModelToolDeclaration> = Vec::new();
+    for message in messages {
+        let ModelMessage::System(system) = message else {
+            continue;
+        };
+        for removed in &system.tools_removed {
+            ordered.retain(|tool| tool.name != *removed);
+        }
+        for added in &system.tools_added {
+            if let Some(slot) = ordered.iter_mut().find(|tool| tool.name == added.name) {
+                *slot = added.clone();
+            } else {
+                ordered.push(added.clone());
+            }
+        }
+    }
+    ordered
+}
+
+#[must_use]
 pub fn compute_system_prompt_diff(
     prev_sections: &[(String, String)],
     next_sections: &[(String, String)],

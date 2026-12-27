@@ -1,8 +1,9 @@
 use pcode_delta::JsonValue;
 use pcode_durable_core::{
     AbortReason, ActiveTaskGraph, SessionError, TaskBlockedReason, TaskEnvelopeState, TaskId,
-    TaskOutcome, TaskRecord, TaskStatus,
+    TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus,
 };
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -15,43 +16,87 @@ pub(super) struct OpenReconcileSnapshot {
     pub(super) abandon_candidates: BTreeSet<TaskId>,
 }
 
-pub(super) enum ResolvedHandler {
+pub(super) enum HandlerCheck {
     Ready {
         def_gen: u64,
         handler: Arc<dyn TaskHandler>,
-        migrated: Option<(u32, JsonValue, JsonValue)>,
     },
-    Blocked(TaskBlockedReason),
+    NeedsMigration {
+        def_gen: u64,
+        handler: Arc<dyn TaskHandler>,
+        from_version: u32,
+        to_version: u32,
+    },
+    Blocked {
+        reason: TaskBlockedReason,
+        def_gen: Option<u64>,
+        handler_version: Option<u32>,
+    },
 }
 
-pub(super) fn resolve_handler_for_task(
-    registry: &TaskRegistry,
-    task: &TaskRecord,
-) -> ResolvedHandler {
+pub(super) fn check_handler_for_task(registry: &TaskRegistry, task: &TaskRecord) -> HandlerCheck {
     let Some((def_gen, handler)) = registry.resolve(&task.kind) else {
-        return ResolvedHandler::Blocked(TaskBlockedReason::MissingTask);
+        return HandlerCheck::Blocked {
+            reason: TaskBlockedReason::MissingTask,
+            def_gen: None,
+            handler_version: None,
+        };
     };
     let handler_ver = handler.version();
     if handler_ver < task.version {
-        return ResolvedHandler::Blocked(TaskBlockedReason::TaskTooOld);
-    }
-    if handler_ver == task.version {
-        return ResolvedHandler::Ready {
-            def_gen,
-            handler,
-            migrated: None,
+        return HandlerCheck::Blocked {
+            reason: TaskBlockedReason::TaskTooOld,
+            def_gen: Some(def_gen),
+            handler_version: Some(handler_ver),
         };
     }
+    if handler_ver == task.version {
+        return HandlerCheck::Ready { def_gen, handler };
+    }
+    HandlerCheck::NeedsMigration {
+        def_gen,
+        handler,
+        from_version: task.version,
+        to_version: handler_ver,
+    }
+}
+
+pub(super) fn migrate_task_payload(
+    handler: &dyn TaskHandler,
+    task: &TaskRecord,
+    from_version: u32,
+    to_version: u32,
+) -> Result<(u32, JsonValue, JsonValue), SessionError> {
     let Some(checkpoint) = task.envelope.checkpoint().cloned() else {
-        return ResolvedHandler::Blocked(TaskBlockedReason::MigrationFailed);
+        return Err(SessionError::InvalidTaskState {
+            detail: format!(
+                "task `{}` is missing checkpoint required to migrate from v{from_version} to v{to_version}",
+                task.kind
+            ),
+        });
     };
-    match handler.migrate(task.input.clone(), checkpoint, task.version) {
-        Ok((new_input, new_checkpoint)) => ResolvedHandler::Ready {
-            def_gen,
-            handler,
-            migrated: Some((handler_ver, new_input, new_checkpoint)),
+    let (new_input, new_checkpoint) =
+        handler.migrate(task.input.clone(), checkpoint, from_version)?;
+    Ok((to_version, new_input, new_checkpoint))
+}
+
+pub(super) fn migration_failed_outcome(
+    from_version: u32,
+    to_version: u32,
+    detail: &str,
+) -> TaskOutcome {
+    TaskOutcome::Faulted {
+        error: TaskOutcomeError {
+            message: format!(
+                "task migration failed from v{from_version} to v{to_version}: {detail}"
+            ),
+            detail: Some(json!({
+                "reason": "migration_failed",
+                "fromVersion": from_version,
+                "toVersion": to_version,
+                "error": detail,
+            })),
         },
-        Err(_) => ResolvedHandler::Blocked(TaskBlockedReason::MigrationFailed),
     }
 }
 
@@ -99,10 +144,9 @@ pub(super) fn write_scheduler_outcome(
     on_cleanup: Option<&TerminalCleanupFn>,
 ) -> Result<TaskRecord, SessionError> {
     let task_id = record.id;
-    let mut graph = ActiveTaskGraph::from_records(
-        w.collect_candidate_tasks()?,
-        w.collect_candidate_conversations()?,
-    );
+    let tasks = w.collect_candidate_tasks()?;
+    let convs = w.collect_active_conversations_for_tasks(&tasks, Some(record.conversation_id));
+    let mut graph = ActiveTaskGraph::from_records(tasks, convs);
     if graph.get_task(task_id).is_none() {
         graph.upsert_task(record);
     }
@@ -233,10 +277,9 @@ pub(super) async fn reconcile_graph(
     session
         .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
-                let mut graph = ActiveTaskGraph::from_records(
-                    w.collect_candidate_tasks()?,
-                    w.collect_candidate_conversations()?,
-                );
+                let tasks = w.collect_candidate_tasks()?;
+                let convs = w.collect_active_conversations_for_tasks(&tasks, None);
+                let mut graph = ActiveTaskGraph::from_records(tasks, convs);
                 for &tid in w.failed_terminal_wait_targets() {
                     graph.mark_terminal_non_completed(tid);
                 }

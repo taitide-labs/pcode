@@ -1,7 +1,7 @@
-use crate::ExtensionError;
+use crate::{ExtensionCommitBatch, ExtensionError};
 use pcode_contracts_core::{
-    ConversationId, EntryId, EntryRecord, JoinPolicy, SignalKey, TaskId, TaskOutcome,
-    ToolExecutionMode,
+    ContractError, ConversationId, EntryId, EntryRecord, JoinPolicy, SignalKey, TaskId,
+    TaskOutcome, ToolExecutionMode,
 };
 use pcode_delta::{JsonObject, JsonValue};
 use pcode_model::{
@@ -11,10 +11,55 @@ use pcode_model::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Built-in signal name emitted when a pending extension namespace finishes connecting.
+pub const NAMESPACE_READY_SIGNAL: &str = "sys.namespace-ready";
+
+/// Returns the deterministic [`SignalKey`] emitted when `namespace` finishes connecting.
+pub fn namespace_ready_signal_key(namespace: &str) -> Result<SignalKey, ContractError> {
+    SignalKey::new(NAMESPACE_READY_SIGNAL, namespace)
+}
+
+/// Execution phase for [`crate::ExtensionHooks::before_tool`] gating.
+///
+/// Hooks execute stably ordered by phase: [`Self::Transform`], then [`Self::Policy`],
+/// then [`Self::Observe`]. Arguments become frozen once the pipeline leaves [`Self::Transform`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum HookPhase {
+    #[default]
+    Transform,
+    Policy,
+    Observe,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionMetadata {
     pub name: String,
     pub version: u32,
+    #[serde(default)]
+    pub mandatory: bool,
+}
+
+impl ExtensionMetadata {
+    /// Constructs non-mandatory extension metadata.
+    #[must_use]
+    pub fn new(name: impl Into<String>, version: u32) -> Self {
+        Self {
+            name: name.into(),
+            version,
+            mandatory: false,
+        }
+    }
+
+    /// Marks this extension as mandatory so selection filters cannot drop it.
+    #[must_use]
+    pub const fn with_mandatory(mut self, mandatory: bool) -> Self {
+        self.mandatory = mandatory;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -205,6 +250,8 @@ pub struct ExtensionNamespace {
     pub instructions: Option<String>,
     #[serde(default)]
     pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +290,8 @@ pub struct NestedToolExecutionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<JsonValue>,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -513,7 +562,20 @@ pub enum BeforeToolDecision {
     Sleep {
         until: Option<u64>,
         signals: Vec<SignalKey>,
+        batch: Option<ExtensionCommitBatch>,
     },
+}
+
+impl BeforeToolDecision {
+    /// Constructs a [`Self::Sleep`] decision without an atomic commit batch.
+    #[must_use]
+    pub const fn sleep(until: Option<u64>, signals: Vec<SignalKey>) -> Self {
+        Self::Sleep {
+            until,
+            signals,
+            batch: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -98,9 +98,6 @@ impl DiffCollector {
 
 #[must_use]
 pub fn diff_revisions(before: &JsonValue, after: &JsonValue) -> Vec<Op> {
-    if before == after {
-        return Vec::new();
-    }
     let mut collector = DiffCollector::new();
     diff_node(&Path::root(), before, after, &mut collector);
     if collector.overflowed {
@@ -110,11 +107,18 @@ pub fn diff_revisions(before: &JsonValue, after: &JsonValue) -> Vec<Op> {
 }
 
 fn diff_node(path: &Path, before: &JsonValue, after: &JsonValue, out: &mut DiffCollector) {
-    if out.overflowed || before == after {
+    if out.overflowed {
         return;
     }
     match (before, after) {
-        (JsonValue::String(b), JsonValue::String(a)) => diff_strings(path, b, a, out),
+        (JsonValue::Null, JsonValue::Null) => {}
+        (JsonValue::Bool(b), JsonValue::Bool(a)) if b == a => {}
+        (JsonValue::Number(b), JsonValue::Number(a)) if b == a => {}
+        (JsonValue::String(b), JsonValue::String(a)) => {
+            if b != a {
+                diff_strings(path, b, a, out);
+            }
+        }
         (JsonValue::Object(b), JsonValue::Object(a)) => diff_objects(path, b, a, out),
         (JsonValue::Array(b), JsonValue::Array(a)) => diff_arrays(path, b, a, out),
         (_, _) => out.emit_set(path, after),
@@ -207,21 +211,14 @@ fn has_unsafe_diff_key(before: &JsonObject, after: &JsonObject) -> bool {
 }
 
 fn diff_arrays(path: &Path, before: &[JsonValue], after: &[JsonValue], out: &mut DiffCollector) {
-    if before.len() == after.len()
-        && before.len() > 1
-        && let Some(permutation) = find_permutation(before, after)
-    {
-        out.emit(Op::PermuteArray {
-            path: path.clone(),
-            permutation,
-        });
-        return;
-    }
     let prefix = before
         .iter()
         .zip(after.iter())
         .take_while(|(a, b)| a == b)
         .count();
+    if prefix == before.len() && prefix == after.len() {
+        return;
+    }
     let max_suffix = before.len().min(after.len()).saturating_sub(prefix);
     let suffix = before
         .iter()
@@ -240,6 +237,16 @@ fn diff_arrays(path: &Path, before: &[JsonValue], after: &[JsonValue], out: &mut
     {
         let child: NonEmptyPath = path.child(Segment::index(prefix));
         diff_node(&child.to_path(), b_elem, a_elem, out);
+        return;
+    }
+    if before.len() == after.len()
+        && before.len() > 1
+        && let Some(permutation) = find_permutation(before, after)
+    {
+        out.emit(Op::PermuteArray {
+            path: path.clone(),
+            permutation,
+        });
         return;
     }
     let items = after

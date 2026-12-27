@@ -39,6 +39,7 @@ fn conv(id: u64) -> ConversationRecord {
         id: cid(id),
         parent: None,
         owner: None,
+        root_conversation_id: None,
     }
 }
 
@@ -815,6 +816,7 @@ fn entry_record_preserves_typed_model_messages_through_visible_entries() {
             at: eid(1),
         }),
         owner: None,
+        root_conversation_id: None,
     };
     let e1 = EntryRecord {
         id: eid(1),

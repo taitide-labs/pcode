@@ -3,7 +3,7 @@ use pcode_extension::{
     ExtensionBundle, ExtensionError, PromptSectionHandler, ToolCaller, ToolDescriptor,
     WrappedToolChain,
 };
-use pcode_harness_domain::RESERVED_SYS_PREFIX;
+use pcode_harness_domain::{AgentCeiling, RESERVED_SYS_PREFIX};
 use pcode_harness_features::{CompiledJsonSchema, Reporter, ResolvedAgent, ResolvedTool};
 use pcode_harness_public::AgentState;
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,7 +93,7 @@ pub(super) fn select_extensions(
     filter: Option<&SelectionFilter>,
     state: &RegistryState,
 ) -> Vec<RegisteredBundle> {
-    let names: Vec<String> = match filter {
+    let mut names: Vec<String> = match filter {
         None => state.bundle_order.clone(),
         Some(SelectionFilter::Exact(list)) => list.clone(),
         Some(SelectionFilter::Patch { add, remove }) => {
@@ -110,6 +110,14 @@ pub(super) fn select_extensions(
                 .collect()
         }
     };
+    for name in &state.bundle_order {
+        if let Some(entry) = state.bundles.get(name)
+            && entry.bundle.metadata().mandatory
+            && !names.contains(name)
+        {
+            names.push(name.clone());
+        }
+    }
     let mut seen = BTreeSet::new();
     names
         .into_iter()
@@ -288,6 +296,7 @@ fn explicit_filter_names(filter: Option<&SelectionFilter>) -> Vec<String> {
 
 pub(super) fn classify_agent_tools(
     agent: &AgentState,
+    ceiling: Option<&AgentCeiling>,
     tool_order: &[String],
     wrapped_tools: &BTreeMap<String, Arc<ResolvedTool>>,
     resolved: &mut ResolvedAgent,
@@ -331,6 +340,11 @@ pub(super) fn classify_agent_tools(
         {
             continue;
         }
+        if tool.descriptor().deferred
+            && ceiling.is_some_and(|parent| !parent.unlocks_deferred(&name))
+        {
+            continue;
+        }
         if tool.descriptor().callers.contains(&ToolCaller::Model) {
             resolved.tools.insert(name, Arc::clone(tool));
         }
@@ -345,6 +359,11 @@ pub(super) fn classify_agent_tools(
         };
         if !passes_filter(agent.tools.as_ref(), name)
             || !passes_filter(agent.model_tools.as_ref(), name)
+        {
+            continue;
+        }
+        if tool.descriptor().deferred
+            && ceiling.is_some_and(|parent| !parent.unlocks_deferred(name))
         {
             continue;
         }

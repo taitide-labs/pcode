@@ -75,7 +75,7 @@ fn checkpoints_and_model_messages_roundtrip_strictly() {
     assert_eq!(val.get("phase").and_then(JsonValue::as_str), Some("tools"));
     assert_eq!(GenerationCheckpoint::from_json(&val), Ok(gen_cp));
 
-    let tool_cp = ToolCheckpoint::Call;
+    let tool_cp = ToolCheckpoint::call_initial();
     let tool_val = tool_cp.to_json().expect("encode tool checkpoint");
     assert_eq!(ToolCheckpoint::from_json(&tool_val), Ok(tool_cp));
 

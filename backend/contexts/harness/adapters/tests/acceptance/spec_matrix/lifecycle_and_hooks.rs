@@ -112,6 +112,7 @@ impl ExtensionBundle for AsyncRunEndExt {
         ExtensionMetadata {
             name: "ext.async-run-end".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -317,6 +318,7 @@ impl ExtensionHooks for ParkedGateHooks {
                 return Ok(BeforeToolDecision::Sleep {
                     until: None,
                     signals: vec![sig],
+                    batch: None,
                 });
             }
             Ok(BeforeToolDecision::Allow { arguments: None })
@@ -355,6 +357,7 @@ impl ExtensionBundle for GuardedExt {
         ExtensionMetadata {
             name: "ext.guarded".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -377,6 +380,7 @@ impl ExtensionBundle for DynamicCapExt {
         ExtensionMetadata {
             name: "ext.new-cap".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 }

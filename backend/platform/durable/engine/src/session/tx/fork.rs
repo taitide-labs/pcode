@@ -51,7 +51,8 @@ impl WriteTx<'_> {
             let conv = self
                 .staged_convs
                 .get(&cur_id)
-                .or_else(|| self.ws.conversations.get(&cur_id));
+                .or_else(|| self.ws.conversations.get(&cur_id))
+                .or_else(|| self.prefetched.conversations.get(&cur_id));
             let Some(conv) = conv else {
                 break;
             };
@@ -76,7 +77,7 @@ impl WriteTx<'_> {
         at_entry_id: EntryId,
         ownership: ConversationOwnership,
     ) -> Result<ConversationId, SessionError> {
-        if !self.conversation_exists(parent_id) {
+        if !self.conversation_exists(parent_id)? {
             return Err(SessionError::ConversationNotFound { id: parent_id });
         }
         let owner = match ownership {
@@ -117,6 +118,12 @@ impl WriteTx<'_> {
             None => DocumentPoint::Current,
         };
 
+        let root_id = self
+            .staged_convs
+            .get(&parent_id)
+            .or_else(|| self.ws.conversations.get(&parent_id))
+            .or_else(|| self.prefetched.conversations.get(&parent_id))
+            .map_or(parent_id, ConversationRecord::effective_root_id);
         let child_id = self.alloc_conv_id()?;
         let record = ConversationRecord {
             id: child_id,
@@ -125,6 +132,7 @@ impl WriteTx<'_> {
                 at: at_entry_id,
             }),
             owner,
+            root_conversation_id: Some(root_id),
         };
         self.staged_convs.insert(child_id, record.clone());
         self.actions.push(StagedAction::Direct {
@@ -143,6 +151,11 @@ impl WriteTx<'_> {
         if let Some(prefetched) = self.prefetched.fork_current_docs.get(&parent_id) {
             for doc in prefetched {
                 by_id.insert(doc.record.id, doc.clone());
+            }
+        }
+        for (id, hot) in &self.prefetched.docs_by_id {
+            if hot.address.scope() == target_scope && !hot.retired {
+                by_id.entry(*id).or_insert_with(|| hot.to_stored());
             }
         }
         for (id, hot) in &self.ws.hot_docs {
@@ -183,6 +196,11 @@ impl WriteTx<'_> {
         }
         let target_scope = DocumentScopeKey::Conversation(parent_id);
         let mut by_id: BTreeMap<DocumentId, HotDoc> = BTreeMap::new();
+        for (id, hot) in &self.prefetched.docs_by_id {
+            if hot.address.scope() == target_scope {
+                by_id.insert(*id, hot.clone());
+            }
+        }
         for (id, hot) in &self.ws.hot_docs {
             if hot.address.scope() == target_scope {
                 by_id.insert(*id, hot.clone());

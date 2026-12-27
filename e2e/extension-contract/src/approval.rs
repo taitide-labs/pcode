@@ -78,6 +78,7 @@ impl ExtensionHooks for ApprovalHooks {
             Ok(BeforeToolDecision::Sleep {
                 until: None,
                 signals: vec![key],
+                batch: None,
             })
         })
     }
@@ -88,6 +89,7 @@ impl ExtensionBundle for ApprovalGateExtension {
         ExtensionMetadata {
             name: "approval-gate".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

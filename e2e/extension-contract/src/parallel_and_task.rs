@@ -168,6 +168,7 @@ impl ExtensionBundle for ParallelBarrierExtension {
         ExtensionMetadata {
             name: "parallel-barrier".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 
@@ -445,6 +446,7 @@ impl ExtensionBundle for AtomicDocExtension {
         ExtensionMetadata {
             name: "atomic-doc".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

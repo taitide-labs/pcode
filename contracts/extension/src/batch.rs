@@ -96,6 +96,18 @@ impl ExtensionSubmitDraft {
     }
 }
 
+/// Persistence and fork retention policy for custom extension documents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum DocumentPolicy {
+    /// Store only the latest document value and copy current value on fork.
+    #[default]
+    Latest,
+    /// Preserve versioned history for point-in-time `AsOf` fork snapshots.
+    Rewindable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 #[non_exhaustive]
@@ -103,6 +115,8 @@ pub enum ExtensionWriteOp {
     UpsertCustomDoc {
         address: DocumentAddress,
         value: JsonObject,
+        #[serde(default)]
+        policy: DocumentPolicy,
     },
     DeleteCustomDoc {
         address: DocumentAddress,
@@ -133,6 +147,8 @@ pub enum ExtensionWriteOp {
         draft: ExtensionSubmitDraft,
     },
     CreateOwnedConversation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_patch: Option<Box<AgentPatch>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,7 +258,20 @@ impl ExtensionCommitBatch {
     }
 
     pub fn upsert_custom_doc(&mut self, address: DocumentAddress, value: JsonObject) -> &mut Self {
-        self.push(ExtensionWriteOp::UpsertCustomDoc { address, value })
+        self.upsert_custom_doc_with_policy(address, value, DocumentPolicy::default())
+    }
+
+    pub fn upsert_custom_doc_with_policy(
+        &mut self,
+        address: DocumentAddress,
+        value: JsonObject,
+        policy: DocumentPolicy,
+    ) -> &mut Self {
+        self.push(ExtensionWriteOp::UpsertCustomDoc {
+            address,
+            value,
+            policy,
+        })
     }
 
     pub fn delete_custom_doc(&mut self, address: DocumentAddress) -> &mut Self {
@@ -291,8 +320,18 @@ impl ExtensionCommitBatch {
         agent_patch: Option<AgentPatch>,
         initial_submit: Option<ExtensionSubmitDraft>,
     ) -> LocalConvRef {
+        self.create_owned_conversation_keyed(None, agent_patch, initial_submit)
+    }
+
+    pub fn create_owned_conversation_keyed(
+        &mut self,
+        key: Option<String>,
+        agent_patch: Option<AgentPatch>,
+        initial_submit: Option<ExtensionSubmitDraft>,
+    ) -> LocalConvRef {
         let index = self.created_conversation_count();
         self.ops.push(ExtensionWriteOp::CreateOwnedConversation {
+            key,
             agent_patch: agent_patch.map(Box::new),
             initial_submit,
         });

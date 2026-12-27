@@ -30,9 +30,7 @@ use std::task::{Context, Poll, Wake as TaskWake, Waker};
 use std::time::Duration;
 use tokio::sync::Barrier;
 
-fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case id must be non-empty");
-}
+use crate::support::bind_matrix_case;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

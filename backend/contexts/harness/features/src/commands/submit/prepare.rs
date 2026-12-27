@@ -2,7 +2,10 @@ use pcode_contracts_core::SubmissionNotify;
 use pcode_durable_engine::{
     ConversationId, ConversationRecord, EntryId, EntryQuery, ReadTx, ScanOrder, SessionError,
 };
-use pcode_harness_domain::{EntryKind, HarnessError, RequestId, SubmissionKind};
+use pcode_harness_domain::{
+    DOC_AGENT, DOC_INBOX, DOC_LIVE, DOC_PROVIDER, DOC_USAGE, EntryKind, HarnessError, RequestId,
+    SubmissionKind,
+};
 use pcode_harness_public::{HarnessSettings, SubmitDraft, SubmitOutcome};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -199,6 +202,11 @@ pub fn prepare_admit(
                 run_task_id: None,
             }),
         });
+    }
+
+    for kind in [DOC_LIVE, DOC_INBOX, DOC_USAGE, DOC_AGENT, DOC_PROVIDER] {
+        let addr = crate::shared::doc_ops::conv_doc_addr(conversation_id, kind)?;
+        let _prefetched = tx.find_doc(&addr)?;
     }
 
     let active_start = latest_active_head_in_chain(tx, &conv)?;

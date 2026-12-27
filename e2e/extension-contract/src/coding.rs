@@ -135,6 +135,7 @@ impl ExtensionBundle for CodingToolsExtension {
         ExtensionMetadata {
             name: "coding-tools".to_owned(),
             version: 1,
+            mandatory: false,
         }
     }
 

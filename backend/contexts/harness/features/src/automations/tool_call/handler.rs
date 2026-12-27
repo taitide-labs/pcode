@@ -10,12 +10,16 @@ use pcode_durable_engine::{
     BoxFuture, CommitOptions, ConversationId, NextTaskState, Session, SessionError, SignalKey,
     TaskHandler, TaskId, TaskRecord, TaskRuntime, WakeReason,
 };
-use pcode_extension::{ReplayPolicy, ToolControl, ToolDiagnostic, ToolHookCall};
+use pcode_extension::{
+    ExtensionCommitBatch, ReplayPolicy, ToolControl, ToolDiagnostic, ToolHookCall,
+    namespace_ready_signal_key,
+};
 use pcode_harness_domain::{
     DOC_AGENT, TASK_TOOL, ToolCheckpoint, ToolResultContentBlock, ToolSlotStatus,
 };
 use pcode_harness_public::{AgentState, HarnessSettings};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use crate::shared::doc_ops::read_doc_typed;
 use crate::shared::model_types::{Reporter, ResolvedAgent, ResolvedTool, ToolContextOptions};
@@ -23,7 +27,7 @@ use crate::shared::model_types::{Reporter, ResolvedAgent, ResolvedTool, ToolCont
 use super::types::ToolExtensionPort;
 
 use self::execute::{CommittedToolIntent, execute_committed_intent};
-use self::gate::{GateEvaluation, evaluate_before_tool_gates};
+use self::gate::{GateEvaluation, GateResume, evaluate_before_tool_gates};
 use self::input::{
     ParsedToolInput, ToolResolveResult, extract_call, resolve_tool_for_call, resolve_tool_handler,
 };
@@ -32,15 +36,15 @@ pub use self::schema::{
     CompiledJsonSchema, ToolArgumentError, compile_tool_schema, validate_arguments_against_schema,
     validate_arguments_with_compiled, validate_value_against_schema, validate_value_with_compiled,
 };
-use self::settle::{
-    ToolResultPayload, ToolTaskSettlement, commit_tool_result, update_slot_status_in_tx,
-};
+pub use self::settle::update_slot_status_in_tx;
+use self::settle::{ToolResultPayload, ToolTaskSettlement, commit_tool_result};
 
 pub struct ToolTaskHandler {
     pub(super) session: Session,
     pub(super) extensions: Arc<dyn ToolExtensionPort>,
     pub(super) settings: HarnessSettings,
     pub(super) reporter: Reporter,
+    in_flight: Arc<Mutex<BTreeMap<TaskId, Arc<ResolvedTool>>>>,
 }
 
 impl std::fmt::Debug for ToolTaskHandler {
@@ -58,6 +62,48 @@ struct GateContext<'a> {
     resolved: &'a ResolvedAgent,
     tool: &'a Arc<ResolvedTool>,
     hook_call: ToolHookCall,
+    wake: Option<&'a WakeReason>,
+    resume: GateResume,
+}
+
+struct GateSleepContext<'a> {
+    task: &'a TaskRecord,
+    input: &'a ParsedToolInput,
+    resolved: &'a ResolvedAgent,
+    tool: &'a Arc<ResolvedTool>,
+    call_id: String,
+    canonical_name: String,
+    parent: Option<pcode_extension::ParentCallRef>,
+}
+
+struct ParkCallParams {
+    cid: ConversationId,
+    tid: TaskId,
+    until: Option<u64>,
+    signals: Vec<SignalKey>,
+    batch: Option<ExtensionCommitBatch>,
+    resume: GateResume,
+    arguments: Option<JsonObject>,
+}
+
+pub(super) struct ToolPinGuard<'a> {
+    handler: &'a ToolTaskHandler,
+    task_id: TaskId,
+    retained: bool,
+}
+
+impl ToolPinGuard<'_> {
+    pub(super) const fn retain(&mut self) {
+        self.retained = true;
+    }
+}
+
+impl Drop for ToolPinGuard<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            self.handler.unpin_tool(self.task_id);
+        }
+    }
 }
 
 impl ToolTaskHandler {
@@ -73,7 +119,44 @@ impl ToolTaskHandler {
             extensions,
             settings,
             reporter,
+            in_flight: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    pub(super) fn pin_tool_guard(
+        &self,
+        task_id: TaskId,
+        tool: Arc<ResolvedTool>,
+    ) -> ToolPinGuard<'_> {
+        if let Ok(mut map) = self.in_flight.lock() {
+            map.insert(task_id, tool);
+        }
+        ToolPinGuard {
+            handler: self,
+            task_id,
+            retained: false,
+        }
+    }
+
+    pub(super) fn unpin_tool_guard(&self, task_id: TaskId) -> ToolPinGuard<'_> {
+        ToolPinGuard {
+            handler: self,
+            task_id,
+            retained: false,
+        }
+    }
+
+    pub(super) fn unpin_tool(&self, task_id: TaskId) {
+        if let Ok(mut map) = self.in_flight.lock() {
+            let _removed = map.remove(&task_id);
+        }
+    }
+
+    fn pinned_tool(&self, task_id: TaskId) -> Option<Arc<ResolvedTool>> {
+        self.in_flight
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&task_id).cloned())
     }
 
     pub(super) fn is_cut_off(&self, task: &TaskRecord) -> bool {
@@ -98,7 +181,14 @@ impl ToolTaskHandler {
         };
         let agent: AgentState =
             read_doc_typed(&self.session, task.conversation_id, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling = crate::shared::doc_ops::resolve_agent_ceiling_session(
+            &self.session,
+            task.conversation_id,
+        )
+        .await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let msg = format!(
             "Tool `{tool_name}` was interrupted {} times (restart_limit); not run again",
             task.restarts
@@ -122,17 +212,31 @@ impl ToolTaskHandler {
         commit_tool_result(self, task, &input, &resolved, None, payload, runtime).await
     }
 
+    async fn resolve_agent_with_ceiling(
+        &self,
+        cid: ConversationId,
+    ) -> Result<ResolvedAgent, SessionError> {
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        Ok(self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref()))
+    }
+
     async fn run_call_phase(
         &self,
         task: &TaskRecord,
+        wake: Option<&WakeReason>,
+        resume: GateResume,
+        saved_arguments: Option<JsonObject>,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
         let input = ParsedToolInput::parse(&task.input)?;
         let extracted = extract_call(&self.session, &input).await?;
-        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let resolved = self.resolve_agent_with_ceiling(cid).await?;
 
         if let Some(arg_err) = extracted.arguments_error {
             let msg = format!("invalid_arguments: {arg_err}");
@@ -151,8 +255,22 @@ impl ToolTaskHandler {
             .await?
         {
             ToolResolveResult::Found(handler) => handler,
-            ToolResolveResult::WaitNamespace { until } => {
-                return Self::park_call_sleeping(cid, tid, Some(until), Vec::new(), runtime).await;
+            ToolResolveResult::WaitNamespace { until, namespace } => {
+                let signals = namespace_ready_signal_key(&namespace).into_iter().collect();
+                return self
+                    .park_call_sleeping(
+                        ParkCallParams {
+                            cid,
+                            tid,
+                            until: Some(until),
+                            signals,
+                            batch: None,
+                            resume: GateResume::initial(),
+                            arguments: None,
+                        },
+                        runtime,
+                    )
+                    .await;
             }
             ToolResolveResult::Unavailable(msg) => {
                 let payload = ToolResultPayload::error_with_code(
@@ -169,32 +287,37 @@ impl ToolTaskHandler {
         };
 
         let canonical_name = tool.descriptor().name.clone();
-        let prepared_args = tool.prepare_arguments(extracted.arguments);
-        if let Err(reason) = tool.validate_arguments(&prepared_args) {
-            let payload = ToolResultPayload::error_with_code(
-                extracted.call_id,
-                canonical_name,
-                prepared_args,
-                extracted.parent,
-                "invalid_arguments",
-                reason.to_string(),
-            );
-            return commit_tool_result(
-                self,
-                task,
-                &input,
-                &resolved,
-                Some(&tool),
-                payload,
-                runtime,
-            )
-            .await;
-        }
+        let current_args = if let Some(saved) = saved_arguments {
+            saved
+        } else {
+            let prepared = tool.prepare_arguments(extracted.arguments);
+            if let Err(reason) = tool.validate_arguments(&prepared) {
+                let payload = ToolResultPayload::error_with_code(
+                    extracted.call_id,
+                    canonical_name,
+                    prepared,
+                    extracted.parent,
+                    "invalid_arguments",
+                    reason.to_string(),
+                );
+                return commit_tool_result(
+                    self,
+                    task,
+                    &input,
+                    &resolved,
+                    Some(&tool),
+                    payload,
+                    runtime,
+                )
+                .await;
+            }
+            prepared
+        };
 
         let hook_call = ToolHookCall {
             id: extracted.call_id,
             name: canonical_name,
-            arguments: prepared_args,
+            arguments: current_args,
             parent: extracted.parent,
         };
         self.apply_gate_evaluation(
@@ -204,6 +327,8 @@ impl ToolTaskHandler {
                 resolved: &resolved,
                 tool: &tool,
                 hook_call,
+                wake,
+                resume,
             },
             runtime,
         )
@@ -221,50 +346,28 @@ impl ToolTaskHandler {
         let canonical_name = ctx.hook_call.name.clone();
         let parent = ctx.hook_call.parent.clone();
 
-        match evaluate_before_tool_gates(self, ctx.resolved, ctx.hook_call, runtime).await {
+        match evaluate_before_tool_gates(
+            self,
+            ctx.resolved,
+            ctx.tool,
+            ctx.hook_call,
+            ctx.wake,
+            &ctx.resume,
+            runtime,
+        )
+        .await
+        {
             GateEvaluation::Allow(args) => {
-                if let Err(reason) = ctx.tool.validate_arguments(&args) {
-                    let payload = ToolResultPayload::error_with_code(
-                        call_id,
-                        canonical_name,
-                        args,
-                        parent,
-                        "invalid_arguments",
-                        reason.to_string(),
-                    );
-                    return commit_tool_result(
-                        self,
-                        ctx.task,
-                        ctx.input,
-                        ctx.resolved,
-                        Some(ctx.tool),
-                        payload,
-                        runtime,
-                    )
-                    .await;
-                }
-                let intent_safe = ctx.tool.descriptor().replay_policy == ReplayPolicy::Safe;
-                let cp = ToolCheckpoint::Execute {
-                    tool: canonical_name,
-                    arguments: args,
-                    intent_safe,
-                    wake: None,
-                    checkpoint: None,
-                }
-                .to_json()?;
-                runtime
-                    .commit(CommitOptions::default(), move |w, _cur| {
-                        update_slot_status_in_tx(
-                            w,
-                            cid,
-                            tid,
-                            ToolSlotStatus::Running,
-                            None,
-                            false,
-                        )?;
-                        Ok(Some(NextTaskState::Running { checkpoint: cp }))
-                    })
-                    .await
+                let allow_ctx = GateSleepContext {
+                    task: ctx.task,
+                    input: ctx.input,
+                    resolved: ctx.resolved,
+                    tool: ctx.tool,
+                    call_id,
+                    canonical_name,
+                    parent,
+                };
+                self.handle_gate_allow(allow_ctx, args, runtime).await
             }
             GateEvaluation::Block { reason, arguments } => {
                 let payload = ToolResultPayload::error_with_code(
@@ -286,28 +389,146 @@ impl ToolTaskHandler {
                 )
                 .await
             }
-            GateEvaluation::Sleep { until, signals } => {
-                Self::park_call_sleeping(cid, tid, until, signals, runtime).await
+            GateEvaluation::Sleep {
+                until,
+                signals,
+                batch,
+                resume,
+                arguments,
+            } => {
+                let sleep_ctx = GateSleepContext {
+                    task: ctx.task,
+                    input: ctx.input,
+                    resolved: ctx.resolved,
+                    tool: ctx.tool,
+                    call_id,
+                    canonical_name,
+                    parent,
+                };
+                let params = ParkCallParams {
+                    cid,
+                    tid,
+                    until,
+                    signals,
+                    batch,
+                    resume,
+                    arguments: Some(arguments),
+                };
+                self.handle_gate_sleep(sleep_ctx, params, runtime).await
             }
         }
     }
 
-    async fn park_call_sleeping(
-        cid: ConversationId,
-        tid: TaskId,
-        until: Option<u64>,
-        signals: Vec<SignalKey>,
+    async fn handle_gate_allow(
+        &self,
+        ctx: GateSleepContext<'_>,
+        args: JsonObject,
         runtime: &TaskRuntime,
     ) -> Result<(), SessionError> {
-        let cp = ToolCheckpoint::Call.to_json()?;
+        if let Err(reason) = ctx.tool.validate_arguments(&args) {
+            let payload = ToolResultPayload::error_with_code(
+                ctx.call_id,
+                ctx.canonical_name,
+                args,
+                ctx.parent,
+                "invalid_arguments",
+                reason.to_string(),
+            );
+            return commit_tool_result(
+                self,
+                ctx.task,
+                ctx.input,
+                ctx.resolved,
+                Some(ctx.tool),
+                payload,
+                runtime,
+            )
+            .await;
+        }
+        let cid = ctx.task.conversation_id;
+        let tid = ctx.task.id;
+        let intent_safe = ctx.tool.descriptor().replay_policy == ReplayPolicy::Safe;
+        let cp = ToolCheckpoint::Execute {
+            tool: ctx.canonical_name,
+            arguments: args,
+            intent_safe,
+            wake: None,
+            checkpoint: None,
+        }
+        .to_json()?;
+        runtime
+            .commit(CommitOptions::default(), move |w, _cur| {
+                update_slot_status_in_tx(w, cid, tid, ToolSlotStatus::Running, None, false)?;
+                Ok(Some(NextTaskState::Running { checkpoint: cp }))
+            })
+            .await
+    }
+
+    async fn handle_gate_sleep(
+        &self,
+        ctx: GateSleepContext<'_>,
+        params: ParkCallParams,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
+        let cid = params.cid;
+        let tid = params.tid;
+        let fallback_args = params.arguments.clone().unwrap_or_default();
+        if let Err(err) = self.park_call_sleeping(params, runtime).await {
+            let reason = format!("before_tool sleep batch failed: {err}");
+            self.reporter
+                .emit_extension_error(Some(cid), Some(tid), None, reason.clone());
+            let payload = ToolResultPayload::error_with_code(
+                ctx.call_id,
+                ctx.canonical_name,
+                fallback_args,
+                ctx.parent,
+                "blocked",
+                reason,
+            );
+            return commit_tool_result(
+                self,
+                ctx.task,
+                ctx.input,
+                ctx.resolved,
+                Some(ctx.tool),
+                payload,
+                runtime,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn park_call_sleeping(
+        &self,
+        params: ParkCallParams,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SessionError> {
+        let cp = ToolCheckpoint::Call {
+            resume_hook_idx: params.resume.idx,
+            resume_hook_extension: params.resume.extension,
+            resume_hook_phase: params.resume.phase,
+            resume_registry_gen: params.resume.registry_gen,
+            arguments: params.arguments,
+        }
+        .to_json()?;
+        let next_state = NextTaskState::Sleeping {
+            checkpoint: cp,
+            until: params.until,
+            signals: params.signals,
+        };
+        if let Some(sleep_batch) = params.batch {
+            return self
+                .extensions
+                .commit_sleep_with_batch(runtime, sleep_batch, next_state, params.cid, params.tid)
+                .await;
+        }
+        let cid = params.cid;
+        let tid = params.tid;
         runtime
             .commit(CommitOptions::default(), move |w, _cur| {
                 update_slot_status_in_tx(w, cid, tid, ToolSlotStatus::Sleeping, None, true)?;
-                Ok(Some(NextTaskState::Sleeping {
-                    checkpoint: cp,
-                    until,
-                    signals,
-                }))
+                Ok(Some(next_state))
             })
             .await
     }
@@ -325,7 +546,11 @@ impl ToolTaskHandler {
         let tid = task.id;
         let input = ParsedToolInput::parse(&task.input)?;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let intent_safe = resolve_tool_handler(&resolved, &input, &tool_name)
             .is_some_and(|t| t.descriptor().replay_policy == ReplayPolicy::Safe);
         let cp = ToolCheckpoint::Execute {
@@ -355,7 +580,7 @@ impl TaskHandler for ToolTaskHandler {
     }
 
     fn initial_checkpoint(&self, _input: &JsonValue) -> Result<JsonValue, SessionError> {
-        ToolCheckpoint::Call.to_json()
+        ToolCheckpoint::call_initial().to_json()
     }
 
     fn run_phase<'a>(
@@ -372,7 +597,27 @@ impl TaskHandler for ToolTaskHandler {
                 return self.settle_restart_limit(task, runtime).await;
             }
             match cp {
-                ToolCheckpoint::Call => self.run_call_phase(task, runtime).await,
+                ToolCheckpoint::Call {
+                    resume_hook_idx,
+                    resume_hook_extension,
+                    resume_hook_phase,
+                    resume_registry_gen,
+                    arguments,
+                } => {
+                    self.run_call_phase(
+                        task,
+                        wake,
+                        GateResume {
+                            idx: resume_hook_idx,
+                            extension: resume_hook_extension,
+                            phase: resume_hook_phase,
+                            registry_gen: resume_registry_gen,
+                        },
+                        arguments,
+                        runtime,
+                    )
+                    .await
+                }
                 ToolCheckpoint::Execute {
                     tool,
                     arguments,
@@ -423,10 +668,13 @@ impl TaskHandler for ToolTaskHandler {
                     JsonObject::new(),
                 ),
             };
-            let agent: AgentState =
-                read_doc_typed(&self.session, task.conversation_id, DOC_AGENT).await?;
-            let resolved = self.extensions.resolve_agent(&agent);
-            let resolved_tool = resolve_tool_handler(&resolved, &input, &tool_name);
+            let _unpin = self.unpin_tool_guard(task.id);
+            let resolved = self
+                .resolve_agent_with_ceiling(task.conversation_id)
+                .await?;
+            let resolved_tool = self
+                .pinned_tool(task.id)
+                .or_else(|| resolve_tool_handler(&resolved, &input, &tool_name));
 
             if let Some(
                 ToolCheckpoint::Parked {
@@ -442,8 +690,16 @@ impl TaskHandler for ToolTaskHandler {
                     ..
                 },
             ) = parsed_cp
-                && let Some(handler) = resolve_tool_handler(&resolved, &input, tname)
+                && let Some(handler) = self
+                    .pinned_tool(task.id)
+                    .or_else(|| resolve_tool_handler(&resolved, &input, tname))
             {
+                let is_root = crate::shared::doc_ops::is_root_conversation(
+                    &self.session,
+                    task.conversation_id,
+                )
+                .await
+                .unwrap_or(true);
                 let ctx = self.extensions.tool_context(
                     runtime,
                     ToolContextOptions {
@@ -456,6 +712,7 @@ impl TaskHandler for ToolTaskHandler {
                         parent: input.parent(),
                         output_limits: handler.descriptor().output_limits,
                         progress: input.nested().map(|n| n.progress),
+                        is_root_conversation: Some(is_root),
                     },
                 );
                 if let Err(err) = handler.cancel(cp_args, &*ctx).await {

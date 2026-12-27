@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
+use crate::events::DurableEvent;
 use crate::{
     ActiveTaskGraph, DocumentAddress, DocumentPoint, DocumentWatch, Seq, SessionError,
     StorageError, StorageWrite, TaskStatus, WatchEnd,
@@ -119,12 +120,13 @@ impl CommitActor {
             return;
         }
 
+        self.ws.group_overlay.clear();
         let now_ms = self.shared.options.clock.now_ms();
         let watched = match self.shared.watched_addresses() {
             Ok(addrs) => addrs,
             Err(err) => {
                 self.publish_snapshot_now();
-                self.sync_deferred_deadline_atomic();
+                let _moved = self.sync_deferred_deadline_atomic();
                 let _notify_res = self.notify_committed_prefix(notifications);
                 self.poison_and_notify(err.to_string(), prefix_finishes, Vec::new());
                 return;
@@ -133,11 +135,15 @@ impl CommitActor {
         let evicted =
             self.ws
                 .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);
+        let evicted_convs = self.ws.evict_idle_conversations();
         if evicted > 0 {
             self.rebuild_published_hot_docs();
         }
+        if evicted_convs > 0 {
+            self.rebuild_published_conversations();
+        }
         self.publish_snapshot_now();
-        self.sync_deferred_deadline_atomic();
+        let _moved = self.sync_deferred_deadline_atomic();
 
         if let Err(err) = self.notify_committed_prefix(notifications) {
             self.poison_and_notify(err.to_string(), prefix_finishes, Vec::new());
@@ -155,6 +161,7 @@ impl CommitActor {
         stored: usize,
         refused: &crate::StorageRefusal,
     ) {
+        self.ws.group_overlay.clear();
         let mut prefix_finishes = Vec::new();
         let mut notifications = Vec::new();
         let mut failed_finishes = Vec::new();
@@ -196,6 +203,7 @@ impl CommitActor {
         receipts: &[(usize, Seq)],
         storage_err: &StorageError,
     ) {
+        self.ws.group_overlay.clear();
         let mut prefix_finishes = Vec::new();
         let mut notifications = Vec::new();
         let mut failed_finishes = Vec::new();
@@ -218,6 +226,10 @@ impl CommitActor {
         }
 
         self.poison_and_notify(storage_err.to_string(), prefix_finishes, failed_finishes);
+        self.shared.emit_event(DurableEvent::StorageFailed {
+            operation: "commit".to_owned(),
+            detail: storage_err.to_string(),
+        });
     }
 
     pub(super) fn poison_and_notify(
@@ -330,6 +342,19 @@ impl CommitActor {
         self.published_state.hot_docs_by_addr = next;
     }
 
+    pub(super) fn rebuild_published_conversations(&mut self) {
+        let mut next_convs = RedBlackTreeMapSync::new_sync();
+        for (&cid, conv) in &self.ws.conversations {
+            next_convs.insert_mut(cid, conv.clone());
+        }
+        let mut next_heads = RedBlackTreeMapSync::new_sync();
+        for (&cid, &head) in &self.ws.conv_latest_head {
+            next_heads.insert_mut(cid, head);
+        }
+        self.published_state.conversations = next_convs;
+        self.published_state.conv_latest_head = next_heads;
+    }
+
     pub(super) fn publish_snapshot_now(&self) {
         // INVARIANT: Only the single commit actor swaps PublishedSnapshot, linearizing all committed state and DeferredOverlay for lock-free readers.
         self.shared
@@ -340,12 +365,14 @@ impl CommitActor {
             .store(self.ws.hot_docs.len(), Ordering::Release);
     }
 
-    pub(super) fn sync_deferred_deadline_atomic(&self) {
+    pub(super) fn sync_deferred_deadline_atomic(&self) -> bool {
         let earliest = self.ws.earliest_deferred_deadline();
-        // ORDERING: SeqCst store pairs with run_deferred_timer's SeqCst exit check to prevent lost timer wakeups.
-        self.shared
+        // ORDERING: SeqCst swap pairs with run_deferred_timer's SeqCst exit check to prevent lost timer wakeups.
+        let prev = self
+            .shared
             .deferred_earliest_ms
-            .store(earliest, Ordering::SeqCst);
+            .swap(earliest, Ordering::SeqCst);
+        earliest < prev
     }
 
     pub(super) fn handle_watch_doc(
@@ -363,7 +390,13 @@ impl CommitActor {
                 {
                     Ok(Some(stored)) => Ok(Some(Arc::new(stored.value))),
                     Ok(None) => Ok(None),
-                    Err(err) => Err(SessionError::from(err)),
+                    Err(err) => {
+                        self.shared.emit_event(DurableEvent::StorageFailed {
+                            operation: "watch_doc".to_owned(),
+                            detail: err.to_string(),
+                        });
+                        Err(SessionError::from(err))
+                    }
                 }
             } else if let Some(doc_id) = self.ws.deferred_by_addr.get(&address)
                 && let Some(deferred) = self.ws.deferred.get(doc_id)
@@ -398,7 +431,13 @@ impl CommitActor {
                         Err(err) => Err(err),
                     },
                     Ok(None) => Ok(None),
-                    Err(err) => Err(SessionError::from(err)),
+                    Err(err) => {
+                        self.shared.emit_event(DurableEvent::StorageFailed {
+                            operation: "watch_doc".to_owned(),
+                            detail: err.to_string(),
+                        });
+                        Err(SessionError::from(err))
+                    }
                 }
             };
 
@@ -460,8 +499,14 @@ impl CommitActor {
         let evicted =
             self.ws
                 .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);
+        let evicted_convs = self.ws.evict_idle_conversations();
         if evicted > 0 {
             self.rebuild_published_hot_docs();
+        }
+        if evicted_convs > 0 {
+            self.rebuild_published_conversations();
+        }
+        if evicted > 0 || evicted_convs > 0 {
             self.publish_snapshot_now();
         }
         Ok(evicted)

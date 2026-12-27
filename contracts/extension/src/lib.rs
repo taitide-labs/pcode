@@ -12,11 +12,11 @@ mod wrapper;
 
 pub use agent::{
     AgentPatch, AgentState, CompactionOverride, CompactionSettings, FieldPatch,
-    ResolvedCompactionPolicy,
+    ResolvedCompactionPolicy, SamplingTemperature,
 };
 pub use batch::{
-    BatchConversationTarget, ExtensionCommitBatch, ExtensionCommitReceipt, ExtensionSubmitDraft,
-    ExtensionWriteOp, LocalConvRef,
+    BatchConversationTarget, DocumentPolicy, ExtensionCommitBatch, ExtensionCommitReceipt,
+    ExtensionSubmitDraft, ExtensionWriteOp, LocalConvRef,
 };
 pub use error::ExtensionError;
 pub use pcode_contracts_core::{
@@ -40,12 +40,12 @@ pub use traits::{
 pub use types::{
     AfterToolDecision, AfterToolInput, AfterToolsDecision, AgentSnapshot, BeforeCompactDecision,
     BeforeCompactInput, BeforeToolDecision, DiagnosticSeverity, ExtensionMetadata,
-    ExtensionNamespace, ExtensionTaskStep, HarnessReport, HookTaskRequest,
-    NestedToolExecutionResult, NestedToolOutcome, NestedToolRequest, OutputRetain, OutputSkip,
-    OutputWindow, ParentCallRef, ParkTicket, PromptInput, ReplayPolicy, ReportKind, RetainedOutput,
-    RunAnswerReason, RunCut, RunEnd, RunSummary, ToolCaller, ToolControl, ToolDescriptor,
-    ToolDiagnostic, ToolExecutionOutput, ToolHookCall, ToolOutputLimits, ToolPark,
-    ToolSubjectOutcome, YieldHookDecision,
+    ExtensionNamespace, ExtensionTaskStep, HarnessReport, HookPhase, HookTaskRequest,
+    NAMESPACE_READY_SIGNAL, NestedToolExecutionResult, NestedToolOutcome, NestedToolRequest,
+    OutputRetain, OutputSkip, OutputWindow, ParentCallRef, ParkTicket, PromptInput, ReplayPolicy,
+    ReportKind, RetainedOutput, RunAnswerReason, RunCut, RunEnd, RunSummary, ToolCaller,
+    ToolControl, ToolDescriptor, ToolDiagnostic, ToolExecutionOutput, ToolHookCall,
+    ToolOutputLimits, ToolPark, ToolSubjectOutcome, YieldHookDecision, namespace_ready_signal_key,
 };
 pub use wrapper::{
     NextTool, ToolExecutionContext, ToolWrapper, WrappedToolChain, cancel_tool_chain,

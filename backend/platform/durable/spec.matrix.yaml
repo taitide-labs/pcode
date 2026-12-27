@@ -60,3 +60,18 @@ cases:
   - id: DURABLE-L4-CLOSE-CONVERGENCE-AND-DRIVER-FATAL
     layer: L4
     summary: 关闭刷盘失败完整收敛且不重发、失效驱逐返回 Err、调度致命错误上报与拒绝前缀快照可见
+  - id: DURABLE-L4-MIGRATION-AND-STORAGE-REPORTS
+    layer: L4
+    summary: migrate 单次调用与 Fail-Closed 终结并准确上报 MigrationFailed、TaskOutdated 与 StorageFailed
+  - id: DURABLE-L4-WAL-STREAM-CRASH-AND-STRESS
+    layer: L4
+    summary: 真实磁盘 SQLite WAL 流式合并中途崩溃重开完整性校验与多线程并发压力测试
+  - id: DURABLE-L1-GROUP-OVERLAY-IDEMPOTENCY
+    layer: L1
+    summary: 同组提交并发幂等去重、终结任务与未刷盘条目可见性及冷启动零闲置文档加载
+  - id: DURABLE-L4-DISK-MIGRATION-PERSISTENCE
+    layer: L4
+    summary: 真实磁盘 SQLite 任务迁移后的版本号、输入与检查点跨进程重开持久化
+  - id: DURABLE-L1-SQLITE-ZERO-SCAN-AND-WAL-TRUNCATE
+    layer: L1
+    summary: EXPLAIN QUERY PLAN 零全表 SCAN 与临时 B-Tree、递归根会话 CTE 及托管 WAL 物理截断

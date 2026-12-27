@@ -10,9 +10,29 @@ use super::super::state::{DocWatchUpdate, HotDoc, PublishedDoc, StagedAction, St
 use super::super::tx::CommitDecision;
 use super::deferred::{compute_rev_and_prune, doc_change_content};
 use super::{
-    CommitActor, CommitJob, CommitJobOutcome, FinishFn, PreparedBatch, PublishedDocOp,
-    SnapshotDelta,
+    CommitActor, CommitJob, CommitJobOutcome, PreparedBatch, PublishedDocOp, SnapshotDelta,
 };
+
+struct StagedBatchParts {
+    writes: Vec<StorageWrite>,
+    watch_updates: Vec<DocWatchUpdate>,
+    delta: SnapshotDelta,
+}
+
+fn next_speculative_seq(last_seq: u64, batch_offset: usize) -> Result<Seq, SessionError> {
+    let offset = u64::try_from(batch_offset).map_err(|err| SessionError::CounterOverflow {
+        detail: format!("commit batch offset exceeds u64: {err}"),
+    })?;
+    let raw = last_seq
+        .checked_add(offset)
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| SessionError::CounterOverflow {
+            detail: "speculative commit sequence overflow".to_owned(),
+        })?;
+    Seq::new(raw).ok_or_else(|| SessionError::CounterOverflow {
+        detail: "speculative commit sequence must be non-zero".to_owned(),
+    })
+}
 
 impl CommitActor {
     pub(super) fn handle_commit_job(
@@ -44,14 +64,25 @@ impl CommitActor {
             CommitJobOutcome::Executed(exec) => *exec,
         };
 
+        for (cid, conv) in &exec.decision.prefetched_conversations {
+            self.ws
+                .conversations
+                .entry(*cid)
+                .or_insert_with(|| conv.clone());
+        }
+        for (cid, head) in &exec.decision.prefetched_conv_heads {
+            self.ws.conv_latest_head.entry(*cid).or_insert(*head);
+        }
         for (doc_id, hot) in exec.decision.prefetched_docs.clone() {
             if !self.ws.hot_docs.contains_key(&doc_id) {
                 self.ws.insert_hot_doc(hot);
             }
         }
         for (eid, (cid, seq_opt)) in &exec.decision.prefetched_entries {
-            if let Some(seq) = seq_opt {
-                self.ws.entry_meta.entry(*eid).or_insert((*cid, *seq));
+            if let Some(seq) = seq_opt
+                && !self.ws.entry_meta.contains_key(eid)
+            {
+                self.ws.record_entry_meta(*eid, *cid, *seq);
             }
         }
 
@@ -92,13 +123,23 @@ impl CommitActor {
             return;
         }
 
-        let batch = self.stage_immediate_commit(
-            exec.decision,
-            touched_deferred,
-            now_ms,
-            exec.finish,
-            group.len(),
-        );
+        let batch =
+            match self.stage_immediate_commit(exec.decision, touched_deferred, now_ms, group.len())
+            {
+                Ok(batch_parts) => PreparedBatch {
+                    writes: batch_parts.writes,
+                    watch_updates: batch_parts.watch_updates,
+                    delta: batch_parts.delta,
+                    finish: exec.finish,
+                },
+                Err(err) => {
+                    if !group.is_empty() {
+                        self.flush_group(group);
+                    }
+                    (exec.finish)(Err(err));
+                    return;
+                }
+            };
         group.push(batch);
     }
 
@@ -136,22 +177,14 @@ impl CommitActor {
             hot.next_rev_idx = next_rev;
             hot.last_accessed_ms = now_ms;
             if is_rewindable {
-                hot.rewind_history.push((
+                hot.push_rewind(
                     speculative_seq,
                     change.version,
                     Arc::clone(&change.next_value),
-                ));
+                );
             }
         } else {
-            let mut rewind_history = Vec::new();
-            if is_rewindable {
-                rewind_history.push((
-                    speculative_seq,
-                    change.version,
-                    Arc::clone(&change.next_value),
-                ));
-            }
-            self.ws.insert_hot_doc(HotDoc {
+            let mut hot = HotDoc {
                 id: change.id,
                 address: change.address.clone(),
                 scope: change.scope,
@@ -163,9 +196,17 @@ impl CommitActor {
                 retired_at: None,
                 retired: false,
                 last_accessed_ms: now_ms,
-                rewind_history,
+                rewind_history: Vec::new(),
                 rewind_history_complete: false,
-            });
+            };
+            if is_rewindable {
+                hot.push_rewind(
+                    speculative_seq,
+                    change.version,
+                    Arc::clone(&change.next_value),
+                );
+            }
+            self.ws.insert_hot_doc(hot);
         }
 
         delta.doc_ops.push(PublishedDocOp::Upsert(
@@ -196,17 +237,9 @@ impl CommitActor {
         decision: CommitDecision<()>,
         touched_deferred: Vec<DocumentId>,
         now_ms: u64,
-        finish: FinishFn,
         batch_offset: usize,
-    ) -> PreparedBatch {
-        let speculative_seq_raw = self
-            .ws
-            .counters
-            .last_seq
-            .saturating_add(u64::try_from(batch_offset).unwrap_or(0))
-            .saturating_add(1);
-        let speculative_seq =
-            Seq::new(speculative_seq_raw).unwrap_or_else(|| Seq::from(std::num::NonZeroU64::MIN));
+    ) -> Result<StagedBatchParts, SessionError> {
+        let speculative_seq = next_speculative_seq(self.ws.counters.last_seq, batch_offset)?;
 
         let directly_mutated: BTreeSet<DocumentId> = decision
             .actions
@@ -288,12 +321,11 @@ impl CommitActor {
         delta
             .failed_terminal_wait_targets
             .clone_from(&self.ws.failed_terminal_wait_targets);
-        PreparedBatch {
+        Ok(StagedBatchParts {
             writes,
             watch_updates,
             delta,
-            finish,
-        }
+        })
     }
 
     fn apply_direct_write_to_ws(
@@ -311,8 +343,8 @@ impl CommitActor {
             }
             StorageWrite::Entry { value } => {
                 self.ws
-                    .entry_meta
-                    .insert(value.id, (value.conversation_id, speculative_seq));
+                    .record_entry_meta(value.id, value.conversation_id, speculative_seq);
+                self.ws.group_overlay.record_entry(value);
                 if let Some(head) = value.head {
                     self.ws
                         .conv_latest_head
@@ -321,10 +353,12 @@ impl CommitActor {
                 }
             }
             StorageWrite::Task { value } => {
+                self.ws.group_overlay.record_task(value);
                 self.ws.upsert_task(value.clone());
                 delta.tasks.push(value.clone());
             }
             StorageWrite::Submission { value } => {
+                self.ws.group_overlay.record_submission(value);
                 self.ws.upsert_submission(value.clone());
             }
             StorageWrite::DocumentCreate { .. } | StorageWrite::DocumentCopy { .. } => {
@@ -334,11 +368,7 @@ impl CommitActor {
                         hot.scope,
                         DocumentScope::Conversation { policy, .. } if policy.is_rewindable()
                     ) {
-                        hot.rewind_history.push((
-                            speculative_seq,
-                            hot.version,
-                            Arc::clone(&hot.value),
-                        ));
+                        hot.push_rewind(speculative_seq, hot.version, Arc::clone(&hot.value));
                     }
                     delta.doc_ops.push(PublishedDocOp::Upsert(
                         hot.address.clone(),

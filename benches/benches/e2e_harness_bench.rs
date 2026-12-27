@@ -3,6 +3,13 @@
     reason = "benchmark setup fails loudly on invalid fixture"
 )]
 
+#[path = "e2e_harness_bench/providers.rs"]
+mod providers;
+
+use self::providers::{
+    BenchToolExtension, DirectBenchProvider, RealCadenceBenchProvider, StreamingToolsBenchProvider,
+    TempSqliteDb,
+};
 use pcode_backend_core::SimClock;
 use pcode_delta::JsonValue;
 use pcode_durable_engine::{
@@ -18,13 +25,11 @@ use pcode_harness_domain::{
     ModelMessage, ModelUsage, UserContentBlock,
 };
 use pcode_harness_public::{HarnessSettings, OnAbortPolicy, SubmitDraft, WhenBusy, WhenIdle};
-use pcode_model::{
-    ModelCallOptions, ModelInfo, ModelInputModality, ModelProvider, ModelProviderError,
-    ModelRequest, ModelResponse, ModelStreamEvent, ModelStreamSink,
-};
+use pcode_model::{ModelProvider, ModelResponse};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::runtime::{Builder, Runtime};
 
 #[global_allocator]
@@ -216,65 +221,6 @@ fn setup_harness_with_depth(pair_count: usize, warmup: bool) -> (Runtime, Harnes
     (rt, harness, cid)
 }
 
-struct DirectBenchProvider;
-
-impl ModelProvider for DirectBenchProvider {
-    fn model_info(&self, model_id: &str) -> Option<ModelInfo> {
-        Some(ModelInfo {
-            api: "bench-api".to_owned(),
-            provider: "fake".to_owned(),
-            model_id: model_id.to_owned(),
-            context_window: 10_000_000,
-            max_output_tokens: 4_096,
-            supports_reasoning: true,
-            input_modalities: vec![ModelInputModality::Text],
-        })
-    }
-
-    fn complete<'a>(
-        &'a self,
-        request: &'a ModelRequest,
-        _options: &'a ModelCallOptions,
-    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
-        let count = request.messages.len();
-        let provider = request.model.provider().to_owned();
-        let model = request.model.model_id().to_owned();
-        Box::pin(async move {
-            let mut resp = text_response("bench reply");
-            "bench-api".clone_into(&mut resp.message.api);
-            resp.message.provider = provider;
-            resp.message.model = model;
-            resp.message.usage.input_tokens = u64::try_from(count).unwrap_or(0);
-            Ok(resp)
-        })
-    }
-
-    fn complete_streaming<'a>(
-        &'a self,
-        request: &'a ModelRequest,
-        _options: &'a ModelCallOptions,
-        sink: ModelStreamSink,
-    ) -> BoxFuture<'a, Result<ModelResponse, ModelProviderError>> {
-        let count = request.messages.len();
-        let provider = request.model.provider().to_owned();
-        let model = request.model.model_id().to_owned();
-        Box::pin(async move {
-            sink(ModelStreamEvent::TextDelta {
-                content_index: 0,
-                delta: "bench reply".to_owned(),
-            })
-            .await;
-            sink(ModelStreamEvent::TextEnd { content_index: 0 }).await;
-            let mut resp = text_response("bench reply");
-            "bench-api".clone_into(&mut resp.message.api);
-            resp.message.provider = provider;
-            resp.message.model = model;
-            resp.message.usage.input_tokens = u64::try_from(count).unwrap_or(0);
-            Ok(resp)
-        })
-    }
-}
-
 fn setup_harness_direct_with_depth(pair_count: usize) -> (Runtime, Harness, ConversationId) {
     let rt = build_runtime();
     let storage: Arc<dyn Storage> =
@@ -378,6 +324,83 @@ fn e2e_harness_streaming_400_chunks(bencher: divan::Bencher<'_, '_>) {
         });
 }
 
+#[divan::bench(sample_count = 10, sample_size = 1)]
+fn e2e_harness_streaming_1000_chunks_with_tools(bencher: divan::Bencher<'_, '_>) {
+    bencher
+        .with_inputs(|| {
+            let rt = build_runtime();
+            let storage: Arc<dyn Storage> =
+                Arc::new(SqliteStorage::open_in_memory().expect("open in-memory sqlite"));
+            let clock = Arc::new(SimClock::new(10_000));
+            let provider: Arc<dyn ModelProvider> = Arc::new(StreamingToolsBenchProvider::new());
+            let harness = Harness::open(storage, clock, provider, HarnessSettings::default())
+                .expect("open harness");
+            let (ext, tool_execs, before_tool_calls) = BenchToolExtension::new();
+            harness
+                .register_extension(Arc::new(ext))
+                .expect("register bench tool extension");
+            let cid = rt.block_on(harness.root()).expect("ensure root");
+            (rt, harness, cid, tool_execs, before_tool_calls)
+        })
+        .bench_values(|(rt, harness, cid, tool_execs, before_tool_calls)| {
+            rt.block_on(async {
+                let _outcome = harness
+                    .submit(cid, input_draft("stream tools prompt"))
+                    .await
+                    .expect("submit stream tools");
+                harness.run_until_idle().await.expect("run stream idle");
+            });
+            assert!(
+                tool_execs.load(Ordering::SeqCst) >= 1,
+                "expected real sys.tool execution in streaming tools bench"
+            );
+            assert!(
+                before_tool_calls.load(Ordering::SeqCst) >= 1,
+                "expected before_tool hook execution in streaming tools bench"
+            );
+            (rt, harness)
+        });
+}
+
+#[divan::bench(args = [200, 800, 1_600], sample_count = 10, sample_size = 1)]
+fn e2e_harness_streaming_real_cadence_disk_wal(
+    bencher: divan::Bencher<'_, '_>,
+    chunk_count: usize,
+) {
+    bencher
+        .with_inputs(|| {
+            let rt = build_runtime();
+            let temp = TempSqliteDb::new("real-cadence");
+            let storage: Arc<dyn Storage> =
+                Arc::new(SqliteStorage::open_file(temp.path()).expect("open disk wal sqlite"));
+            let clock = Arc::new(SimClock::new(10_000));
+            let provider: Arc<dyn ModelProvider> = Arc::new(RealCadenceBenchProvider::new(
+                Arc::clone(&clock),
+                chunk_count,
+            ));
+            let settings = HarnessSettings {
+                stream_persist_within_ms: 250,
+                ..HarnessSettings::default()
+            };
+            let harness = Harness::open(storage, clock, provider, settings).expect("open harness");
+            let cid = rt.block_on(harness.root()).expect("ensure root");
+            (rt, harness, cid, temp)
+        })
+        .bench_values(|(rt, harness, cid, temp)| {
+            rt.block_on(async {
+                let _outcome = harness
+                    .submit(cid, input_draft("real cadence stream prompt"))
+                    .await
+                    .expect("submit real cadence");
+                harness.run_until_idle().await.expect("run cadence idle");
+                harness.close().await.expect("close harness");
+            });
+            drop(harness);
+            drop(rt);
+            drop(temp);
+        });
+}
+
 fn setup_terminal_tasks_session(terminal_count: usize) -> (Runtime, Session, TaskScheduler) {
     let rt = build_runtime();
     let sqlite = SqliteStorage::open_in_memory().expect("open in-memory sqlite");
@@ -388,6 +411,7 @@ fn setup_terminal_tasks_session(terminal_count: usize) -> (Runtime, Session, Tas
             id: cid,
             parent: None,
             owner: None,
+            root_conversation_id: None,
         },
     });
     for i in 0..terminal_count {

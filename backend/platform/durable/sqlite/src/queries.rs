@@ -1,5 +1,6 @@
 mod documents;
 mod records;
+mod submissions;
 
 use pcode_durable_core::{Cursor, Page, ScanOrder, StorageCounters, StorageError};
 use rusqlite::types::Value as SqlValue;
@@ -9,10 +10,10 @@ use crate::schema::{db_err, from_sql_u64, to_sql_i64};
 
 pub(super) use documents::{find_document_by_address, get_document, query_documents};
 pub(super) use records::{
-    earliest_sleeping_task_deadline, get_conversation, get_entry, get_entry_seq, get_submission,
-    get_submission_by_request_id, get_task, latest_active_head, scan_conversations, scan_entries,
-    scan_submissions, scan_tasks,
+    earliest_sleeping_task_deadline, get_conversation, get_entry, get_entry_seq, get_task,
+    latest_active_head, scan_conversations, scan_entries, scan_tasks,
 };
+pub(super) use submissions::{get_submission, get_submission_by_request_id, scan_submissions};
 
 pub(super) fn build_page<T, F>(mut items: Vec<T>, limit: usize, id_of: F) -> Page<T>
 where

@@ -1,8 +1,9 @@
 mod documents;
 mod records;
 
-use pcode_durable_core::{Seq, StorageError, StorageRefusal, StorageWrite};
+use pcode_durable_core::{Seq, StorageError, StorageRefusal, StorageWrite, TaskId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::BTreeMap;
 
 use crate::schema::{db_err, from_sql_u64, to_sql_i64};
 
@@ -76,7 +77,24 @@ fn apply_batch_writes(
     batch: &[StorageWrite],
     mode: ValidationMode,
 ) -> Result<(), WriteFailure> {
-    for write in batch {
+    if batch.len() <= 1 {
+        for write in batch {
+            apply_write_sql(conn, seq, write, mode)?;
+        }
+        return Ok(());
+    }
+    let mut last_task_idx: BTreeMap<TaskId, usize> = BTreeMap::new();
+    for (idx, write) in batch.iter().enumerate() {
+        if let StorageWrite::Task { value } = write {
+            last_task_idx.insert(value.id, idx);
+        }
+    }
+    for (idx, write) in batch.iter().enumerate() {
+        if let StorageWrite::Task { value } = write
+            && last_task_idx.get(&value.id) != Some(&idx)
+        {
+            continue;
+        }
         apply_write_sql(conn, seq, write, mode)?;
     }
     Ok(())

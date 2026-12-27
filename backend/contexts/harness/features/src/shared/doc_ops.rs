@@ -1,3 +1,4 @@
+mod ceiling;
 mod entries;
 
 use pcode_delta::{JsonObject, JsonValue};
@@ -19,6 +20,11 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+pub use ceiling::{
+    fold_agent_ceiling, is_conversation_authorized_for, parent_and_owner_ids,
+    prefetch_agent_ceiling_in_read_tx, read_candidate_agent_ceiling_in_tx,
+    resolve_agent_ceiling_session,
+};
 pub use entries::scan_visible_entries_page;
 pub(crate) use entries::{
     build_fork_segments, build_fork_segments_session, latest_active_head_in_chain_session,
@@ -131,6 +137,16 @@ pub(crate) fn create_builtin_docs_for_new_conversation(
         )?;
     }
     Ok(())
+}
+
+pub async fn is_root_conversation(
+    session: &Session,
+    conversation_id: ConversationId,
+) -> Result<bool, SessionError> {
+    Ok(session
+        .get_conversation(conversation_id)
+        .await?
+        .is_none_or(|record| record.effective_root_id() == record.id))
 }
 
 pub async fn read_doc_typed<T: DeserializeOwned + Default>(

@@ -23,8 +23,8 @@ fn domain_checkpoints_and_primitives_cover_boundaries() {
     .expect("decode ToolTaskInput with default offered");
     assert!(default_offered.offered);
 
-    assert!(ToolCheckpoint::Call.is_gate_parked());
-    assert!(ToolCheckpoint::Call.is_exempt_from_abandon());
+    assert!(ToolCheckpoint::call_initial().is_gate_parked());
+    assert!(ToolCheckpoint::call_initial().is_exempt_from_abandon());
     let exec_cp = ToolCheckpoint::Execute {
         tool: "t".to_owned(),
         arguments: JsonObject::new(),
