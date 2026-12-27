@@ -2,18 +2,246 @@ use crate::support::bind_matrix_case;
 use pcode_backend_core::{Clock, SimClock};
 use pcode_delta::{JsonObject, NonEmptyPath, Segment};
 use pcode_durable_core::{
-    ConversationDocPolicy, ConversationOwnership, DocumentAddress, DocumentScope, DocumentScopeKey,
-    DocumentScopeKind, DocumentSpec, EntryDraft, EntryQuery, LatestForkPolicy, ScanOrder,
-    SessionError, Storage, SubmissionId, SubmissionRecord, SubmissionStatus, TaskCreateOptions,
-    TaskEnvelopeState, TaskOutcome, TaskOwnership, TaskStatus,
+    CommitOutcome, ConversationDocPolicy, ConversationId, ConversationOwner, ConversationOwnership,
+    ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint,
+    DocumentQuery, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec, EntryDraft,
+    EntryId, EntryQuery, EntryRecord, LatestForkPolicy, Page, ScanOrder, Seq, SessionError,
+    Storage, StorageCounters, StorageError, StorageWrite, StoredDocument, SubmissionId,
+    SubmissionQuery, SubmissionRecord, SubmissionStatus, TaskCreateOptions, TaskEnvelopeState,
+    TaskId, TaskOutcome, TaskOwnership, TaskQuery, TaskRecord, TaskStatus,
 };
 use pcode_durable_engine::{CommitOptions, Persistence, Session, SessionOptions};
 use pcode_durable_sqlite::{SqliteOptions, SqliteStorage, SqliteSynchronous};
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 use tokio::sync::Barrier;
+
+#[derive(Default)]
+struct GateState {
+    armed: bool,
+    entered: bool,
+    released: bool,
+}
+
+struct CommitGate {
+    state: Mutex<GateState>,
+    cvar: Condvar,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test commit gate fails loudly on poisoned mutex"
+)]
+impl CommitGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        let mut guard = self.state.lock().expect("lock gate");
+        guard.armed = true;
+        guard.entered = false;
+        guard.released = false;
+    }
+
+    fn maybe_pause(&self) {
+        let mut guard = self.state.lock().expect("lock gate");
+        if !guard.armed || guard.entered {
+            return;
+        }
+        guard.entered = true;
+        self.cvar.notify_all();
+        while !guard.released {
+            let (next, timeout) = self
+                .cvar
+                .wait_timeout(guard, Duration::from_secs(10))
+                .expect("wait on commit gate release");
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for commit gate release"
+            );
+            guard = next;
+        }
+        guard.armed = false;
+    }
+
+    fn wait_entered(&self) {
+        let mut guard = self.state.lock().expect("lock gate");
+        while !guard.entered {
+            let (next, timeout) = self
+                .cvar
+                .wait_timeout(guard, Duration::from_secs(10))
+                .expect("wait on commit gate entry");
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for dummy commit to enter storage"
+            );
+            guard = next;
+        }
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().expect("lock gate");
+        guard.released = true;
+        self.cvar.notify_all();
+    }
+}
+
+struct GatingStorage {
+    inner: SqliteStorage,
+    gate: Arc<CommitGate>,
+    get_entry_calls: Arc<AtomicUsize>,
+    get_conversation_calls: Arc<AtomicUsize>,
+}
+
+impl GatingStorage {
+    fn new(inner: SqliteStorage) -> Self {
+        Self {
+            inner,
+            gate: Arc::new(CommitGate::new()),
+            get_entry_calls: Arc::new(AtomicUsize::new(0)),
+            get_conversation_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl Storage for GatingStorage {
+    fn commit(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.gate.maybe_pause();
+        self.inner.commit(batches, receive)
+    }
+
+    fn commit_validated(
+        &self,
+        batches: &[&[StorageWrite]],
+        receive: &mut dyn FnMut(usize, Seq),
+    ) -> Result<CommitOutcome, StorageError> {
+        self.gate.maybe_pause();
+        self.inner.commit_validated(batches, receive)
+    }
+
+    fn get_conversation(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<ConversationRecord>, StorageError> {
+        self.get_conversation_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_conversation(id)
+    }
+
+    fn scan_conversations(
+        &self,
+        query: &ConversationQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Result<Page<ConversationRecord>, StorageError> {
+        self.inner.scan_conversations(query, limit, cursor)
+    }
+
+    fn get_entry(&self, id: EntryId) -> Result<Option<EntryRecord>, StorageError> {
+        self.get_entry_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_entry(id)
+    }
+
+    fn get_entry_seq(&self, id: EntryId) -> Result<Option<Seq>, StorageError> {
+        self.inner.get_entry_seq(id)
+    }
+
+    fn scan_entries(
+        &self,
+        query: &EntryQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Result<Page<EntryRecord>, StorageError> {
+        self.inner.scan_entries(query, limit, cursor)
+    }
+
+    fn latest_active_head(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<EntryId>, StorageError> {
+        self.inner.latest_active_head(conversation_id)
+    }
+
+    fn get_task(&self, id: TaskId) -> Result<Option<TaskRecord>, StorageError> {
+        self.inner.get_task(id)
+    }
+
+    fn scan_tasks(
+        &self,
+        query: &TaskQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Result<Page<TaskRecord>, StorageError> {
+        self.inner.scan_tasks(query, limit, cursor)
+    }
+
+    fn get_submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>, StorageError> {
+        self.inner.get_submission(id)
+    }
+
+    fn get_submission_by_request_id(
+        &self,
+        conversation_id: ConversationId,
+        request_id: &str,
+    ) -> Result<Option<SubmissionRecord>, StorageError> {
+        self.inner
+            .get_submission_by_request_id(conversation_id, request_id)
+    }
+
+    fn scan_submissions(
+        &self,
+        query: &SubmissionQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Result<Page<SubmissionRecord>, StorageError> {
+        self.inner.scan_submissions(query, limit, cursor)
+    }
+
+    fn get_document(
+        &self,
+        id: DocumentId,
+        at: DocumentPoint,
+    ) -> Result<Option<StoredDocument>, StorageError> {
+        self.inner.get_document(id, at)
+    }
+
+    fn find_document_by_address(
+        &self,
+        address: &DocumentAddress,
+        at: DocumentPoint,
+    ) -> Result<Option<StoredDocument>, StorageError> {
+        self.inner.find_document_by_address(address, at)
+    }
+
+    fn query_documents(&self, query: &DocumentQuery) -> Result<Vec<StoredDocument>, StorageError> {
+        self.inner.query_documents(query)
+    }
+
+    fn next_counters(&self) -> Result<StorageCounters, StorageError> {
+        self.inner.next_counters()
+    }
+}
+
+fn enqueue_commit<F: Future>(fut: &mut Pin<Box<F>>, label: &str) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let poll = fut.as_mut().poll(&mut cx);
+    assert!(
+        matches!(poll, Poll::Pending),
+        "{label} must remain pending after enqueueing into actor channel"
+    );
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -137,7 +365,11 @@ async fn concurrent_idempotent_done_submissions_in_same_group_do_not_poison_sess
 #[tokio::test]
 async fn group_overlay_exposes_terminal_task_and_unflushed_entry_within_same_group() {
     let clock = Arc::new(SimClock::new(2_000));
-    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory().expect("open sqlite"));
+    let gated = Arc::new(GatingStorage::new(
+        SqliteStorage::open_in_memory().expect("open sqlite"),
+    ));
+    let gate = Arc::clone(&gated.gate);
+    let storage: Arc<dyn Storage> = gated;
     let session = Session::open(storage, session_opts(clock)).expect("open session");
 
     let (cid, tid) = session
@@ -157,94 +389,408 @@ async fn group_overlay_exposes_terminal_task_and_unflushed_entry_within_same_gro
         .await
         .expect("seed conversation and task");
 
-    let barrier = Arc::new(Barrier::new(2));
-    let s1 = session.clone();
-    let b1 = Arc::clone(&barrier);
-    let writer = tokio::spawn(async move {
-        b1.wait().await;
-        s1.commit(CommitOptions::default(), move |tx| {
-            let existing = tx.task(tid)?.expect("task exists");
-            tx.write(move |w| {
-                let mut done = existing;
-                done.envelope = TaskEnvelopeState::Terminal {
-                    outcome: TaskOutcome::Completed {
-                        result: json!({ "done": true }),
-                    },
-                };
-                w.upsert_task(done)?;
-                w.append_entry(
-                    cid,
-                    EntryDraft {
-                        kind: "sys.note".to_owned(),
-                        model: None,
-                        data: Some(json!({ "text": "in-group" })),
-                        head: None,
-                        edits: Vec::new(),
-                        by_task_id: None,
-                    },
-                )
+    gate.arm();
+    let mut dummy_fut = Box::pin(session.commit(CommitOptions::default(), |tx| {
+        tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
+    }));
+    enqueue_commit(&mut dummy_fut, "dummy gate commit");
+    gate.wait_entered();
+
+    let mut writer_fut = Box::pin(session.commit(CommitOptions::default(), move |tx| {
+        let existing = tx.task(tid)?.expect("task exists");
+        tx.write(move |w| {
+            let mut done = existing;
+            done.envelope = TaskEnvelopeState::Terminal {
+                outcome: TaskOutcome::Completed {
+                    result: json!({ "done": true }),
+                },
+            };
+            w.upsert_task(done)?;
+            w.append_entry(
+                cid,
+                EntryDraft {
+                    kind: "sys.note".to_owned(),
+                    model: None,
+                    data: Some(json!({ "text": "in-group" })),
+                    head: None,
+                    edits: Vec::new(),
+                    by_task_id: None,
+                },
+            )
+        })
+    }));
+    enqueue_commit(&mut writer_fut, "writer commit");
+
+    let mut reader_fut = Box::pin(session.commit(CommitOptions::default(), move |tx| {
+        let st = tx.task(tid)?.map(|t| t.status());
+        let page = tx.scan_entries(
+            &EntryQuery {
+                conversation_id: cid,
+                order: ScanOrder::Ascending,
+                min_entry_id: None,
+                max_entry_id: None,
+            },
+            16,
+            None,
+        )?;
+        Ok(tx.read_only((st, page.items)))
+    }));
+    enqueue_commit(&mut reader_fut, "reader commit");
+
+    gate.release();
+    let (dummy_res, writer_res, reader_res) = tokio::join!(dummy_fut, writer_fut, reader_fut);
+    let _dummy = dummy_res.expect("dummy gate commit succeeds");
+    let _eid = writer_res.expect("writer commits");
+    let (status, entries) = reader_res.expect("reader executes in same group");
+    assert_eq!(
+        status,
+        Some(TaskStatus::Terminal),
+        "reader must observe terminal task in the exact same group commit"
+    );
+    assert!(
+        !entries.is_empty(),
+        "once terminal tombstone is visible, paired entry must also be visible via GroupOverlay"
+    );
+    session.close().await.expect("close session");
+}
+
+struct OverlayPages {
+    storage_more: Page<EntryRecord>,
+    merged_more: Page<EntryRecord>,
+    exact_fit: Page<EntryRecord>,
+    min_bound: Page<EntryRecord>,
+    max_bound: Page<EntryRecord>,
+    desc_cursor: Page<EntryRecord>,
+    asc_cursor_only_overlay: Page<EntryRecord>,
+    cid2_only: Page<EntryRecord>,
+    storage_only_more: Page<EntryRecord>,
+}
+
+fn assert_overlay_pages(
+    pages: &OverlayPages,
+    persisted: (EntryId, EntryId, EntryId),
+    overlay: (EntryId, EntryId, EntryId),
+    other_entry_id: EntryId,
+) {
+    let (p1, p2, p3) = persisted;
+    let (e4, e5, e6) = overlay;
+    let ids_of = |items: &[EntryRecord]| items.iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids_of(&pages.storage_more.items),
+        vec![p1, p2],
+        "limit=2 from start must return first two persisted entries"
+    );
+    assert_eq!(
+        pages.storage_more.next,
+        Some(Cursor(p2.get())),
+        "next cursor must point to last returned entry"
+    );
+    assert_eq!(
+        ids_of(&pages.merged_more.items),
+        vec![p3, e4],
+        "merged page must truncate combined storage+overlay items to limit"
+    );
+    assert_eq!(
+        pages.merged_more.next,
+        Some(Cursor(e4.get())),
+        "has_more must be true when merged overlay items exceed limit even if storage_has_more is false"
+    );
+    assert_eq!(
+        ids_of(&pages.exact_fit.items),
+        vec![p3, e4, e5, e6],
+        "limit=4 must return exact merged items without truncation"
+    );
+    assert_eq!(
+        pages.exact_fit.next, None,
+        "exact fit with storage_has_more=false must yield next=None"
+    );
+    assert_eq!(
+        ids_of(&pages.min_bound.items),
+        vec![e5, e6],
+        "min_entry_id must be inclusive and exclude smaller overlay entries"
+    );
+    assert_eq!(
+        ids_of(&pages.max_bound.items),
+        vec![p1, p2, p3, e4, e5],
+        "max_entry_id must be inclusive and exclude larger overlay entries and other conversations"
+    );
+    assert_eq!(
+        ids_of(&pages.desc_cursor.items),
+        vec![e4, p3, p2, p1],
+        "descending cursor must strictly exclude cursor and larger overlay entries"
+    );
+    assert_eq!(
+        ids_of(&pages.asc_cursor_only_overlay.items),
+        vec![e6],
+        "ascending cursor must strictly exclude cursor and smaller overlay entries"
+    );
+    assert_eq!(
+        ids_of(&pages.cid2_only.items),
+        vec![other_entry_id],
+        "conversation filter must isolate overlay entries to their conversation"
+    );
+    assert_eq!(
+        ids_of(&pages.storage_only_more.items),
+        vec![p1, p2],
+        "storage_only_more must return first two entries"
+    );
+    assert_eq!(
+        pages.storage_only_more.next,
+        Some(Cursor(p2.get())),
+        "has_more must remain true when storage_has_more is true even if merged items equal limit"
+    );
+}
+
+fn query_overlay_pages(
+    tx: &pcode_durable_engine::ReadTx<'_>,
+    cid1: ConversationId,
+    cid2: ConversationId,
+    p2: EntryId,
+    p3: EntryId,
+    e5: EntryId,
+) -> Result<OverlayPages, SessionError> {
+    let base_query = EntryQuery {
+        conversation_id: cid1,
+        order: ScanOrder::Ascending,
+        min_entry_id: None,
+        max_entry_id: None,
+    };
+    Ok(OverlayPages {
+        storage_more: tx.scan_entries(&base_query, 2, None)?,
+        merged_more: tx.scan_entries(&base_query, 2, Some(Cursor(p2.get())))?,
+        exact_fit: tx.scan_entries(&base_query, 4, Some(Cursor(p2.get())))?,
+        min_bound: tx.scan_entries(
+            &EntryQuery {
+                min_entry_id: Some(e5),
+                ..base_query.clone()
+            },
+            10,
+            None,
+        )?,
+        max_bound: tx.scan_entries(
+            &EntryQuery {
+                max_entry_id: Some(e5),
+                ..base_query.clone()
+            },
+            10,
+            None,
+        )?,
+        desc_cursor: tx.scan_entries(
+            &EntryQuery {
+                order: ScanOrder::Descending,
+                ..base_query.clone()
+            },
+            10,
+            Some(Cursor(e5.get())),
+        )?,
+        asc_cursor_only_overlay: tx.scan_entries(&base_query, 10, Some(Cursor(e5.get())))?,
+        cid2_only: tx.scan_entries(
+            &EntryQuery {
+                conversation_id: cid2,
+                ..base_query.clone()
+            },
+            10,
+            None,
+        )?,
+        storage_only_more: tx.scan_entries(
+            &EntryQuery {
+                max_entry_id: Some(p3),
+                ..base_query
+            },
+            2,
+            None,
+        )?,
+    })
+}
+
+fn append_test_entry(
+    w: &mut pcode_durable_engine::WriteTx<'_>,
+    cid: ConversationId,
+    kind: &str,
+    idx: u32,
+) -> Result<EntryId, SessionError> {
+    w.append_entry(
+        cid,
+        EntryDraft {
+            kind: kind.to_owned(),
+            model: None,
+            data: Some(json!({ "idx": idx })),
+            head: None,
+            edits: Vec::new(),
+            by_task_id: None,
+        },
+    )
+}
+
+#[tokio::test]
+async fn group_overlay_filters_and_paginates_entries_and_clears_after_flush() {
+    let clock = Arc::new(SimClock::new(3_000));
+    let gated = Arc::new(GatingStorage::new(
+        SqliteStorage::open_in_memory().expect("open sqlite"),
+    ));
+    let gate = Arc::clone(&gated.gate);
+    let get_entry_calls = Arc::clone(&gated.get_entry_calls);
+    let storage: Arc<dyn Storage> = gated;
+    let session = Session::open(storage, session_opts(clock)).expect("open session");
+
+    let (cid1, cid2, persisted) = session
+        .commit(CommitOptions::default(), |tx| {
+            tx.write(|w| {
+                let cid1 = w.create_root_conversation()?.id;
+                let cid2 = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let p1 = append_test_entry(w, cid1, "sys.persisted", 1)?;
+                let p2 = append_test_entry(w, cid1, "sys.persisted", 2)?;
+                let p3 = append_test_entry(w, cid1, "sys.persisted", 3)?;
+                Ok((cid1, cid2, (p1, p2, p3)))
             })
         })
         .await
-    });
+        .expect("seed conversations and persisted entries");
 
-    let s2 = session.clone();
-    let b2 = Arc::clone(&barrier);
-    let reader = tokio::spawn(async move {
-        b2.wait().await;
-        let mut saw_terminal = false;
-        let mut saw_entry = false;
-        for _ in 0..8 {
-            let (status, entries) = s2
-                .commit(CommitOptions::default(), move |tx| {
-                    let st = tx.task(tid)?.map(|t| t.status());
-                    let page = tx.scan_entries(
-                        &EntryQuery {
-                            conversation_id: cid,
-                            order: ScanOrder::Ascending,
-                            min_entry_id: None,
-                            max_entry_id: None,
-                        },
-                        16,
-                        None,
-                    )?;
-                    Ok(tx.read_only((st, page.items)))
-                })
-                .await
-                .expect("read in same or next group");
-            if status == Some(TaskStatus::Terminal) {
-                saw_terminal = true;
-                assert!(
-                    !entries.is_empty(),
-                    "once terminal tombstone is visible, paired entry must also be visible via GroupOverlay"
-                );
-                saw_entry = true;
-                break;
-            }
-        }
-        (saw_terminal, saw_entry)
-    });
+    gate.arm();
+    let mut dummy_fut = Box::pin(session.commit(CommitOptions::default(), |tx| {
+        tx.write(|w| w.create_conversation(ConversationOwnership::Ownerless))
+    }));
+    enqueue_commit(&mut dummy_fut, "dummy gate commit");
+    gate.wait_entered();
 
-    let _eid = writer.await.expect("join writer").expect("writer commits");
-    let (saw_terminal, saw_entry) = reader.await.expect("join reader");
-    assert!(saw_terminal, "reader must observe terminal task");
-    assert!(
-        saw_entry,
-        "reader must observe entry alongside terminal task"
+    let overlay_ids_slot = Arc::new(Mutex::new(None::<(EntryId, EntryId, EntryId)>));
+    let writer_slot = Arc::clone(&overlay_ids_slot);
+    let mut writer_fut = Box::pin(session.commit(CommitOptions::default(), move |tx| {
+        tx.write(move |w| {
+            let e4 = append_test_entry(w, cid1, "sys.overlay", 4)?;
+            let e5 = append_test_entry(w, cid1, "sys.overlay", 5)?;
+            let e6 = append_test_entry(w, cid1, "sys.overlay", 6)?;
+            let other_entry = append_test_entry(w, cid2, "sys.other", 7)?;
+            *writer_slot.lock().expect("lock overlay id slot") = Some((e4, e5, e6));
+            Ok(((e4, e5, e6), other_entry))
+        })
+    }));
+    enqueue_commit(&mut writer_fut, "overlay writer commit");
+
+    let (_p1, p2, p3) = persisted;
+    let reader_slot = Arc::clone(&overlay_ids_slot);
+    let mut reader_fut = Box::pin(session.commit(CommitOptions::default(), move |tx| {
+        let (_e4, e5, _e6) = reader_slot
+            .lock()
+            .expect("lock overlay id slot")
+            .expect("writer must run before reader in same group");
+        let pages = query_overlay_pages(&tx, cid1, cid2, p2, p3, e5)?;
+        Ok(tx.read_only(pages))
+    }));
+    enqueue_commit(&mut reader_fut, "overlay reader commit");
+
+    gate.release();
+    let (dummy_res, writer_res, reader_res) = tokio::join!(dummy_fut, writer_fut, reader_fut);
+    let _dummy = dummy_res.expect("dummy commit succeeds");
+    let (overlay, other_entry_id) = writer_res.expect("writer commits");
+    let pages = reader_res.expect("reader executes in same group");
+    assert_overlay_pages(&pages, persisted, overlay, other_entry_id);
+
+    let e4 = overlay.0;
+    let before_calls = get_entry_calls.load(Ordering::SeqCst);
+    let reloaded = session
+        .commit(CommitOptions::default(), move |tx| {
+            tx.entry(e4).map(|opt| tx.read_only(opt))
+        })
+        .await
+        .expect("read entry in subsequent group");
+    assert!(reloaded.is_some(), "flushed entry must remain readable");
+    assert_eq!(
+        get_entry_calls.load(Ordering::SeqCst),
+        before_calls + 1,
+        "GroupOverlay must be cleared after flush so subsequent group reads hit storage"
     );
+
+    session.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn evict_idle_docs_retains_owner_chain_ancestor_conversations() {
+    let clock = Arc::new(SimClock::new(4_000));
+    let gated = Arc::new(GatingStorage::new(
+        SqliteStorage::open_in_memory().expect("open sqlite"),
+    ));
+    let get_conversation_calls = Arc::clone(&gated.get_conversation_calls);
+    let storage: Arc<dyn Storage> = gated;
+    let session = Session::open(storage, session_opts(clock)).expect("open session");
+
+    let (mid_cid, leaf_cid) = session
+        .commit(CommitOptions::default(), |tx| {
+            tx.write(|w| {
+                let _root_cid = w.create_root_conversation()?.id;
+                let mid_cid = w.create_conversation(ConversationOwnership::Ownerless)?;
+                let mid_tid = w.create_task(
+                    "mid.job",
+                    1,
+                    json!({}),
+                    json!({}),
+                    &TaskCreateOptions {
+                        conversation_id: mid_cid,
+                        ownership: TaskOwnership::Conversation,
+                        background: false,
+                        abandon_on_restart: false,
+                    },
+                )?;
+                let leaf_cid =
+                    w.create_conversation(ConversationOwnership::Task(ConversationOwner {
+                        conversation_id: mid_cid,
+                        task_id: mid_tid,
+                    }))?;
+                let _leaf_tid = w.create_task(
+                    "leaf.job",
+                    1,
+                    json!({}),
+                    json!({}),
+                    &TaskCreateOptions {
+                        conversation_id: leaf_cid,
+                        ownership: TaskOwnership::Conversation,
+                        background: false,
+                        abandon_on_restart: false,
+                    },
+                )?;
+                let mut done = w.candidate_task(mid_tid)?.expect("mid task exists");
+                done.envelope = TaskEnvelopeState::Terminal {
+                    outcome: TaskOutcome::Completed {
+                        result: json!({ "ok": true }),
+                    },
+                };
+                w.upsert_task(done)?;
+                for _ in 0..260 {
+                    let _idle = w.create_conversation(ConversationOwnership::Ownerless)?;
+                }
+                Ok((mid_cid, leaf_cid))
+            })
+        })
+        .await
+        .expect("seed conversations exceeding MAX_CACHED_IDLE_CONVS");
+
+    let _evicted = session.evict_idle_docs().expect("evict idle conversations");
+
+    let before_calls = get_conversation_calls.load(Ordering::SeqCst);
+    let (mid, leaf) = session
+        .commit(CommitOptions::default(), move |tx| {
+            let m = tx.conversation(mid_cid)?;
+            let l = tx.conversation(leaf_cid)?;
+            Ok(tx.read_only((m, l)))
+        })
+        .await
+        .expect("read retained ancestor and leaf conversations");
+    let after_calls = get_conversation_calls.load(Ordering::SeqCst);
+    assert!(mid.is_some(), "ancestor conversation must exist");
+    assert!(leaf.is_some(), "leaf conversation must exist");
+    assert_eq!(
+        after_calls, before_calls,
+        "collect_reachable_conversation_ids must retain both leaf and its owner ancestor in cache"
+    );
+
     session.close().await.expect("close session");
 }
 
 async fn create_latest_live_doc(
     session: &Session,
     spec: DocumentSpec,
-) -> Result<
-    (
-        pcode_durable_core::ConversationId,
-        pcode_durable_core::DocumentId,
-    ),
-    SessionError,
-> {
+) -> Result<(ConversationId, DocumentId), SessionError> {
     session
         .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
@@ -331,7 +877,7 @@ async fn read_tx_find_doc_id_avoids_flushing_deferred_docs_and_tracks_retire() {
     );
 
     let disk_before_flush = storage
-        .find_document_by_address(&addr, pcode_durable_core::DocumentPoint::Current)
+        .find_document_by_address(&addr, DocumentPoint::Current)
         .expect("read disk")
         .expect("doc on disk");
     assert_eq!(
