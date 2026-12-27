@@ -87,15 +87,15 @@ jobs:
           cargo nextest run --no-run --locked "${pkg_args[@]}"
 
   mutants:
-    name: Mutants (${{ matrix.shard }}/10)
+    name: Mutants (${{ matrix.shard }}/12)
     needs: mutants-warmup
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'mutants' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     env:
       CARGO_INCREMENTAL: 1
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -153,7 +153,7 @@ jobs:
               --in-place \
               --sharding round-robin \
               --build-timeout 180 \
-              --shard "${SHARD}/10"
+              --shard "${SHARD}/12"
             rc=$?
             set -e
             echo "$rc" > target/mutants/mutants.out/exit_code.txt
@@ -172,7 +172,7 @@ jobs:
               local group_out="target/mutants/group-${group_name}"
               local rc
               mkdir -p "$group_out"
-              echo "::group::mutants group=${group_name} shard=${SHARD}/10"
+              echo "::group::mutants group=${group_name} shard=${SHARD}/12"
               set +e
               cargo mutants \
                 "$@" \
@@ -180,7 +180,7 @@ jobs:
                 --in-place \
                 --sharding round-robin \
                 --build-timeout 180 \
-                --shard "${SHARD}/10" \
+                --shard "${SHARD}/12" \
                 -o "$group_out"
               rc=$?
               set -e
@@ -248,7 +248,7 @@ jobs:
             timeout=$(wc -l < "$out/timeout.txt" 2>/dev/null || echo 0)
             unviable=$(wc -l < "$out/unviable.txt" 2>/dev/null || echo 0)
             {
-              echo "### Mutants Shard ${SHARD}/10"
+              echo "### Mutants Shard ${SHARD}/12"
               echo "- Caught: ${caught}"
               echo "- Missed: ${missed}"
               echo "- Timeout: ${timeout}"
