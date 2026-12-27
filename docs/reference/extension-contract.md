@@ -35,7 +35,7 @@
   - `before_provider_request(&ModelInfo, JsonValue, &dyn HookContext)`（经 `ModelCallOptions::on_payload` 作用于厂商原生线级请求载荷）
   - `after_response(&AssistantMessage, &dyn HookContext)`
   - `on_yield(&AssistantMessage, &dyn HookContext)`（返回 `YieldHookDecision::Continue { content: Vec<UserContentBlock> }` 或 `Tasks`）
-  - `before_tool(&ToolHookCall, &dyn HookContext)` 与 `after_tool(&ToolHookCall, &AfterToolInput, &dyn HookContext)`：`ToolHookCall` 携带 `parent: Option<ParentCallRef>` 以区分模型直调与嵌套工具调用；`ExtensionHooks::hook_phase()` 声明 `HookPhase`（`Transform -> Policy -> Observe`），离开 `Transform` 阶段后参数冻结；`BeforeToolDecision::Sleep { until, signals, batch }` 支持携带原子提交批 `batch` 与休眠同事务落盘；`AfterToolInput` 与 `AfterToolDecision` 完整覆盖 `output`、`structured_output`、`details`、`diagnostics`、`usage`、`is_error` 与 `control`
+  - `before_tool(&ToolHookCall, &dyn HookContext)` 与 `after_tool(&ToolHookCall, &AfterToolInput, &dyn HookContext)`：`ToolHookCall` 携带 `parent: Option<ParentCallRef>` 以区分模型直调与嵌套工具调用；`ExtensionHooks::hook_phase()` 声明 `HookPhase`（`Transform -> Policy -> Observe`），`Transform` 阶段改写参数后必经 `prepare_arguments` 与预编译 `validate_arguments` JSON Schema 二次校验，离开 `Transform` 阶段后参数冻结；`BeforeToolDecision::Sleep { until, signals, batch }` 支持携带原子提交批 `batch` 与休眠同事务落盘；断点记录 `(extension, phase, ordinal)` 与 `registry_gen`，注册表热重载致 `registry_gen` 变更时从索引 `0` 重跑全链（`Transform -> Policy -> Observe`），且唤醒原因 `wake` 严格隔离给原休眠钩子；`AfterToolInput` 与 `AfterToolDecision` 完整覆盖 `output`、`structured_output`、`details`、`diagnostics`、`usage`、`is_error` 与 `control`
   - `after_tools(EntryId, &[EntryId], &dyn HookContext)`
   - `after_run(&RunSummary, &dyn HookContext)`（`RunSummary { reason, first, answer, last }`）
   - `on_run_end(&RunEnd, &dyn RunEndContext) -> BoxFuture<Result<(), ExtensionError>>`（`RunEnd::Answered` 含 `cut: Option<RunCut>`，`RunEnd::Unanswered` 含原因与条目区间；由宿主在提交发布后异步派发，错误路由至 `Reporter` 并在 `Session::close` 时配合 `CancelToken` 安全排空）
@@ -61,7 +61,7 @@ flowchart LR
 - **声明式原子提交批 `ExtensionCommitBatch`**：为杜绝多次独立写入在崩溃后状态撕裂，协议将所有自定义写操作收敛为 12 项完备 `ExtensionWriteOp` 序列，经 `ToolExecutionContext::commit_batch(batch)`、`ExtensionTaskRuntime::commit(batch, next_state)` 或同步 `on_conversation_created` 在单次两阶段事务内原子落盘并返回 `ExtensionCommitReceipt`：
   - 支持 `UpsertCustomDoc`（通过 `DocumentPolicy` 声明 `Latest` 或 `Rewindable` 策略）、`DeleteCustomDoc`、`AppendCustomEntry`、`CreateTask`（含 `key`、`background`、`abandon_on_restart`）、`DeliverSignal`、`AdmitSubmission`（携带强类型多模态 `ExtensionSubmitDraft`）、`CreateOwnedConversation`（携带幂等 `key: Option<String>` 与强类型 `AgentPatch`）、`ForkConversation`（与 `CreateOwnedConversation` 共用同一 `LocalConvRef` 编号空间）、`PatchAgent`、`RecordUsage`（附可选扩展 `source` 标识）、`RequestAbort` 与 `RequestCompaction`；`FieldPatch::Unchanged` 仅允许作为结构体字段省略，独立序列化显式报错以防止静默退化为 `Clear`。
   - 批内 `create_owned_conversation` / `fork_conversation` 返回内部字段私有化的 `LocalConvRef`（阻止 Rust 字面量伪造），后续操作可通过 `BatchConversationTarget::Created(LocalConvRef)` 在同一事务内引用刚创建的子会话。
-  - 适配器在事务前校验全部非 `sys.` ACL 与引用合法性（含反序列化入站批次的 `LocalConvRef` 越界与前向引用校验），在 `ReadTx` 阶段对既有会话的 `AdmitSubmission` 预读准入（杜绝 TOCTOU），在 `WriteTx` 阶段按序落盘并原子推进任务状态。
+  - 适配器在事务前校验全部非 `sys.` ACL 与引用合法性（含反序列化入站批次的 `LocalConvRef` 越界与前向引用校验），在 `ReadTx` 阶段执行跨会话谱系归属检查（`is_conversation_authorized_for`）、冷缓存 `DOC_AGENT` 祖先链预取及既有会话的 `AdmitSubmission` 预读准入（杜绝 TOCTOU），在 `WriteTx` 阶段按序落盘并原子推进任务状态；其中 `ForkConversation` 取 `owner` 与源会话权限上限交集，`PatchAgent` 强制执行自身历史状态与祖先上限交集的单调自衰减。
 - **`ToolExecutionContext` 流式窗口与多轮 Subagent 控制**：
   - **流式输出与尾窗口**：提供 `output_window() -> Option<OutputWindow>`（`retain: Head` 时返回 `None`）、`report_output(chunk, skipped: Option<OutputSkip>)`、`retained_output() -> RetainedOutput`、`report_details(value)` 与 `record_diagnostic(ToolDiagnostic)`。
   - **多轮 Subagent 控制**：`create_owned_conversation`、`submit(cid, ExtensionSubmitDraft)`（支持 `Input`/`Write`/`Continue`）、`abort_conversation(cid, AbortScope)`、`wait_for_idle(cid)`、`configure_agent(cid, patch)`、`conversation_entries(cid, query)`、`get_task(id)`、`wait_for_task(id)` 与 `task_outcomes(ids)`。
@@ -74,4 +74,16 @@ flowchart LR
   - `is_error = true` 表示可预期的业务失败，工具任务以 `Completed` 正常结束，其拥有的子会话继续存活。
   - 返回 `Err(ExtensionError)` 表示实现或执行环境异常，工具任务以 `Failed` 结束并在所有权树上构成取消意图，级联中止其拥有的普通子工作。
 - **挂起（`ParkTicket` / `ToolPark`）**：耗时外部等待由最内层工具调用 `ctx.park(ToolPark::Sleep { .. } | ToolPark::Wait { .. })` 获取不可伪造的 `ParkTicket` 并返回 `ToolExecutionOutput::Park(ticket)` 释放运行句柄，外层包装器仅可透传不可构造；重启后携带 `wake` 与保存的 `checkpoint` 重入；非法信号键或等待环时按 `invalid_park` 结算。
-- **回合控制（`ToolControl`）**：`add_tools` 激活延迟工具写入模型可见集合，`handoff` 在回合末追加 `sys.reset` 交接上下文，`terminate` 提前结束本轮推理。
+- **回合控制（`ToolControl`）**：`add_tools` 激活延迟工具写入模型可见集合（受单调权限衰减约束，禁止放宽 `tools` 过滤或解锁父级上限未解锁的延迟工具），`handoff` 在回合末追加 `sys.reset` 交接上下文，`terminate` 提前结束本轮推理。
+
+## 外层标准编码扩展与 `ExecutionEnv` 边界
+
+文件与进程执行原语不属于 `contracts/extension`，而位于仅依赖 `contracts/*` 的零侵入外层包 `backend/platform/coding-std`（`pcode-coding-std`，决策见 [ADR-0012](/docs/adr/0012-outer-walking-skeleton-and-env-boundary.md)），并与无头客户端 `apps/cli`（`pcode-cli`）共同构成行走骨架：
+
+- **异步执行环境抽象**：定义异步 `ExecutionEnv` Trait 与默认本地实现 `LocalExecutionEnv`（零内核 Crate 导入），统一收口工作区路径归一化与防逃逸校验、敏感路径阻断（`.git/config`、`.git/hooks`、`.git/info`、非示例 `.env*`、Shell 配置文件与私钥 `.pem`/`.key`/`id_rsa`/`id_ed25519`）、敏感环境变量剥离（`STRIPPED_ENV_VARS` 与 `is_secret_env_var`）以及原子文件写入与进程组隔离。
+- **7 项标准编码工具**：提供 `read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`（只读子集为 `read` / `grep` / `find` / `ls`）：
+  - `read`：按 `64 KiB` 分块流式读取防 OOM，支持二进制嗅探与多模态图片（PNG/JPEG/GIF/WebP，默认上限 `5 MiB`）。
+  - `write`：经 `FileMutationQueue` 按文件串行并原子覆写，保留既有文件权限位。
+  - `edit`：保留 UTF-8 BOM 与 CRLF/LF 行尾，支持单处或原子非重叠多块 `edits` 并返回 unified diff。
+  - `bash`：支持安全进程组树终止（`terminate_shell`）、跨分片 `Utf8StreamDecoder`、进程退出后 `EXIT_STDIO_GRACE_MS`（`100 ms`）缓冲排空以及大输出自动落盘临时文件的 `SpillBuffer`。
+- **默认拒绝信任门禁与 `pcode-cli` 装配**：`ProjectTrustGate` 基于原子 `0600` 权限持久化的 `TrustLedger`（默认路径 `<config>/pcode/trust.json`）实施默认拒绝（Fail-Closed）；`pcode-cli` 对未受信任仓库自动禁用 `AGENTS.md` / `CLAUDE.md` 发现并将工具集锁定为只读 4 工具，严格按先装配模型与扩展（`wire_models` / `wire_extensions`）再 `reconcile_on_open()` 的顺序启动，默认隔离新建会话（支持 `--resume` / `--continue` 显式复用）、提供 `--api responses|completions` 协议切换、经 `watch_live` 实时流式输出并在 `Unanswered` 时透出 `sys.live.run_failure` 诊断，收到 `SIGINT` 时优雅执行 `abort_conversation(IncludeBackground)` 并关闭运行时。
