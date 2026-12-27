@@ -14,6 +14,7 @@ use crate::shared::doc_ops::{
 };
 
 const MAX_RELOAD_RETRIES: usize = 2;
+const MAX_CACHED_CONVERSATIONS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct PrepareContextSnapshot {
@@ -36,9 +37,45 @@ impl PrepareContextSnapshot {
     }
 }
 
+struct CachedConvEntry {
+    window: ContextWindowCache,
+    last_access: u64,
+    stale: bool,
+}
+
 struct ContextCacheState {
     commits: Option<CommitObservation>,
-    by_conv: BTreeMap<ConversationId, ContextWindowCache>,
+    access_seq: u64,
+    by_conv: BTreeMap<ConversationId, CachedConvEntry>,
+}
+
+impl ContextCacheState {
+    fn next_access(&mut self) -> u64 {
+        self.access_seq = self.access_seq.saturating_add(1);
+        self.access_seq
+    }
+
+    fn insert_bounded(&mut self, cid: ConversationId, window: ContextWindowCache) {
+        if !self.by_conv.contains_key(&cid) && self.by_conv.len() >= MAX_CACHED_CONVERSATIONS {
+            let lru_cid = self
+                .by_conv
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(k, _)| *k);
+            if let Some(evict_id) = lru_cid {
+                let _removed = self.by_conv.remove(&evict_id);
+            }
+        }
+        let stamp = self.next_access();
+        self.by_conv.insert(
+            cid,
+            CachedConvEntry {
+                window,
+                last_access: stamp,
+                stale: false,
+            },
+        );
+    }
 }
 
 struct ContextCacheInner {
@@ -61,21 +98,24 @@ impl std::fmt::Debug for ContextCache {
 }
 
 fn apply_entry_to_window(
-    by_conv: &mut BTreeMap<ConversationId, ContextWindowCache>,
+    by_conv: &mut BTreeMap<ConversationId, CachedConvEntry>,
     entry: &EntryRecord,
 ) {
     let cid = entry.conversation_id;
-    let Some(window) = by_conv.get_mut(&cid) else {
+    let Some(cached) = by_conv.get_mut(&cid) else {
         return;
     };
+    if cached.stale {
+        return;
+    }
     let should_evict = entry
         .head
-        .is_some_and(|h| window.head_start().is_some_and(|hs| h < hs));
+        .is_some_and(|h| cached.window.head_start().is_some_and(|hs| h < hs));
     if should_evict {
         let _removed = by_conv.remove(&cid);
         return;
     }
-    window.advance(std::slice::from_ref(entry));
+    cached.window.advance(std::slice::from_ref(entry));
 }
 
 fn drain_commits_locked(session: &Session, state: &mut ContextCacheState) {
@@ -100,7 +140,9 @@ fn drain_commits_locked(session: &Session, state: &mut ContextCacheState) {
     }
     match end_reason {
         Some(WatchEnd::Lagged) => {
-            state.by_conv.clear();
+            for cached in state.by_conv.values_mut() {
+                cached.stale = true;
+            }
             state.commits = session.observe_commits().ok();
         }
         Some(WatchEnd::Stopped | WatchEnd::Ended | WatchEnd::Failed { .. }) => {
@@ -158,6 +200,7 @@ impl ContextCache {
                 session,
                 state: Mutex::new(ContextCacheState {
                     commits,
+                    access_seq: 0,
                     by_conv: BTreeMap::new(),
                 }),
             }),
@@ -199,11 +242,70 @@ impl ContextCache {
         }
         let mut guard = self.inner.state.lock().ok()?;
         drain_commits_locked(&self.inner.session, &mut guard);
-        guard
-            .commits
-            .as_ref()
-            .and_then(|_| guard.by_conv.get(&cid))
-            .map(f)
+        guard.commits.as_ref()?;
+        let stamp = guard.next_access();
+        let entry = guard.by_conv.get_mut(&cid)?;
+        if entry.stale {
+            return None;
+        }
+        entry.last_access = stamp;
+        Some(f(&entry.window))
+    }
+
+    async fn try_revalidate_stale<R>(
+        &self,
+        cid: ConversationId,
+        extract: &impl Fn(&ContextWindowCache) -> R,
+    ) -> Result<Option<R>, SessionError> {
+        let candidate_bounds = {
+            let Ok(guard) = self.inner.state.lock() else {
+                return Ok(None);
+            };
+            guard
+                .by_conv
+                .get(&cid)
+                .filter(|e| e.stale)
+                .map(|e| (e.window.head_start(), e.window.tail_id()))
+        };
+        let Some((cached_head, cached_tail)) = candidate_bounds else {
+            return Ok(None);
+        };
+        let mut temp_obs = self.inner.session.observe_commits()?;
+        let fresh_head = latest_active_head_in_chain_session(&self.inner.session, cid).await?;
+        let fresh_tail = latest_visible_entry_id(&self.inner.session, cid).await?;
+        if fresh_head != cached_head || fresh_tail != cached_tail {
+            return Ok(None);
+        }
+        let Ok(mut guard) = self.inner.state.lock() else {
+            return Ok(None);
+        };
+        drain_commits_locked(&self.inner.session, &mut guard);
+        let saw_change = loop {
+            match temp_obs.try_next_commit() {
+                Some(Ok(publication)) => {
+                    if publication.writes.iter().any(|w| {
+                        matches!(w, StorageWrite::Entry { value } if value.conversation_id == cid)
+                    }) {
+                        break true;
+                    }
+                }
+                Some(Err(_)) => break true,
+                None => break false,
+            }
+        };
+        if saw_change {
+            return Ok(None);
+        }
+        let stamp = guard.next_access();
+        let Some(entry) = guard.by_conv.get_mut(&cid) else {
+            return Ok(None);
+        };
+        if entry.window.head_start() == fresh_head && entry.window.tail_id() == fresh_tail {
+            entry.stale = false;
+            entry.last_access = stamp;
+            return Ok(Some(extract(&entry.window)));
+        }
+        Ok(None)
     }
 
     async fn load_or_read_window<R>(
@@ -213,6 +315,9 @@ impl ContextCache {
     ) -> Result<R, SessionError> {
         if let Some(hit) = self.with_cached_window(cid, &extract) {
             return Ok(hit);
+        }
+        if let Some(revalidated) = self.try_revalidate_stale(cid, &extract).await? {
+            return Ok(revalidated);
         }
 
         for _ in 0..=MAX_RELOAD_RETRIES {
@@ -224,8 +329,12 @@ impl ContextCache {
             if let Ok(mut guard) = self.inner.state.lock() {
                 drain_commits_locked(&self.inner.session, &mut guard);
                 if guard.commits.is_some() {
-                    if let Some(existing) = guard.by_conv.get(&cid) {
-                        return Ok(extract(existing));
+                    let stamp = guard.next_access();
+                    if let Some(existing) = guard.by_conv.get_mut(&cid)
+                        && !existing.stale
+                    {
+                        existing.last_access = stamp;
+                        return Ok(extract(&existing.window));
                     }
                     let regressed = temp_obs
                         .as_mut()
@@ -235,7 +344,7 @@ impl ContextCache {
                     }
                     let output = extract(&window);
                     if temp_obs.is_some() {
-                        guard.by_conv.insert(cid, window);
+                        guard.insert_bounded(cid, window);
                     }
                     return Ok(output);
                 }

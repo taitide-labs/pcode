@@ -3,6 +3,7 @@ mod cache;
 use pcode_durable_core::{ContextEdit, EntryId, EntryRecord};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::compaction::estimate_message_tokens;
 use crate::docs::ENTRY_SYSTEM;
 use crate::messages::{MessageRole, ModelMessage, ToolCallRef};
 
@@ -37,6 +38,7 @@ pub struct DerivedContext {
     pub head: Option<EntryId>,
     pub messages: Vec<ModelMessage>,
     pub contributions: Vec<EntryContribution>,
+    pub estimated_tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -339,10 +341,15 @@ pub fn derive_context(visible_asc: &[EntryRecord]) -> DerivedContext {
     hoist_baseline_system(&mut ordered, baseline_entry);
 
     let contributions = build_contributions_with_offset(&ordered, 0);
-    let messages = ordered.into_iter().map(|item| item.message).collect();
+    let messages: Vec<ModelMessage> = ordered.into_iter().map(|item| item.message).collect();
+    let estimated_tokens = messages
+        .iter()
+        .map(estimate_message_tokens)
+        .fold(0usize, usize::saturating_add);
     DerivedContext {
         head: head_entry.map(|h| h.id),
         messages,
         contributions,
+        estimated_tokens,
     }
 }

@@ -64,14 +64,25 @@ impl CommitActor {
             CommitJobOutcome::Executed(exec) => *exec,
         };
 
+        for (cid, conv) in &exec.decision.prefetched_conversations {
+            self.ws
+                .conversations
+                .entry(*cid)
+                .or_insert_with(|| conv.clone());
+        }
+        for (cid, head) in &exec.decision.prefetched_conv_heads {
+            self.ws.conv_latest_head.entry(*cid).or_insert(*head);
+        }
         for (doc_id, hot) in exec.decision.prefetched_docs.clone() {
             if !self.ws.hot_docs.contains_key(&doc_id) {
                 self.ws.insert_hot_doc(hot);
             }
         }
         for (eid, (cid, seq_opt)) in &exec.decision.prefetched_entries {
-            if let Some(seq) = seq_opt {
-                self.ws.entry_meta.entry(*eid).or_insert((*cid, *seq));
+            if let Some(seq) = seq_opt
+                && !self.ws.entry_meta.contains_key(eid)
+            {
+                self.ws.record_entry_meta(*eid, *cid, *seq);
             }
         }
 
@@ -166,22 +177,14 @@ impl CommitActor {
             hot.next_rev_idx = next_rev;
             hot.last_accessed_ms = now_ms;
             if is_rewindable {
-                hot.rewind_history.push((
+                hot.push_rewind(
                     speculative_seq,
                     change.version,
                     Arc::clone(&change.next_value),
-                ));
+                );
             }
         } else {
-            let mut rewind_history = Vec::new();
-            if is_rewindable {
-                rewind_history.push((
-                    speculative_seq,
-                    change.version,
-                    Arc::clone(&change.next_value),
-                ));
-            }
-            self.ws.insert_hot_doc(HotDoc {
+            let mut hot = HotDoc {
                 id: change.id,
                 address: change.address.clone(),
                 scope: change.scope,
@@ -193,9 +196,17 @@ impl CommitActor {
                 retired_at: None,
                 retired: false,
                 last_accessed_ms: now_ms,
-                rewind_history,
+                rewind_history: Vec::new(),
                 rewind_history_complete: false,
-            });
+            };
+            if is_rewindable {
+                hot.push_rewind(
+                    speculative_seq,
+                    change.version,
+                    Arc::clone(&change.next_value),
+                );
+            }
+            self.ws.insert_hot_doc(hot);
         }
 
         delta.doc_ops.push(PublishedDocOp::Upsert(
@@ -332,8 +343,8 @@ impl CommitActor {
             }
             StorageWrite::Entry { value } => {
                 self.ws
-                    .entry_meta
-                    .insert(value.id, (value.conversation_id, speculative_seq));
+                    .record_entry_meta(value.id, value.conversation_id, speculative_seq);
+                self.ws.group_overlay.record_entry(value);
                 if let Some(head) = value.head {
                     self.ws
                         .conv_latest_head
@@ -342,10 +353,12 @@ impl CommitActor {
                 }
             }
             StorageWrite::Task { value } => {
+                self.ws.group_overlay.record_task(value);
                 self.ws.upsert_task(value.clone());
                 delta.tasks.push(value.clone());
             }
             StorageWrite::Submission { value } => {
+                self.ws.group_overlay.record_submission(value);
                 self.ws.upsert_submission(value.clone());
             }
             StorageWrite::DocumentCreate { .. } | StorageWrite::DocumentCopy { .. } => {
@@ -355,11 +368,7 @@ impl CommitActor {
                         hot.scope,
                         DocumentScope::Conversation { policy, .. } if policy.is_rewindable()
                     ) {
-                        hot.rewind_history.push((
-                            speculative_seq,
-                            hot.version,
-                            Arc::clone(&hot.value),
-                        ));
+                        hot.push_rewind(speculative_seq, hot.version, Arc::clone(&hot.value));
                     }
                     delta.doc_ops.push(PublishedDocOp::Upsert(
                         hot.address.clone(),

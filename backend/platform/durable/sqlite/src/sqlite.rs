@@ -1,4 +1,6 @@
-use crate::checkpoint::{CheckpointWorker, record_last_checkpoint, run_checkpoint_passive};
+use crate::checkpoint::{
+    CheckpointWorker, record_last_checkpoint, run_checkpoint_passive, run_checkpoint_truncate,
+};
 use crate::commit::ValidationMode;
 use crate::{commit, queries, schema};
 use pcode_durable_core::{
@@ -141,6 +143,16 @@ impl SqliteStorage {
         }
         let conn = self.lock_write_conn()?;
         let result = run_checkpoint_passive(&conn)?;
+        record_last_checkpoint(&self.last_checkpoint, result);
+        Ok(result)
+    }
+
+    pub fn checkpoint_truncate(&self) -> Result<CheckpointResult, StorageError> {
+        if let Some(worker) = &self.checkpoint_worker {
+            return worker.checkpoint_truncate();
+        }
+        let conn = self.lock_write_conn()?;
+        let result = run_checkpoint_truncate(&conn)?;
         record_last_checkpoint(&self.last_checkpoint, result);
         Ok(result)
     }

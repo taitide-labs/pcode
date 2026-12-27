@@ -10,6 +10,8 @@ use crate::schema;
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const CHECKPOINT_COMMIT_THRESHOLD: u64 = 32;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
+const TRUNCATE_HIGH_WATER_FRAMES: i64 = 256;
+const TRUNCATE_EVERY_CYCLES: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointResult {
@@ -73,7 +75,7 @@ impl CheckpointWorker {
             if state.first_pending_at.is_none() {
                 state.first_pending_at = Some(Instant::now());
             }
-            if next == 1 || next >= CHECKPOINT_COMMIT_THRESHOLD {
+            if next >= CHECKPOINT_COMMIT_THRESHOLD {
                 cvar.notify_one();
             }
         }
@@ -84,6 +86,15 @@ impl CheckpointWorker {
             detail: format!("sqlite checkpoint connection mutex poisoned: {err}"),
         })?;
         let result = run_checkpoint_passive(&conn)?;
+        record_last_checkpoint(&self.last, result);
+        Ok(result)
+    }
+
+    pub(super) fn checkpoint_truncate(&self) -> Result<CheckpointResult, StorageError> {
+        let conn = self.conn.lock().map_err(|err| StorageError::Backend {
+            detail: format!("sqlite checkpoint connection mutex poisoned: {err}"),
+        })?;
+        let result = run_checkpoint_truncate(&conn)?;
         record_last_checkpoint(&self.last, result);
         Ok(result)
     }
@@ -102,6 +113,17 @@ impl CheckpointWorker {
 
 pub(super) fn run_checkpoint_passive(conn: &Connection) -> Result<CheckpointResult, StorageError> {
     conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+        Ok(CheckpointResult {
+            busy: row.get(0)?,
+            log: row.get(1)?,
+            checkpointed: row.get(2)?,
+        })
+    })
+    .map_err(schema::db_err)
+}
+
+pub(super) fn run_checkpoint_truncate(conn: &Connection) -> Result<CheckpointResult, StorageError> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
         Ok(CheckpointResult {
             busy: row.get(0)?,
             log: row.get(1)?,
@@ -139,6 +161,7 @@ fn checkpoint_loop(
 ) {
     let (lock, cvar) = signal;
     let mut retry_needed = false;
+    let mut passive_cycles: u64 = 0;
 
     loop {
         let mut final_checkpoint = false;
@@ -180,13 +203,30 @@ fn checkpoint_loop(
         }
         drop(state);
 
-        if let Ok(guard) = conn.lock()
-            && let Ok(result) = run_checkpoint_passive(&guard)
-        {
-            retry_needed = result.busy > 0 || result.checkpointed < result.log;
-            record_last_checkpoint(last, result);
-        }
-        if final_checkpoint {
+        if let Ok(guard) = conn.lock() {
+            if final_checkpoint {
+                if let Ok(result) = run_checkpoint_truncate(&guard) {
+                    record_last_checkpoint(last, result);
+                }
+                return;
+            }
+            if let Ok(result) = run_checkpoint_passive(&guard) {
+                passive_cycles = passive_cycles.saturating_add(1);
+                let should_truncate = result.busy == 0
+                    && (result.log >= TRUNCATE_HIGH_WATER_FRAMES
+                        || passive_cycles >= TRUNCATE_EVERY_CYCLES);
+                if should_truncate {
+                    passive_cycles = 0;
+                    if let Ok(trunc) = run_checkpoint_truncate(&guard) {
+                        retry_needed = trunc.busy > 0 || trunc.checkpointed < trunc.log;
+                        record_last_checkpoint(last, trunc);
+                        continue;
+                    }
+                }
+                retry_needed = result.busy > 0 || result.checkpointed < result.log;
+                record_last_checkpoint(last, result);
+            }
+        } else if final_checkpoint {
             return;
         }
     }

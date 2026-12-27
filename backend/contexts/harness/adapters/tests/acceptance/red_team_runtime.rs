@@ -24,9 +24,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub(super) fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case ID must be non-empty");
-}
+pub(super) use crate::support::bind_matrix_case;
 
 static DB_SEQ: AtomicU64 = AtomicU64::new(0);
 

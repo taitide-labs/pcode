@@ -27,9 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case id must be non-empty");
-}
+use crate::support::bind_matrix_case;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

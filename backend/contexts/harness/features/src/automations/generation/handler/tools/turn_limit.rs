@@ -8,10 +8,12 @@ use pcode_harness_domain::{
     live_doc_spec,
 };
 use pcode_harness_public::{AgentState, RunFailureReason};
+use std::collections::BTreeSet;
 
 use crate::shared::doc_ops::{
-    append_user_input_entry, read_candidate_live_and_inbox, read_doc_typed, spawn_generation_task,
-    write_doc_diff,
+    append_user_input_entry, parent_and_owner_ids, prefetch_agent_ceiling_in_read_tx,
+    read_candidate_live_and_inbox, read_doc_typed, resolve_agent_ceiling_session,
+    spawn_generation_task, write_doc_diff,
 };
 use crate::shared::model_types::ToolContextOptions;
 
@@ -25,8 +27,32 @@ struct ParkTurnLimitYieldInput<'a> {
     asst_eid: EntryId,
     tasks: Vec<HookTaskRequest>,
     add_tools: Vec<String>,
+    deferred_names: BTreeSet<String>,
     handoff_text: Option<String>,
     active_start: Option<EntryId>,
+}
+
+struct ContinueTurnLimitInput<'a> {
+    task: &'a TaskRecord,
+    asst_eid: EntryId,
+    content: Vec<UserContentBlock>,
+    add_tools: Vec<String>,
+    deferred_names: BTreeSet<String>,
+    handoff_text: Option<String>,
+    active_start: Option<EntryId>,
+}
+
+fn prefetch_conv_ceiling(
+    tx: &pcode_durable_engine::ReadTx<'_>,
+    cid: ConversationId,
+) -> Result<(), SessionError> {
+    if let Some(conv) = tx.conversation(cid)? {
+        let starts = parent_and_owner_ids(&conv);
+        if !starts.is_empty() {
+            let _prefetched = prefetch_agent_ceiling_in_read_tx(tx, &starts)?;
+        }
+    }
+    Ok(())
 }
 
 impl GenerationTaskHandler {
@@ -59,7 +85,12 @@ impl GenerationTaskHandler {
         let cid = task.conversation_id;
         let tid = task.id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling = resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
+        let deferred_names: BTreeSet<String> =
+            resolved.deferred.iter().map(|d| d.name.clone()).collect();
         let assistant_msg = self.load_assistant_message(cid, asst_eid).await?;
         let hook_ctx = self
             .extensions
@@ -92,6 +123,7 @@ impl GenerationTaskHandler {
                             asst_eid,
                             tasks,
                             add_tools,
+                            deferred_names,
                             handoff_text,
                             active_start,
                         },
@@ -104,12 +136,15 @@ impl GenerationTaskHandler {
             }
             Some(YieldHookDecision::Continue { content }) => {
                 if Self::continue_from_turn_limit(
-                    task,
-                    asst_eid,
-                    content,
-                    add_tools,
-                    handoff_text,
-                    active_start,
+                    ContinueTurnLimitInput {
+                        task,
+                        asst_eid,
+                        content,
+                        add_tools,
+                        deferred_names,
+                        handoff_text,
+                        active_start,
+                    },
                     runtime,
                 )
                 .await?
@@ -120,17 +155,22 @@ impl GenerationTaskHandler {
             None | Some(_) => {
                 if !add_tools.is_empty() || handoff_text.is_some() {
                     runtime
-                        .commit(CommitOptions::default(), move |w, _cur| {
-                            let _agent = apply_round_controls_in_tx(
-                                w,
-                                cid,
-                                tid,
-                                add_tools,
-                                handoff_text,
-                                &mut active_start,
-                            )?;
-                            Ok(None)
-                        })
+                        .commit_with_read(
+                            CommitOptions::default(),
+                            move |tx, _cur| prefetch_conv_ceiling(tx, cid),
+                            move |w, _cur, ()| {
+                                let _agent = apply_round_controls_in_tx(
+                                    w,
+                                    cid,
+                                    tid,
+                                    add_tools,
+                                    &deferred_names,
+                                    handoff_text,
+                                    &mut active_start,
+                                )?;
+                                Ok(((), None))
+                            },
+                        )
                         .await?;
                 }
             }
@@ -155,6 +195,7 @@ impl GenerationTaskHandler {
             asst_eid,
             tasks,
             add_tools,
+            deferred_names,
             handoff_text,
             mut active_start,
         } = input;
@@ -165,13 +206,14 @@ impl GenerationTaskHandler {
         runtime
             .commit_with_read(
                 CommitOptions::default(),
-                move |_tx, _cur| Ok(()),
+                move |tx, _cur| prefetch_conv_ceiling(tx, cid),
                 move |w, _cur, ()| {
                     let _agent = apply_round_controls_in_tx(
                         w,
                         cid,
                         tid,
                         add_tools,
+                        &deferred_names,
                         handoff_text,
                         &mut active_start,
                     )?;
@@ -199,26 +241,31 @@ impl GenerationTaskHandler {
     }
 
     async fn continue_from_turn_limit(
-        task: &TaskRecord,
-        asst_eid: EntryId,
-        content: Vec<UserContentBlock>,
-        add_tools: Vec<String>,
-        handoff_text: Option<String>,
-        mut active_start: Option<EntryId>,
+        input: ContinueTurnLimitInput<'_>,
         runtime: &TaskRuntime,
     ) -> Result<bool, SessionError> {
+        let ContinueTurnLimitInput {
+            task,
+            asst_eid,
+            content,
+            add_tools,
+            deferred_names,
+            handoff_text,
+            mut active_start,
+        } = input;
         let cid = task.conversation_id;
         let tid = task.id;
         runtime
             .commit_with_read(
                 CommitOptions::default(),
-                move |_tx, _cur| Ok(()),
+                move |tx, _cur| prefetch_conv_ceiling(tx, cid),
                 move |w, _cur, ()| {
                     let _agent = apply_round_controls_in_tx(
                         w,
                         cid,
                         tid,
                         add_tools,
+                        &deferred_names,
                         handoff_text,
                         &mut active_start,
                     )?;

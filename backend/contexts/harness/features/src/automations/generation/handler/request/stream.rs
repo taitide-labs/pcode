@@ -4,7 +4,8 @@ use pcode_contracts_core::{
 };
 use pcode_delta::{JsonObject, JsonValue, Op};
 use pcode_durable_engine::{
-    CommitOptions, DocChange, Persistence, Session, SessionError, SignalMemoEntry, TaskStatus,
+    CommitOptions, DocChange, DocumentId, Persistence, Session, SessionError, SignalMemoEntry,
+    TaskStatus,
 };
 use pcode_extension::{AgentSnapshot, ExtensionError, HookContext};
 use pcode_harness_domain::{
@@ -15,8 +16,8 @@ use pcode_harness_public::AgentState;
 use pcode_model::ModelRouter;
 use std::sync::{Arc, Mutex};
 
-const STREAM_FLUSH_INTERVAL_MS: u64 = 16;
-const STREAM_FLUSH_MAX_BYTES: usize = 2_048;
+const STREAM_FLUSH_INTERVAL_MS: u64 = 32;
+const STREAM_FLUSH_MAX_BYTES: usize = 4_096;
 const STREAM_FLUSH_MAX_EVENTS: usize = 32;
 
 use crate::shared::doc_ops::{read_doc_typed, scan_visible_entries_page};
@@ -162,7 +163,15 @@ impl HookContext for OwnedGenerationHookContext {
             let agent: AgentState = read_doc_typed(&self.session, self.conversation_id, DOC_AGENT)
                 .await
                 .map_err(|err| ExtensionError::unavailable(err.to_string()))?;
-            let resolved = self.extensions.resolve_agent(&agent);
+            let ceiling = crate::shared::doc_ops::resolve_agent_ceiling_session(
+                &self.session,
+                self.conversation_id,
+            )
+            .await
+            .map_err(|err| ExtensionError::unavailable(err.to_string()))?;
+            let resolved = self
+                .extensions
+                .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
             let effective_model = agent
                 .model
                 .clone()
@@ -205,45 +214,13 @@ fn apply_ops_to_change(change: &mut DocChange<'_>, ops: &[Op]) -> Result<(), Ses
     Ok(())
 }
 
-fn apply_stream_event_to_change(
+fn rebuild_live_state(
     change: &mut DocChange<'_>,
-    local_live: &Mutex<Option<LiveState>>,
+    has_live_msg: bool,
     event: &ModelStreamEvent,
     model: &ModelRef,
     thinking_level: Option<&str>,
-) -> Result<(), SessionError> {
-    let has_live_msg = change
-        .state()
-        .get("generationMessage")
-        .is_some_and(JsonValue::is_object);
-
-    if let Ok(mut guard) = local_live.lock() {
-        if has_live_msg
-            && let Some(ref mut cached_live) = *guard
-            && let Some(ops) = apply_stream_event_with_ops(cached_live, event)
-            && apply_ops_to_change(change, &ops).is_ok()
-        {
-            return Ok(());
-        }
-
-        let mut live = LiveState::default();
-        let mut msg = if has_live_msg {
-            change
-                .state()
-                .get("generationMessage")
-                .and_then(|val| serde_json::from_value::<LiveGenerationMessage>(val.clone()).ok())
-                .unwrap_or_else(|| new_live_generation_message(model, thinking_level))
-        } else {
-            new_live_generation_message(model, thinking_level)
-        };
-        msg.apply_stream_event(event);
-        if let Some(ops) = set_generation_message_with_ops(&mut live, Some(msg)) {
-            apply_ops_to_change(change, &ops)?;
-        }
-        *guard = Some(live);
-        return Ok(());
-    }
-
+) -> Result<LiveState, SessionError> {
     let mut live = LiveState::default();
     let mut msg = if has_live_msg {
         change
@@ -258,6 +235,34 @@ fn apply_stream_event_to_change(
     if let Some(ops) = set_generation_message_with_ops(&mut live, Some(msg)) {
         apply_ops_to_change(change, &ops)?;
     }
+    Ok(live)
+}
+
+fn apply_stream_event_to_change(
+    change: &mut DocChange<'_>,
+    local_live: &Mutex<Option<LiveState>>,
+    event: &ModelStreamEvent,
+    model: &ModelRef,
+    thinking_level: Option<&str>,
+) -> Result<(), SessionError> {
+    let has_live_msg = change
+        .get("generationMessage")
+        .is_some_and(JsonValue::is_object);
+
+    if let Ok(mut guard) = local_live.lock() {
+        if has_live_msg
+            && let Some(ref mut cached_live) = *guard
+            && let Some(ops) = apply_stream_event_with_ops(cached_live, event)
+            && apply_ops_to_change(change, &ops).is_ok()
+        {
+            return Ok(());
+        }
+        let live = rebuild_live_state(change, has_live_msg, event, model, thinking_level)?;
+        *guard = Some(live);
+        return Ok(());
+    }
+
+    let _live = rebuild_live_state(change, has_live_msg, event, model, thinking_level)?;
     Ok(())
 }
 
@@ -273,76 +278,63 @@ impl StreamCoalescer {
     fn push(&mut self, event: ModelStreamEvent, now_ms: u64, within_ms: u64) -> bool {
         let mut is_boundary = false;
         let mut added_bytes = 0usize;
-        match event {
-            ModelStreamEvent::TextDelta {
-                content_index,
-                delta,
-            } => {
+        match (self.pending.last_mut(), event) {
+            (
+                Some(ModelStreamEvent::TextDelta {
+                    content_index: pi,
+                    delta: pd,
+                }),
+                ModelStreamEvent::TextDelta {
+                    content_index,
+                    delta,
+                },
+            ) if *pi == content_index => {
                 added_bytes = delta.len();
-                if let Some(ModelStreamEvent::TextDelta {
-                    content_index: prev_idx,
-                    delta: prev_delta,
-                }) = self.pending.last_mut()
-                    && *prev_idx == content_index
-                {
-                    prev_delta.push_str(&delta);
-                } else {
-                    self.pending.push(ModelStreamEvent::TextDelta {
-                        content_index,
-                        delta,
-                    });
-                }
+                pd.push_str(&delta);
             }
-            ModelStreamEvent::ThinkingDelta {
-                content_index,
-                delta,
-            } => {
+            (
+                Some(ModelStreamEvent::ThinkingDelta {
+                    content_index: pi,
+                    delta: pd,
+                }),
+                ModelStreamEvent::ThinkingDelta {
+                    content_index,
+                    delta,
+                },
+            ) if *pi == content_index => {
                 added_bytes = delta.len();
-                if let Some(ModelStreamEvent::ThinkingDelta {
-                    content_index: prev_idx,
-                    delta: prev_delta,
-                }) = self.pending.last_mut()
-                    && *prev_idx == content_index
-                {
-                    prev_delta.push_str(&delta);
-                } else {
-                    self.pending.push(ModelStreamEvent::ThinkingDelta {
-                        content_index,
-                        delta,
-                    });
-                }
+                pd.push_str(&delta);
             }
-            ModelStreamEvent::ToolCallDelta {
-                content_index,
-                id,
-                arguments_delta,
-            } => {
+            (
+                Some(ModelStreamEvent::ToolCallDelta {
+                    content_index: pi,
+                    id: pid,
+                    arguments_delta: pd,
+                }),
+                ModelStreamEvent::ToolCallDelta {
+                    content_index,
+                    id,
+                    arguments_delta,
+                },
+            ) if *pi == content_index && *pid == id => {
                 added_bytes = arguments_delta.len();
-                if let Some(ModelStreamEvent::ToolCallDelta {
-                    content_index: prev_idx,
-                    id: prev_id,
-                    arguments_delta: prev_delta,
-                }) = self.pending.last_mut()
-                    && *prev_idx == content_index
-                    && *prev_id == id
-                {
-                    prev_delta.push_str(&arguments_delta);
-                } else {
-                    self.pending.push(ModelStreamEvent::ToolCallDelta {
-                        content_index,
-                        id,
-                        arguments_delta,
-                    });
-                }
+                pd.push_str(&arguments_delta);
             }
-            other @ (ModelStreamEvent::TextEnd { .. }
-            | ModelStreamEvent::ThinkingSignature { .. }
-            | ModelStreamEvent::ThinkingEnd { .. }
-            | ModelStreamEvent::ToolCallStart { .. }
-            | ModelStreamEvent::ToolCallEnd { .. }
-            | _) => {
-                is_boundary = true;
-                self.pending.push(other);
+            (_, evt) => {
+                match &evt {
+                    ModelStreamEvent::TextDelta { delta, .. }
+                    | ModelStreamEvent::ThinkingDelta { delta, .. } => added_bytes = delta.len(),
+                    ModelStreamEvent::ToolCallDelta {
+                        arguments_delta, ..
+                    } => added_bytes = arguments_delta.len(),
+                    ModelStreamEvent::TextEnd { .. }
+                    | ModelStreamEvent::ThinkingSignature { .. }
+                    | ModelStreamEvent::ThinkingEnd { .. }
+                    | ModelStreamEvent::ToolCallStart { .. }
+                    | ModelStreamEvent::ToolCallEnd { .. }
+                    | _ => is_boundary = true,
+                }
+                self.pending.push(evt);
             }
         }
         self.raw_events = self.raw_events.saturating_add(1);
@@ -367,6 +359,7 @@ impl StreamCoalescer {
 struct StreamSinkState {
     session: Session,
     live_addr: DocumentAddress,
+    live_doc_id: Mutex<Option<DocumentId>>,
     model: ModelRef,
     thinking_level: Option<String>,
     within_ms: u64,
@@ -386,12 +379,13 @@ impl StreamSinkState {
         if events.is_empty() {
             return;
         }
-        let addr = self.live_addr.clone();
+        let cached_doc_id = self.live_doc_id.lock().ok().and_then(|g| *g);
+        let addr = cached_doc_id.is_none().then(|| self.live_addr.clone());
         let spec = self.spec.clone();
         let model = self.model.clone();
         let thinking = self.thinking_level.clone();
         let local_live = Arc::clone(&self.local_live);
-        let _ignored = self
+        let result = self
             .session
             .commit(
                 CommitOptions {
@@ -400,8 +394,14 @@ impl StreamSinkState {
                     },
                 },
                 move |tx| {
-                    let Some(doc_id) = tx.find_doc(&addr)?.map(|d| d.record.id) else {
-                        return Ok(tx.read_only(()));
+                    let doc_id = if let Some(id) = cached_doc_id {
+                        id
+                    } else if let Some(ref lookup_addr) = addr
+                        && let Some(found) = tx.find_doc_id(lookup_addr)?
+                    {
+                        found
+                    } else {
+                        return Ok(tx.read_only(None));
                     };
                     tx.write(move |w| {
                         w.change_doc(doc_id, &spec, move |change| {
@@ -415,11 +415,27 @@ impl StreamSinkState {
                                 )?;
                             }
                             Ok(())
-                        })
+                        })?;
+                        Ok(Some(doc_id))
                     })
                 },
             )
             .await;
+        match result {
+            Ok(Some(resolved_id)) => {
+                if cached_doc_id.is_none()
+                    && let Ok(mut guard) = self.live_doc_id.lock()
+                {
+                    *guard = Some(resolved_id);
+                }
+            }
+            Err(_) => {
+                if let Ok(mut guard) = self.live_doc_id.lock() {
+                    *guard = None;
+                }
+            }
+            Ok(None) => {}
+        }
     }
 }
 
@@ -443,6 +459,7 @@ pub(super) fn build_stream_sink(
     let state = Arc::new(StreamSinkState {
         session,
         live_addr,
+        live_doc_id: Mutex::new(None),
         model,
         thinking_level,
         within_ms,
@@ -507,6 +524,9 @@ pub(super) async fn run_before_request_hooks(
     hook_ctx: &dyn HookContext,
     reporter: &Reporter,
 ) -> Vec<ModelMessage> {
+    if resolved.hooks.is_empty() {
+        return messages;
+    }
     for hook in &resolved.hooks {
         match hook.before_request(messages.clone(), hook_ctx).await {
             Ok(rewritten) => messages = rewritten,

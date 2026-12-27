@@ -17,6 +17,8 @@ pub use self::doc::DocChange;
 
 #[derive(Default)]
 pub(super) struct PrefetchedReads {
+    pub(super) conversations: BTreeMap<ConversationId, ConversationRecord>,
+    pub(super) conv_heads: BTreeMap<ConversationId, Option<EntryId>>,
     pub(super) tasks: BTreeMap<TaskId, TaskRecord>,
     pub(super) submissions: BTreeMap<SubmissionId, SubmissionRecord>,
     pub(super) docs_by_id: BTreeMap<DocumentId, HotDoc>,
@@ -34,6 +36,8 @@ pub struct CommitDecision<R> {
     pub(super) touched_deferred_ids: BTreeSet<DocumentId>,
     pub(super) touched_deferred_addrs: BTreeSet<DocumentAddress>,
     pub(super) next_counters: StorageCounters,
+    pub(super) prefetched_conversations: BTreeMap<ConversationId, ConversationRecord>,
+    pub(super) prefetched_conv_heads: BTreeMap<ConversationId, Option<EntryId>>,
     pub(super) prefetched_docs: BTreeMap<DocumentId, HotDoc>,
     pub(super) prefetched_entries: BTreeMap<EntryId, (ConversationId, Option<Seq>)>,
     pub(super) extra_failed_terminal_wait_targets: BTreeSet<TaskId>,
@@ -76,6 +80,7 @@ impl std::fmt::Debug for ReadTx<'_> {
 
 pub struct WriteTx<'tx> {
     ws: &'tx WorkingSet,
+    storage: &'tx dyn Storage,
     prefetched: PrefetchedReads,
     now_ms: u64,
     counters: StorageCounters,

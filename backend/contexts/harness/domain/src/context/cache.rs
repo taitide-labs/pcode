@@ -2,6 +2,7 @@ use pcode_durable_core::{ContextEdit, EntryId, EntryRecord};
 use pcode_model::ModelToolDeclaration;
 use std::sync::Arc;
 
+use crate::compaction::estimate_message_tokens;
 use crate::docs::ENTRY_SYSTEM;
 use crate::messages::ModelMessage;
 use crate::prompt::{replay_active_tools, replay_sections};
@@ -310,6 +311,9 @@ impl ContextWindowCache {
                 let start = derived.messages.len();
                 for msg in msgs {
                     if !is_excluded_assistant(msg) {
+                        derived.estimated_tokens = derived
+                            .estimated_tokens
+                            .saturating_add(estimate_message_tokens(msg));
                         derived.messages.push(msg.clone());
                     }
                 }
@@ -368,6 +372,20 @@ impl ContextWindowCache {
         let tail_contribs = build_contributions_with_offset(&ordered_tail, msg_start);
 
         let derived = Arc::make_mut(&mut self.derived);
+        let removed_tokens = derived.messages.get(msg_start..).map_or(0usize, |slice| {
+            slice
+                .iter()
+                .map(estimate_message_tokens)
+                .fold(0usize, usize::saturating_add)
+        });
+        let added_tokens = ordered_tail
+            .iter()
+            .map(|item| estimate_message_tokens(&item.message))
+            .fold(0usize, usize::saturating_add);
+        derived.estimated_tokens = derived
+            .estimated_tokens
+            .saturating_sub(removed_tokens)
+            .saturating_add(added_tokens);
         derived.messages.truncate(msg_start);
         derived.contributions.truncate(contrib_start);
         derived.contributions.extend(tail_contribs);

@@ -6,18 +6,22 @@ use pcode_delta::{JsonObject, JsonValue};
 use pcode_durable_engine::{
     ConversationDocPolicy, ConversationId, ConversationOwner, ConversationOwnership,
     DocumentAddress, DocumentScope, DocumentScopeKey, DocumentScopeKind, DocumentSpec,
-    LatestForkPolicy, RewindableForkPolicy, SessionError, TaskCreateOptions, TaskId, TaskOwnership,
-    WriteTx,
+    LatestForkPolicy, ROOT_CONVERSATION_ID, RewindableForkPolicy, SessionError, TaskCreateOptions,
+    TaskId, TaskOwnership, WriteTx,
 };
 use pcode_extension::{BatchConversationTarget, DocumentPolicy, ExtensionCommitReceipt};
 use pcode_harness_domain::{
-    DOC_AGENT, DOC_NESTED_CALL, HarnessError, UsageState, agent_doc_spec, usage_doc_spec,
+    AgentCeiling, DOC_AGENT, DOC_NESTED_CALL, HarnessError, UsageState, agent_doc_spec,
+    usage_doc_spec,
 };
 use pcode_harness_features::commands::{
     ConversationCreatedPort, PreparedAdmission, apply_attenuated_patch, commit_admit,
     create_conversation_in_tx_with_hook, fork_conversation_in_tx_with_hook, spawn_compaction_in_tx,
 };
-use pcode_harness_features::doc_ops::{mutate_doc_in_tx, read_candidate_doc_typed};
+use pcode_harness_features::doc_ops::{
+    mutate_doc_in_tx, parent_and_owner_ids, read_candidate_agent_ceiling_in_tx,
+    read_candidate_doc_typed,
+};
 use pcode_harness_public::{AgentState, CompactionReason, HarnessSettings, SubmitDraft};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -135,7 +139,7 @@ struct WriteBatchCtx<'a> {
     created_hook: Option<&'a dyn ConversationCreatedPort>,
     created_convs: Vec<ConversationId>,
     prepared: BTreeMap<usize, PreparedAdmission>,
-    patch_parents: BTreeMap<ConversationId, Option<ConversationId>>,
+    patch_parents: BTreeMap<ConversationId, Vec<ConversationId>>,
     receipt: ExtensionCommitReceipt,
 }
 
@@ -350,21 +354,36 @@ impl WriteBatchCtx<'_> {
         op: PatchAgentOp,
     ) -> Result<(), SessionError> {
         let cid = resolve_target_cid(op.conversation, &self.created_convs)?;
-        let parent_cid = self.patch_parents.get(&cid).copied().flatten().or_else(|| {
-            w.collect_candidate_conversations()
+        let parent_starts = match self.patch_parents.get(&cid) {
+            Some(ids) if !ids.is_empty() => ids.clone(),
+            Some(_) | None => w
+                .collect_candidate_conversations()
                 .ok()
                 .and_then(|convs| convs.into_iter().find(|c| c.id == cid))
-                .and_then(|c| {
-                    c.parent
-                        .as_ref()
-                        .map(|p| p.conversation_id)
-                        .or_else(|| c.owner.as_ref().map(|o| o.conversation_id))
-                })
-        });
-        let ceiling = match parent_cid {
-            Some(pcid) => Some(read_candidate_doc_typed::<AgentState>(w, pcid, DOC_AGENT)?),
-            None => None,
+                .map_or_default(|c| parent_and_owner_ids(&c)),
         };
+        let mut ceilings = Vec::new();
+        if let Some(parent_ceiling) = read_candidate_agent_ceiling_in_tx(w, &parent_starts)? {
+            ceilings.push(parent_ceiling);
+        }
+        if self.self_tid.is_some()
+            && cid == self.self_cid
+            && (cid != ROOT_CONVERSATION_ID || !parent_starts.is_empty())
+        {
+            let self_state: AgentState = read_candidate_doc_typed(w, cid, DOC_AGENT)?;
+            ceilings.push(AgentCeiling::single(self_state));
+        } else if self.self_tid.is_some()
+            && self.self_cid != ROOT_CONVERSATION_ID
+            && cid != self.self_cid
+        {
+            if let Some(ancestor_ceiling) = read_candidate_agent_ceiling_in_tx(w, &[self.self_cid])?
+            {
+                ceilings.push(ancestor_ceiling);
+            }
+            let self_state: AgentState = read_candidate_doc_typed(w, self.self_cid, DOC_AGENT)?;
+            ceilings.push(AgentCeiling::single(self_state));
+        }
+        let ceiling = AgentCeiling::merge_from(ceilings);
         mutate_doc_in_tx::<AgentState, _, _>(w, cid, &agent_doc_spec(), move |state| {
             apply_attenuated_patch(ceiling.as_ref(), state, &op.patch);
             Ok(())

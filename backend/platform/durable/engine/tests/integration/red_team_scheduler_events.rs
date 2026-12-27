@@ -18,9 +18,7 @@ use pcode_durable_engine::{
 use pcode_durable_sqlite::{FaultInjectingStorage, SqliteStorage};
 use serde_json::json;
 
-fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case ID must be non-empty");
-}
+use crate::support::bind_matrix_case;
 
 #[derive(Debug, Default)]
 struct StrictEventSink {

@@ -311,9 +311,7 @@ fn late_tool_result_after_intervening_assistant_matches_derive_context() {
     assert_cache_matches_oracle(&cache, &[e1, e2, e3, e4, e5]);
 }
 
-fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case ID must be non-empty");
-}
+use crate::support::bind_matrix_case;
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]

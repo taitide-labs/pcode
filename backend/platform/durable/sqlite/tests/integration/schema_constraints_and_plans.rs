@@ -21,9 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case id must be non-empty");
-}
+use crate::support::bind_matrix_case;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1244,13 +1242,13 @@ fn assert_wp1_on_conflict_preserves_immutable_columns(storage: &dyn Storage, db_
         "ON CONFLICT DO UPDATE must preserve task.kind"
     );
     assert_eq!(
-        stored_task.version, 3,
-        "ON CONFLICT DO UPDATE must preserve task.version"
+        stored_task.version, 99,
+        "ON CONFLICT DO UPDATE must persist migrated task.version"
     );
     assert_eq!(
         stored_task.input,
-        json!({ "seed": "orig" }),
-        "ON CONFLICT DO UPDATE must preserve task.input"
+        json!({ "seed": "mutated" }),
+        "ON CONFLICT DO UPDATE must persist migrated task.input"
     );
     assert_eq!(
         stored_task.status(),

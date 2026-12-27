@@ -11,15 +11,10 @@ impl Session {
         id: ConversationId,
     ) -> Result<Option<ConversationRecord>, SessionError> {
         self.inner.shared.check_open()?;
-        if !self.inner.shared.options.read_only {
-            return Ok(self
-                .inner
-                .shared
-                .published
-                .load()
-                .conversations
-                .get(&id)
-                .cloned());
+        if !self.inner.shared.options.read_only
+            && let Some(conv) = self.inner.shared.published.load().conversations.get(&id)
+        {
+            return Ok(Some(conv.clone()));
         }
         self.inner
             .shared
@@ -65,16 +60,16 @@ impl Session {
         conversation_id: ConversationId,
     ) -> Result<Option<EntryId>, SessionError> {
         self.inner.shared.check_open()?;
-        if !self.inner.shared.options.read_only {
-            return Ok(self
+        if !self.inner.shared.options.read_only
+            && let Some(head) = self
                 .inner
                 .shared
                 .published
                 .load()
                 .conv_latest_head
                 .get(&conversation_id)
-                .copied()
-                .flatten());
+        {
+            return Ok(*head);
         }
         self.inner
             .shared
@@ -142,17 +137,6 @@ impl Session {
 
     pub async fn scan_all_conversations(&self) -> Result<Vec<ConversationRecord>, SessionError> {
         self.inner.shared.check_open()?;
-        if !self.inner.shared.options.read_only {
-            return Ok(self
-                .inner
-                .shared
-                .published
-                .load()
-                .conversations
-                .values()
-                .cloned()
-                .collect());
-        }
         self.inner
             .shared
             .run_storage(|s| {

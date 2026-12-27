@@ -14,6 +14,73 @@ PROPTEST_MACRO_RE = re.compile(r"^\s*proptest!\s*\{")
 BIND_SINGLE_RE = re.compile(r'\bbind_matrix_case\s*\(\s*"([A-Za-z0-9_.:-]+)"\s*\)')
 BIND_MULTI_RE = re.compile(r"\bbind_matrix_cases\s*\(\s*&\[(.*?)\]\s*\)", re.DOTALL)
 STR_RE = re.compile(r'"([A-Za-z0-9_.:-]+)"')
+REPORT_KIND_SOURCE = ROOT / "contracts" / "extension" / "src" / "types.rs"
+REPORT_KIND_ENUM_RE = re.compile(r"\bpub\s+enum\s+ReportKind\s*\{([^}]*)\}", re.DOTALL)
+VARIANT_NAME_RE = re.compile(r"^\s*([A-Z][A-Za-z0-9_]*)\s*,?\s*$")
+
+
+def extract_report_kind_variants(types_file: pathlib.Path) -> list[str]:
+    if not types_file.is_file():
+        return []
+    text = types_file.read_text(encoding="utf-8")
+    match = REPORT_KIND_ENUM_RE.search(text)
+    if not match:
+        return []
+    variants: list[str] = []
+    for raw_line in match.group(1).splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line or line.startswith("#["):
+            continue
+        vm = VARIANT_NAME_RE.match(line)
+        if vm:
+            variants.append(vm.group(1))
+    return variants
+
+
+def check_report_kind_coverage() -> int:
+    variants = extract_report_kind_variants(REPORT_KIND_SOURCE)
+    if not variants:
+        print(
+            f"error: failed to parse variants of `pub enum ReportKind` from {REPORT_KIND_SOURCE.relative_to(ROOT)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    src_text_parts: list[str] = []
+    backend_dir = ROOT / "backend"
+    if backend_dir.is_dir():
+        for rs_file in sorted(backend_dir.rglob("*.rs")):
+            if "src" in rs_file.parts and "tests" not in rs_file.parts:
+                src_text_parts.append(rs_file.read_text(encoding="utf-8"))
+    src_corpus = "\n".join(src_text_parts)
+
+    test_blocks: list[str] = []
+    for rs_file in sorted(ROOT.rglob("*.rs")):
+        if "tests" not in rs_file.parts:
+            continue
+        content = rs_file.read_text(encoding="utf-8")
+        if "ReportKind::" not in content:
+            continue
+        test_blocks.extend(extract_test_blocks(content))
+    test_corpus = "\n".join(test_blocks)
+
+    errors: list[str] = []
+    for variant in variants:
+        pat = re.compile(rf"\bReportKind::{re.escape(variant)}\b")
+        if not pat.search(src_corpus):
+            errors.append(
+                f"error: ReportKind::{variant} has no production reference under backend/**/src/"
+            )
+        if not pat.search(test_corpus):
+            errors.append(
+                f"error: ReportKind::{variant} has no test assertion reference inside a test body under tests/"
+            )
+
+    if errors:
+        for msg in errors:
+            print(msg, file=sys.stderr)
+        return 1
+    return 0
 
 
 def extract_matrix_ids(matrix_file: pathlib.Path) -> list[str]:
@@ -145,7 +212,7 @@ def main() -> int:
             )
         return 1
 
-    return 0
+    return check_report_kind_coverage()
 
 
 if __name__ == "__main__":

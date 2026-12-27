@@ -120,6 +120,7 @@ impl CommitActor {
             return;
         }
 
+        self.ws.group_overlay.clear();
         let now_ms = self.shared.options.clock.now_ms();
         let watched = match self.shared.watched_addresses() {
             Ok(addrs) => addrs,
@@ -134,8 +135,12 @@ impl CommitActor {
         let evicted =
             self.ws
                 .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);
+        let evicted_convs = self.ws.evict_idle_conversations();
         if evicted > 0 {
             self.rebuild_published_hot_docs();
+        }
+        if evicted_convs > 0 {
+            self.rebuild_published_conversations();
         }
         self.publish_snapshot_now();
         let _moved = self.sync_deferred_deadline_atomic();
@@ -156,6 +161,7 @@ impl CommitActor {
         stored: usize,
         refused: &crate::StorageRefusal,
     ) {
+        self.ws.group_overlay.clear();
         let mut prefix_finishes = Vec::new();
         let mut notifications = Vec::new();
         let mut failed_finishes = Vec::new();
@@ -197,6 +203,7 @@ impl CommitActor {
         receipts: &[(usize, Seq)],
         storage_err: &StorageError,
     ) {
+        self.ws.group_overlay.clear();
         let mut prefix_finishes = Vec::new();
         let mut notifications = Vec::new();
         let mut failed_finishes = Vec::new();
@@ -333,6 +340,19 @@ impl CommitActor {
             }
         }
         self.published_state.hot_docs_by_addr = next;
+    }
+
+    pub(super) fn rebuild_published_conversations(&mut self) {
+        let mut next_convs = RedBlackTreeMapSync::new_sync();
+        for (&cid, conv) in &self.ws.conversations {
+            next_convs.insert_mut(cid, conv.clone());
+        }
+        let mut next_heads = RedBlackTreeMapSync::new_sync();
+        for (&cid, &head) in &self.ws.conv_latest_head {
+            next_heads.insert_mut(cid, head);
+        }
+        self.published_state.conversations = next_convs;
+        self.published_state.conv_latest_head = next_heads;
     }
 
     pub(super) fn publish_snapshot_now(&self) {
@@ -479,8 +499,14 @@ impl CommitActor {
         let evicted =
             self.ws
                 .evict_idle_docs(now_ms, self.shared.options.document_retention_ms, &watched);
+        let evicted_convs = self.ws.evict_idle_conversations();
         if evicted > 0 {
             self.rebuild_published_hot_docs();
+        }
+        if evicted_convs > 0 {
+            self.rebuild_published_conversations();
+        }
+        if evicted > 0 || evicted_convs > 0 {
             self.publish_snapshot_now();
         }
         Ok(evicted)

@@ -12,7 +12,7 @@ use pcode_extension::{
     ExtensionBundle, ExtensionCommitBatch, ExtensionError, ExtensionHooks, HookContext,
     PromptSectionHandler, RunEndContext, ToolDescriptor, ToolHandler, ToolWrapContext,
 };
-use pcode_harness_domain::attenuate_agent_state;
+use pcode_harness_domain::{AgentCeiling, attenuate_agent_state_with_ceiling};
 use pcode_harness_features::{
     CompactionExtensionPort, CompiledJsonSchema, ConversationCreatedPort, GenerationExtensionPort,
     Reporter, ResolvedAgent, ToolContextOptions, ToolExtensionPort,
@@ -259,20 +259,27 @@ impl ExtensionRegistry {
     pub fn resolve_agent_with_ceiling(
         &self,
         agent: &AgentState,
-        ceiling: Option<&AgentState>,
+        ceiling: Option<&AgentCeiling>,
     ) -> ResolvedAgent {
         match ceiling {
             Some(parent_ceiling) => {
-                let mut clamped = agent.clone();
-                attenuate_agent_state(parent_ceiling, &mut clamped);
-                self.resolve_agent(&clamped)
+                let clamped = attenuate_agent_state_with_ceiling(parent_ceiling, agent);
+                self.resolve_agent_inner(&clamped, Some(parent_ceiling))
             }
-            None => self.resolve_agent(agent),
+            None => self.resolve_agent_inner(agent, None),
         }
     }
 
     #[must_use]
     pub fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
+        self.resolve_agent_inner(agent, None)
+    }
+
+    fn resolve_agent_inner(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
         let (generation, selected): (u64, Vec<RegisteredBundle>) = {
             let Ok(guard) = self.inner.read() else {
                 return ResolvedAgent::default();
@@ -318,7 +325,13 @@ impl ExtensionRegistry {
         }
 
         let wrapped_tools = apply_tool_wrappers(&self.reporter, raw_tools, &selected);
-        classify_agent_tools(agent, &raw_tool_order, &wrapped_tools, &mut resolved);
+        classify_agent_tools(
+            agent,
+            ceiling,
+            &raw_tool_order,
+            &wrapped_tools,
+            &mut resolved,
+        );
         resolved.sections =
             apply_section_wrappers(&self.reporter, section_order, section_map, &selected);
         resolved
@@ -376,6 +389,14 @@ impl GenerationExtensionPort for ExtensionRegistry {
         Self::resolve_agent(self, agent)
     }
 
+    fn resolve_agent_with_ceiling(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
+        Self::resolve_agent_with_ceiling(self, agent, ceiling)
+    }
+
     fn task_registry(&self) -> TaskRegistry {
         Self::task_registry(self).clone()
     }
@@ -406,6 +427,14 @@ impl CompactionExtensionPort for ExtensionRegistry {
         Self::resolve_agent(self, agent)
     }
 
+    fn resolve_agent_with_ceiling(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
+        Self::resolve_agent_with_ceiling(self, agent, ceiling)
+    }
+
     fn hook_context<'a>(&self, runtime: &'a TaskRuntime) -> Box<dyn HookContext + 'a> {
         Box::new(self.build_tool_context(runtime, ToolContextOptions::default()))
     }
@@ -414,6 +443,14 @@ impl CompactionExtensionPort for ExtensionRegistry {
 impl ToolExtensionPort for ExtensionRegistry {
     fn resolve_agent(&self, agent: &AgentState) -> ResolvedAgent {
         Self::resolve_agent(self, agent)
+    }
+
+    fn resolve_agent_with_ceiling(
+        &self,
+        agent: &AgentState,
+        ceiling: Option<&AgentCeiling>,
+    ) -> ResolvedAgent {
+        Self::resolve_agent_with_ceiling(self, agent, ceiling)
     }
 
     fn tool_context<'a>(

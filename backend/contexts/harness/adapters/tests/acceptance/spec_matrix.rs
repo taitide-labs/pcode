@@ -4,10 +4,12 @@
 )]
 
 mod compaction_and_streaming;
+mod deferred_stream_view;
 mod dst_and_recovery;
 mod extensions_and_depth_budget;
 mod lifecycle_and_hooks;
 mod prefix_and_prepare;
+mod report_kinds;
 
 use crate::support::text_response;
 use pcode_contracts_core::{BoxFuture, Cursor, Page};
@@ -28,9 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub(super) fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case ID must be non-empty");
-}
+pub(super) use crate::support::bind_matrix_case;
 
 pub(super) struct CountingStorage {
     inner: Arc<dyn Storage>,

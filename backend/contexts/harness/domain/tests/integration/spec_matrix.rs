@@ -13,9 +13,7 @@ mod typed_delta_and_live;
 use pcode_durable_core::{ConversationId, EntryId, EntryRecord, SubmissionId};
 use pcode_harness_domain::ModelMessage;
 
-fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case ID must be non-empty");
-}
+use crate::support::bind_matrix_case;
 
 fn eid(raw: u64) -> EntryId {
     EntryId::new(raw).expect("non-zero entry id")

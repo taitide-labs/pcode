@@ -198,7 +198,11 @@ impl GenerationTaskHandler {
         }
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let live: LiveState = read_doc_typed(&self.session, cid, DOC_LIVE).await?;
         let result_entries: Vec<EntryId> = live
             .tools
@@ -307,6 +311,13 @@ impl GenerationTaskHandler {
         let should_terminate = all_terminate || hook_terminate;
 
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
+        let deferred_names: std::collections::BTreeSet<String> =
+            resolved.deferred.iter().map(|d| d.name.clone()).collect();
         let max_turns = agent
             .max_turns
             .unwrap_or(self.settings.default_max_turns)
@@ -328,7 +339,18 @@ impl GenerationTaskHandler {
         let result = runtime
             .commit_with_read(
                 CommitOptions::default(),
-                move |tx, _cur| tx.latest_active_head(cid),
+                move |tx, _cur| {
+                    if let Some(conv) = tx.conversation(cid)? {
+                        let starts = crate::shared::doc_ops::parent_and_owner_ids(&conv);
+                        if !starts.is_empty() {
+                            let _prefetched =
+                                crate::shared::doc_ops::prefetch_agent_ceiling_in_read_tx(
+                                    tx, &starts,
+                                )?;
+                        }
+                    }
+                    tx.latest_active_head(cid)
+                },
                 move |w, _cur, fresh_head| {
                     active_start = merge_active_head(active_start, fresh_head);
                     let _agent = apply_round_controls_in_tx(
@@ -336,6 +358,7 @@ impl GenerationTaskHandler {
                         cid,
                         tid,
                         add_tools,
+                        &deferred_names,
                         handoff_text,
                         &mut active_start,
                     )?;

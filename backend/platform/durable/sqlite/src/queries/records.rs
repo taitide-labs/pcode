@@ -1,21 +1,20 @@
 use pcode_durable_core::{
     ConversationId, ConversationOwner, ConversationParent, ConversationQuery, ConversationRecord,
-    Cursor, EntryId, EntryQuery, EntryRecord, Page, Seq, StorageError, SubmissionId,
-    SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord,
+    Cursor, EntryId, EntryQuery, EntryRecord, Page, Seq, StorageError, TaskId, TaskQuery,
+    TaskRecord,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{build_page, limit_plus_one_sql, order_sql, push_cursor_clause, row_opt_str, row_str};
 use crate::schema::{
     PersistedTaskState, corrupt_err, db_err, decode_conv_id, decode_entry_id, decode_join_policy,
-    decode_json, decode_seq, decode_sub_id, decode_submission_status, decode_task_id,
-    decode_task_status, from_sql_u64, to_sql_i64,
+    decode_json, decode_seq, decode_task_id, decode_task_status, from_sql_u64, to_sql_i64,
 };
 
-const MAX_ROOT_TRAVERSAL_DEPTH: usize = 256;
+const MAX_ROOT_TRAVERSAL_DEPTH: i64 = 1024;
 
 fn resolve_root_conversation_id(
     conn: &Connection,
@@ -23,44 +22,56 @@ fn resolve_root_conversation_id(
     initial_ancestor: Option<ConversationId>,
     cache: &mut BTreeMap<ConversationId, Option<ConversationId>>,
 ) -> Result<Option<ConversationId>, StorageError> {
-    let Some(mut cur_id) = initial_ancestor else {
+    let Some(first_ancestor) = initial_ancestor else {
         cache.insert(start_id, None);
         return Ok(None);
     };
-    let mut visited = BTreeSet::new();
-    visited.insert(start_id);
-    let mut depth = 0usize;
-    let mut root_id = cur_id;
-
-    while depth < MAX_ROOT_TRAVERSAL_DEPTH && visited.insert(cur_id) {
-        if let Some(cached_root) = cache.get(&cur_id) {
-            root_id = cached_root.unwrap_or(cur_id);
-            break;
-        }
-        let mut stmt = conn
-            .prepare_cached("SELECT parent_conv_id, owner_conv_id FROM conversations WHERE id = ?1")
-            .map_err(db_err)?;
-        let next_raw: Option<(Option<i64>, Option<i64>)> = stmt
-            .query_row(params![to_sql_i64(cur_id.get())?], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
-            .map_err(db_err)?;
-        let Some((p_conv, o_conv)) = next_raw else {
-            root_id = cur_id;
-            break;
-        };
-        let Some(ancestor_raw) = p_conv.or(o_conv) else {
-            root_id = cur_id;
-            break;
-        };
-        let ancestor = decode_conv_id(ancestor_raw)?;
-        root_id = cur_id;
-        cur_id = ancestor;
-        depth = depth.saturating_add(1);
+    if let Some(&cached_root) = cache.get(&first_ancestor) {
+        let resolved = Some(cached_root.unwrap_or(first_ancestor));
+        cache.insert(start_id, resolved);
+        return Ok(resolved);
     }
 
+    let mut stmt = conn
+        .prepare_cached(
+            "WITH RECURSIVE lineage(id, ancestor, depth) AS (
+                 SELECT id, COALESCE(parent_conv_id, owner_conv_id), 0
+                 FROM conversations
+                 WHERE id = ?1
+                 UNION ALL
+                 SELECT c.id, COALESCE(c.parent_conv_id, c.owner_conv_id), l.depth + 1
+                 FROM conversations c
+                 JOIN lineage l ON c.id = l.ancestor
+                 WHERE l.ancestor IS NOT NULL AND l.depth < ?2
+             )
+             SELECT id, ancestor, depth FROM lineage ORDER BY depth DESC LIMIT 1",
+        )
+        .map_err(db_err)?;
+    let row: Option<(i64, Option<i64>, i64)> = stmt
+        .query_row(
+            params![to_sql_i64(first_ancestor.get())?, MAX_ROOT_TRAVERSAL_DEPTH],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(db_err)?;
+
+    let root_id = match row {
+        None => first_ancestor,
+        Some((_node_id, Some(_ancestor), depth)) if depth >= MAX_ROOT_TRAVERSAL_DEPTH => {
+            return Err(corrupt_err(format!(
+                "conversation lineage exceeded max depth {MAX_ROOT_TRAVERSAL_DEPTH} from conversation {}",
+                start_id.get()
+            )));
+        }
+        Some((_node_id, Some(missing_ancestor), _depth)) => decode_conv_id(missing_ancestor)?,
+        Some((node_id, None, _depth)) => decode_conv_id(node_id)?,
+    };
+
     let resolved = (root_id != start_id).then_some(root_id);
+    cache.insert(
+        first_ancestor,
+        (root_id != first_ancestor).then_some(root_id),
+    );
     cache.insert(start_id, resolved);
     Ok(resolved)
 }
@@ -151,7 +162,10 @@ pub(crate) fn scan_conversations(
     }
     if let Some(owner_task) = query.owner_task_id {
         bind.push(SqlValue::Integer(to_sql_i64(owner_task.get())?));
-        clauses.push(format!("owner_task_id = ?{}", bind.len()));
+        clauses.push(format!(
+            "owner_task_id = ?{} AND owner_task_id IS NOT NULL",
+            bind.len()
+        ));
     }
     push_cursor_clause(&mut clauses, &mut bind, query.order, cursor)?;
     bind.push(SqlValue::Integer(limit_plus_one_sql(limit)));
@@ -438,104 +452,4 @@ pub(crate) fn earliest_sleeping_task_deadline(
         .optional()
         .map_err(db_err)?;
     raw.map(from_sql_u64).transpose()
-}
-
-fn row_to_submission(row: &Row<'_>) -> Result<SubmissionRecord, StorageError> {
-    let id = decode_sub_id(row.get(0).map_err(db_err)?)?;
-    let conversation_id = decode_conv_id(row.get(1).map_err(db_err)?)?;
-    let request_id: Option<String> = row.get(2).map_err(db_err)?;
-    let kind: String = row.get(3).map_err(db_err)?;
-    let status_json = row_str(row, 4)?;
-    let data_json = row_str(row, 5)?;
-
-    Ok(SubmissionRecord {
-        id,
-        conversation_id,
-        request_id,
-        kind,
-        status: decode_submission_status(status_json)?,
-        data: decode_json(data_json)?,
-    })
-}
-
-pub(crate) fn get_submission(
-    conn: &Connection,
-    id: SubmissionId,
-) -> Result<Option<SubmissionRecord>, StorageError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT id, conversation_id, request_id, kind, status, data_json
-             FROM submissions WHERE id = ?1",
-        )
-        .map_err(db_err)?;
-    let mut rows = stmt.query(params![to_sql_i64(id.get())?]).map_err(db_err)?;
-    match rows.next().map_err(db_err)? {
-        Some(row) => Ok(Some(row_to_submission(row)?)),
-        None => Ok(None),
-    }
-}
-
-pub(crate) fn get_submission_by_request_id(
-    conn: &Connection,
-    conversation_id: ConversationId,
-    request_id: &str,
-) -> Result<Option<SubmissionRecord>, StorageError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT id, conversation_id, request_id, kind, status, data_json
-             FROM submissions
-             WHERE conversation_id = ?1 AND request_id = ?2 AND request_id IS NOT NULL",
-        )
-        .map_err(db_err)?;
-    let mut rows = stmt
-        .query(params![to_sql_i64(conversation_id.get())?, request_id])
-        .map_err(db_err)?;
-    match rows.next().map_err(db_err)? {
-        Some(row) => Ok(Some(row_to_submission(row)?)),
-        None => Ok(None),
-    }
-}
-
-pub(crate) fn scan_submissions(
-    conn: &Connection,
-    query: &SubmissionQuery,
-    limit: usize,
-    cursor: Option<Cursor>,
-) -> Result<Page<SubmissionRecord>, StorageError> {
-    if limit == 0 {
-        return Ok(Page {
-            items: Vec::new(),
-            next: None,
-        });
-    }
-    let mut clauses = Vec::new();
-    let mut bind = Vec::new();
-    if let Some(cid) = query.conversation_id {
-        bind.push(SqlValue::Integer(to_sql_i64(cid.get())?));
-        clauses.push(format!("conversation_id = ?{}", bind.len()));
-    }
-    if let Some(status) = query.status {
-        bind.push(SqlValue::Text(status.as_str().to_owned()));
-        clauses.push(format!("status = ?{}", bind.len()));
-    }
-    push_cursor_clause(&mut clauses, &mut bind, query.order, cursor)?;
-    bind.push(SqlValue::Integer(limit_plus_one_sql(limit)));
-    let limit_idx = bind.len();
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
-    let sql = format!(
-        "SELECT id, conversation_id, request_id, kind, status, data_json
-         FROM submissions {where_sql} ORDER BY id {} LIMIT ?{limit_idx}",
-        order_sql(query.order)
-    );
-    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
-    let mut rows = stmt.query(params_from_iter(bind)).map_err(db_err)?;
-    let mut items = Vec::with_capacity(limit.min(256));
-    while let Some(row) = rows.next().map_err(db_err)? {
-        items.push(row_to_submission(row)?);
-    }
-    Ok(build_page(items, limit, |s| s.id.get()))
 }

@@ -78,3 +78,12 @@ cases:
   - id: HARNESS-L3-CONTEXT-CACHE-ADVERSARIAL-PBT
     layer: L3
     summary: 随机多回合交错 ToolResult/编辑/压缩/倒带下 ContextWindowCache::advance 与 derive_context 字节级差分等价
+  - id: HARNESS-L2-FULL-ATTENUATION-AND-OWNERSHIP
+    layer: L2
+    summary: 延迟工具解锁、自有分叉衰减继承、add_tools 自清除与跨会话批写逃逸拦截
+  - id: HARNESS-L4-GATE-HOT-RELOAD-AND-TRANSFORM-SCHEMA
+    layer: L4
+    summary: 门禁热重载阻塞策略执行、唤醒信号隔离与 Transform 阶段后置 Schema 重校验
+  - id: HARNESS-L3-CONVERSATION-VIEW-DEFERRED-STREAM
+    layer: L3
+    summary: ConversationViewWatch 在 Deferred 流式写入窗口内实时收到增量帧且无大比例丢帧

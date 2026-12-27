@@ -2,11 +2,14 @@ use pcode_durable_engine::{
     CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ROOT_CONVERSATION_ID,
     Session, SessionError, WriteTx,
 };
-use pcode_harness_domain::{DOC_AGENT, HarnessError, attenuate_agent_state};
+use pcode_harness_domain::{HarnessError, attenuate_agent_state_with_ceiling};
 use pcode_harness_public::{AgentPatch, AgentState};
 use std::sync::Arc;
 
-use crate::shared::doc_ops::{create_builtin_docs_for_new_conversation, read_candidate_doc_typed};
+use crate::shared::doc_ops::{
+    create_builtin_docs_for_new_conversation, prefetch_agent_ceiling_in_read_tx,
+    read_candidate_agent_ceiling_in_tx,
+};
 
 pub trait ConversationCreatedPort: Send + Sync {
     fn on_conversation_created_in_tx(
@@ -26,12 +29,13 @@ pub fn create_conversation_in_tx_with_hook(
 ) -> Result<ConversationId, SessionError> {
     let effective_agent = match &ownership {
         ConversationOwnership::Task(owner) => {
-            let ceiling: AgentState =
-                read_candidate_doc_typed(w, owner.conversation_id, DOC_AGENT)?;
-            let mut inherited = ceiling.clone();
+            let ceiling = read_candidate_agent_ceiling_in_tx(w, &[owner.conversation_id])?;
+            let mut inherited = ceiling.as_ref().map_or_default(|c| c.effective.clone());
             if let Some(patch) = agent_patch {
                 patch.apply_to(&mut inherited);
-                attenuate_agent_state(&ceiling, &mut inherited);
+                if let Some(ref c) = ceiling {
+                    inherited = attenuate_agent_state_with_ceiling(c, &inherited);
+                }
             }
             Some(inherited)
         }
@@ -81,6 +85,9 @@ pub async fn create_conversation_with_hook(
     let now_ms = session.clock().now_ms();
     let cid = session
         .commit(CommitOptions::default(), move |tx| {
+            if let ConversationOwnership::Task(ref owner) = ownership {
+                let _prefetched = prefetch_agent_ceiling_in_read_tx(&tx, &[owner.conversation_id])?;
+            }
             tx.write(move |w| {
                 create_conversation_in_tx_with_hook(
                     w,

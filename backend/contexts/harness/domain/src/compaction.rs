@@ -131,12 +131,8 @@ pub fn estimate_message_tokens(message: &ModelMessage) -> usize {
 }
 
 #[must_use]
-pub fn estimate_context_tokens(context: &DerivedContext) -> usize {
-    context
-        .messages
-        .iter()
-        .map(estimate_message_tokens)
-        .fold(0usize, usize::saturating_add)
+pub const fn estimate_context_tokens(context: &DerivedContext) -> usize {
+    context.estimated_tokens
 }
 
 #[must_use]

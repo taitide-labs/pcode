@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE INDEX IF NOT EXISTS idx_conversations_owner
     ON conversations (owner_conv_id, id)
     WHERE owner_conv_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_conversations_owner_task
+    ON conversations (owner_task_id, id)
+    WHERE owner_task_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS entries (
     id INTEGER PRIMARY KEY,
@@ -67,7 +70,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     ended_at INTEGER
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_tasks_conv_status ON tasks (conversation_id, status);
-CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks (owner_task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_conv_non_terminal
+    ON tasks (conversation_id, id)
+    WHERE status != 'terminal';
+CREATE INDEX IF NOT EXISTS idx_tasks_owner
+    ON tasks (owner_task_id)
+    WHERE owner_task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_non_terminal ON tasks (id) WHERE status != 'terminal';
 CREATE INDEX IF NOT EXISTS idx_tasks_kind_id ON tasks (kind, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_bg_abort ON tasks (background, abort_requested, id);
@@ -86,6 +94,11 @@ CREATE TABLE IF NOT EXISTS submissions (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_conv_req_unique
     ON submissions (conversation_id, request_id)
     WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_submissions_conv_id
+    ON submissions (conversation_id, id);
+CREATE INDEX IF NOT EXISTS idx_submissions_active_status
+    ON submissions (status, id)
+    WHERE status IN ('queued', 'placed');
 
 CREATE TABLE IF NOT EXISTS documents (
     id INTEGER PRIMARY KEY,
@@ -118,6 +131,8 @@ CREATE TABLE IF NOT EXISTS document_revisions (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX IF NOT EXISTS idx_doc_revs_seq ON document_revisions (doc_id, seq, rev_idx);
 CREATE INDEX IF NOT EXISTS idx_doc_revs_base ON document_revisions (doc_id, is_base, seq, rev_idx);
+CREATE INDEX IF NOT EXISTS idx_doc_revs_base_latest
+    ON document_revisions (doc_id, is_base, rev_idx DESC, seq);
 ";
 
 #[derive(Serialize)]

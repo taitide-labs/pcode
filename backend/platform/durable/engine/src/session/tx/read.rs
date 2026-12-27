@@ -34,13 +34,63 @@ impl<'tx> ReadTx<'tx> {
         &self,
         id: ConversationId,
     ) -> Result<Option<ConversationRecord>, SessionError> {
-        if !self.read_only_session {
-            return Ok(self.ws.conversations.get(&id).cloned());
+        if !self.read_only_session
+            && let Some(conv) = self.ws.conversations.get(&id)
+        {
+            return Ok(Some(conv.clone()));
         }
-        Ok(self.storage.get_conversation(id)?)
+        let loaded = self.storage.get_conversation(id)?;
+        if let Some(ref rec) = loaded {
+            self.cache
+                .borrow_mut()
+                .conversations
+                .insert(id, rec.clone());
+        }
+        Ok(loaded)
+    }
+
+    fn prefetch_conversation_chain(&self, start_id: ConversationId) -> Result<(), SessionError> {
+        let mut chain_cursor = Some(start_id);
+        let mut visited = BTreeSet::new();
+        while let Some(cid) = chain_cursor {
+            if !visited.insert(cid) {
+                break;
+            }
+            if let Some(conv) = self.conversation(cid)? {
+                chain_cursor = conv.parent.map(|p| p.conversation_id);
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn prefetch_cold_conversation_docs(&self, conv_id: ConversationId) -> Result<(), SessionError> {
+        let docs = self.storage.query_documents(&DocumentQuery {
+            scope: DocumentScopeKey::Conversation(conv_id),
+            at: DocumentPoint::Current,
+            kind: None,
+        })?;
+        let mut cache = self.cache.borrow_mut();
+        for doc in docs {
+            let hot = HotDoc::from_stored(doc, self.now_ms)?;
+            cache.docs_by_addr.insert(hot.address.clone(), Some(hot.id));
+            cache.docs_by_id.insert(hot.id, hot);
+        }
+        Ok(())
     }
 
     pub fn entry(&self, id: EntryId) -> Result<Option<EntryRecord>, SessionError> {
+        if !self.read_only_session
+            && let Some(rec) = self.ws.group_overlay.entries.get(&id)
+        {
+            let seq = self.ws.entry_meta.get(&id).map(|&(_, s)| s);
+            self.cache
+                .borrow_mut()
+                .entries
+                .insert(id, (rec.conversation_id, seq));
+            return Ok(Some(rec.clone()));
+        }
         let entry = self.storage.get_entry(id)?;
         if let Some(ref rec) = entry {
             let seq = self.storage.get_entry_seq(id)?;
@@ -48,6 +98,11 @@ impl<'tx> ReadTx<'tx> {
                 .borrow_mut()
                 .entries
                 .insert(id, (rec.conversation_id, seq));
+            if !self.read_only_session && !self.ws.conversations.contains_key(&rec.conversation_id)
+            {
+                self.prefetch_conversation_chain(rec.conversation_id)?;
+                self.prefetch_cold_conversation_docs(rec.conversation_id)?;
+            }
         }
         Ok(entry)
     }
@@ -58,7 +113,16 @@ impl<'tx> ReadTx<'tx> {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Result<Page<EntryRecord>, SessionError> {
-        Ok(self.storage.scan_entries(query, limit, cursor)?)
+        let storage_page = self.storage.scan_entries(query, limit, cursor)?;
+        if !self.read_only_session && !self.ws.group_overlay.entries.is_empty() {
+            return Ok(self.ws.group_overlay.merge_entries_page(
+                query,
+                limit,
+                cursor,
+                storage_page,
+            ));
+        }
+        Ok(storage_page)
     }
 
     pub fn latest_active_head(
@@ -70,14 +134,22 @@ impl<'tx> ReadTx<'tx> {
         {
             return Ok(*head);
         }
-        Ok(self.storage.latest_active_head(conversation_id)?)
+        let head = self.storage.latest_active_head(conversation_id)?;
+        self.cache
+            .borrow_mut()
+            .conv_heads
+            .insert(conversation_id, head);
+        Ok(head)
     }
 
     pub fn task(&self, id: TaskId) -> Result<Option<TaskRecord>, SessionError> {
-        if !self.read_only_session
-            && let Some(task) = self.ws.live_tasks.get(&id)
-        {
-            return Ok(Some(task.clone()));
+        if !self.read_only_session {
+            if let Some(task) = self.ws.group_overlay.tasks.get(&id) {
+                return Ok(Some(task.clone()));
+            }
+            if let Some(task) = self.ws.live_tasks.get(&id) {
+                return Ok(Some(task.clone()));
+            }
         }
         let loaded = self.storage.get_task(id)?;
         if let Some(ref rec) = loaded {
@@ -87,10 +159,13 @@ impl<'tx> ReadTx<'tx> {
     }
 
     pub fn submission(&self, id: SubmissionId) -> Result<Option<SubmissionRecord>, SessionError> {
-        if !self.read_only_session
-            && let Some(sub) = self.ws.active_submissions.get(&id)
-        {
-            return Ok(Some(sub.clone()));
+        if !self.read_only_session {
+            if let Some(sub) = self.ws.group_overlay.submissions.get(&id) {
+                return Ok(Some(sub.clone()));
+            }
+            if let Some(sub) = self.ws.active_submissions.get(&id) {
+                return Ok(Some(sub.clone()));
+            }
         }
         let loaded = self.storage.get_submission(id)?;
         if let Some(ref rec) = loaded {
@@ -105,6 +180,13 @@ impl<'tx> ReadTx<'tx> {
         request_id: &str,
     ) -> Result<Option<SubmissionRecord>, SessionError> {
         if !self.read_only_session {
+            if let Some(sub) = self
+                .ws
+                .group_overlay
+                .submission_by_request_id(conversation_id, request_id)
+            {
+                return Ok(Some(sub.clone()));
+            }
             for sub in self.ws.active_submissions.values() {
                 if sub.conversation_id == conversation_id
                     && sub.request_id.as_deref() == Some(request_id)
@@ -125,6 +207,45 @@ impl<'tx> ReadTx<'tx> {
         Ok(loaded)
     }
 
+    pub fn find_doc_id(
+        &self,
+        address: &DocumentAddress,
+    ) -> Result<Option<DocumentId>, SessionError> {
+        if !self.read_only_session {
+            if let Some(doc_id) = self.ws.deferred_by_addr.get(address) {
+                return Ok(Some(*doc_id));
+            }
+            if let Some(mapped) = self.ws.addr_index.get(address) {
+                return match mapped {
+                    Some(doc_id) => Ok(self
+                        .ws
+                        .hot_docs
+                        .get(doc_id)
+                        .filter(|hot| !hot.retired)
+                        .map(|hot| hot.id)),
+                    None => Ok(None),
+                };
+            }
+        }
+        let stored = self
+            .storage
+            .find_document_by_address(address, DocumentPoint::Current)?;
+        if let Some(doc) = stored {
+            let id = doc.record.id;
+            let hot = HotDoc::from_stored(doc, self.now_ms)?;
+            let mut cache = self.cache.borrow_mut();
+            cache.docs_by_addr.insert(address.clone(), Some(hot.id));
+            cache.docs_by_id.insert(hot.id, hot);
+            Ok(Some(id))
+        } else {
+            self.cache
+                .borrow_mut()
+                .docs_by_addr
+                .insert(address.clone(), None);
+            Ok(None)
+        }
+    }
+
     pub fn find_doc(
         &self,
         address: &DocumentAddress,
@@ -139,10 +260,9 @@ impl<'tx> ReadTx<'tx> {
                 && let Some(hot) = self.ws.hot_docs.get(doc_id)
             {
                 self.cache.borrow_mut().touched_deferred_ids.insert(*doc_id);
-                let mut stored = hot.to_stored();
-                stored.version = deferred.version;
-                stored.value.clone_from(&deferred.current_value);
-                return Ok(Some(stored));
+                return Ok(Some(
+                    hot.to_stored_with_value(deferred.version, &deferred.current_value),
+                ));
             }
             if let Some(mapped) = self.ws.addr_index.get(address) {
                 match mapped {
@@ -182,10 +302,9 @@ impl<'tx> ReadTx<'tx> {
             if let Some(deferred) = self.ws.deferred.get(&id)
                 && let Some(hot) = self.ws.hot_docs.get(&id)
             {
-                let mut stored = hot.to_stored();
-                stored.version = deferred.version;
-                stored.value.clone_from(&deferred.current_value);
-                return Ok(Some(stored));
+                return Ok(Some(
+                    hot.to_stored_with_value(deferred.version, &deferred.current_value),
+                ));
             }
             if let Some(hot) = self.ws.hot_docs.get(&id) {
                 return Ok((!hot.retired).then(|| hot.to_stored()));
@@ -207,12 +326,23 @@ impl<'tx> ReadTx<'tx> {
         parent_id: ConversationId,
         at_entry_id: EntryId,
     ) -> Result<(), SessionError> {
-        if let Some(entry) = self.storage.get_entry(at_entry_id)? {
+        self.prefetch_conversation_chain(parent_id)?;
+        let entry_opt = if !self.read_only_session
+            && let Some(rec) = self.ws.group_overlay.entries.get(&at_entry_id)
+        {
+            let seq = self.ws.entry_meta.get(&at_entry_id).map(|&(_, s)| s);
+            Some((rec.conversation_id, seq))
+        } else if let Some(entry) = self.storage.get_entry(at_entry_id)? {
             let seq = self.storage.get_entry_seq(at_entry_id)?;
+            Some((entry.conversation_id, seq))
+        } else {
+            None
+        };
+        if let Some((entry_conv_id, seq)) = entry_opt {
             self.cache
                 .borrow_mut()
                 .entries
-                .insert(at_entry_id, (entry.conversation_id, seq));
+                .insert(at_entry_id, (entry_conv_id, seq));
             let current_docs = self.storage.query_documents(&DocumentQuery {
                 scope: DocumentScopeKey::Conversation(parent_id),
                 at: DocumentPoint::Current,
@@ -239,6 +369,7 @@ impl<'tx> ReadTx<'tx> {
 
     pub(crate) fn into_write_tx(self) -> WriteTx<'tx> {
         let ws = self.ws;
+        let storage = self.storage;
         let now_ms = self.now_ms;
         let counters = ws.counters;
         let prefetched = self.take_cache();
@@ -247,6 +378,7 @@ impl<'tx> ReadTx<'tx> {
 
         WriteTx {
             ws,
+            storage,
             prefetched,
             now_ms,
             counters,
@@ -284,6 +416,8 @@ impl<'tx> ReadTx<'tx> {
             touched_deferred_ids: prefetched.touched_deferred_ids,
             touched_deferred_addrs: prefetched.touched_deferred_addrs,
             next_counters: counters,
+            prefetched_conversations: prefetched.conversations,
+            prefetched_conv_heads: prefetched.conv_heads,
             prefetched_docs: prefetched.docs_by_id,
             prefetched_entries: prefetched.entries,
             extra_failed_terminal_wait_targets: BTreeSet::new(),

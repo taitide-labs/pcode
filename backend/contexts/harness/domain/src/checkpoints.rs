@@ -145,6 +145,12 @@ pub enum ToolCheckpoint {
             skip_serializing_if = "Option::is_none"
         )]
         resume_hook_phase: Option<HookPhase>,
+        #[serde(
+            default,
+            rename = "resumeRegistryGen",
+            skip_serializing_if = "Option::is_none"
+        )]
+        resume_registry_gen: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arguments: Option<JsonObject>,
     },
@@ -184,6 +190,7 @@ impl ToolCheckpoint {
             resume_hook_idx: 0,
             resume_hook_extension: None,
             resume_hook_phase: None,
+            resume_registry_gen: None,
             arguments: None,
         }
     }

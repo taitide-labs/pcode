@@ -115,10 +115,9 @@ pub(super) async fn abort_task(
                 return Ok(tx.read_only((AbortTaskResult::AlreadyTerminal, None)));
             }
             tx.write(move |w| {
-                let graph = ActiveTaskGraph::from_records(
-                    w.collect_candidate_tasks()?,
-                    w.collect_candidate_conversations()?,
-                );
+                let tasks = w.collect_candidate_tasks()?;
+                let convs = w.collect_active_conversations_for_tasks(&tasks, None);
+                let graph = ActiveTaskGraph::from_records(tasks, convs);
                 let has_children = graph.has_live_ordinary_owned_work(task_id);
                 let mut target = record;
                 let upgrading_from_restart =
@@ -212,7 +211,7 @@ pub(super) async fn abort_conversation(
             };
             tx.write(move |w| {
                 let tasks = w.collect_candidate_tasks()?;
-                let convs = w.collect_candidate_conversations()?;
+                let convs = w.collect_active_conversations_for_tasks(&tasks, Some(conversation_id));
                 let target_ids = ordinary_conversation_live_tasks(
                     conversation_id,
                     include_background,

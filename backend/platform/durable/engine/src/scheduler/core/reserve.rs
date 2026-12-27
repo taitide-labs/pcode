@@ -77,10 +77,9 @@ fn reserve_abort_candidate(
     {
         return Ok(ReserveResult::Skipped);
     }
-    let graph = ActiveTaskGraph::from_records(
-        w.collect_candidate_tasks()?,
-        w.collect_candidate_conversations()?,
-    );
+    let tasks = w.collect_candidate_tasks()?;
+    let convs = w.collect_active_conversations_for_tasks(&tasks, Some(rec.conversation_id));
+    let graph = ActiveTaskGraph::from_records(tasks, convs);
     if graph.has_live_ordinary_owned_work(task_id) {
         return Ok(ReserveResult::Skipped);
     }

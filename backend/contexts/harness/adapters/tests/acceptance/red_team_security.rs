@@ -5,8 +5,11 @@
 )]
 
 mod attenuation;
+mod deep_security;
+mod gate_hardening;
 mod hook_pipeline;
 mod hot_reload_cancel;
+mod kernel_hardening;
 
 use crate::spec_matrix::StrictReporter;
 use crate::support::open_in_memory_sqlite;
@@ -27,9 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub(super) fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case ID must be non-empty");
-}
+pub(super) use crate::support::bind_matrix_case;
 
 pub(super) fn open_harness_with_reporter(
     reporter: &StrictReporter,

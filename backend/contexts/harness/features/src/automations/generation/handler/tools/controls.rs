@@ -7,16 +7,21 @@ use pcode_extension::ToolControl;
 use pcode_harness_domain::{
     BoundaryKind, DOC_AGENT, DOC_LIVE, ENTRY_RESET, GenerationCheckpoint, InboxState, LiveState,
     ModelMessage, RunStage, RunState, TASK_TOOL, ToolCallBlock, ToolCheckpoint, ToolTaskInput,
-    ToolTaskResult, agent_doc_spec, live_doc_spec,
+    ToolTaskResult, agent_doc_spec, allows_tool_name, attenuate_agent_state_with_ceiling,
+    live_doc_spec,
 };
 use pcode_harness_public::{AgentState, HarnessSettings, RunFailureReason};
+use std::collections::BTreeSet;
 
 use crate::commands::{BoundaryParams, apply_boundary_in_tx};
 use crate::shared::cleanup::{
     ConcludeRunMode, ConcludeRunParams, ConcludedRun, conclude_active_run_in_tx,
     settle_run_inputs_in_tx, start_successor_if_needed,
 };
-use crate::shared::doc_ops::{read_candidate_doc_typed, spawn_generation_task, write_doc_diff};
+use crate::shared::doc_ops::{
+    parent_and_owner_ids, read_candidate_agent_ceiling_in_tx, read_candidate_doc_typed,
+    spawn_generation_task, write_doc_diff,
+};
 use crate::shared::model_types::ResolvedAgent;
 
 use super::super::settle::completed_answer;
@@ -74,19 +79,53 @@ pub(super) fn apply_round_controls_in_tx(
     cid: ConversationId,
     tid: TaskId,
     add_tools: Vec<String>,
+    deferred_names: &BTreeSet<String>,
     handoff_text: Option<String>,
     active_start: &mut Option<EntryId>,
 ) -> Result<AgentState, SessionError> {
     let mut agent: AgentState = read_candidate_doc_typed(w, cid, DOC_AGENT)?;
     if !add_tools.is_empty() {
+        let starts = w
+            .collect_candidate_conversations()?
+            .into_iter()
+            .find(|c| c.id == cid)
+            .map_or_default(|c| parent_and_owner_ids(&c));
+        let ceiling = read_candidate_agent_ceiling_in_tx(w, &starts)?;
+        let mut changed = false;
         for name in add_tools {
+            if !deferred_names.contains(&name) {
+                continue;
+            }
+            if !allows_tool_name(agent.tools.as_ref(), &name) {
+                continue;
+            }
+            if let Some(ref c) = ceiling
+                && !c.unlocks_deferred(&name)
+            {
+                continue;
+            }
             if !agent.added_tools.contains(&name) {
                 agent.added_tools.push(name.clone());
+                changed = true;
             }
-            add_to_selection_filter(&mut agent.tools, &name);
-            add_to_selection_filter(&mut agent.model_tools, &name);
+            if matches!(
+                agent.model_tools.as_ref(),
+                Some(SelectionFilter::Patch { .. })
+            ) {
+                add_to_selection_filter(&mut agent.model_tools, &name);
+                changed = true;
+            }
         }
-        write_doc_diff(w, cid, &agent_doc_spec(), &agent)?;
+        if let Some(ref c) = ceiling {
+            let clamped = attenuate_agent_state_with_ceiling(c, &agent);
+            if clamped != agent {
+                agent = clamped;
+                changed = true;
+            }
+        }
+        if changed {
+            write_doc_diff(w, cid, &agent_doc_spec(), &agent)?;
+        }
     }
     if let Some(handoff) = handoff_text {
         let reset_eid = w.append_entry(

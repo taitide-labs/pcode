@@ -13,7 +13,10 @@ mod primitives;
 mod prompt;
 mod typed_delta;
 
-pub use attenuation::{attenuate_agent_state, attenuate_selection_filter};
+pub use attenuation::{
+    AgentCeiling, allows_tool_name, attenuate_agent_state, attenuate_agent_state_with_ceiling,
+    attenuate_selection_filter, ceiling_unlocks_deferred,
+};
 pub use checkpoints::{
     CompactionCheckpoint, CompactionTaskInput, GenerationCheckpoint, GenerationTaskResult,
     PrepareTrigger, ToolCheckpoint, ToolTaskInput, ToolTaskResult,

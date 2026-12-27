@@ -1,6 +1,6 @@
 use pcode_backend_core::Clock;
 use pcode_durable_core::{SessionError, Storage};
-use pcode_durable_sqlite::SqliteStorage;
+use pcode_durable_sqlite::{SqliteOptions, SqliteStorage, SqliteSynchronous};
 use pcode_harness_adapters::{Harness, HarnessHostOptions, IntoModelRouter};
 use pcode_harness_domain::HarnessError;
 use pcode_harness_public::HarnessSettings;
@@ -35,8 +35,16 @@ impl BackendRuntime {
         settings: HarnessSettings,
         host: HarnessHostOptions,
     ) -> Result<Self, HarnessError> {
-        let storage: Arc<dyn Storage> =
-            Arc::new(SqliteStorage::open_file(db_path).map_err(SessionError::from)?);
+        let storage: Arc<dyn Storage> = Arc::new(
+            SqliteStorage::open_file_with_options(
+                db_path,
+                SqliteOptions {
+                    synchronous: SqliteSynchronous::Normal,
+                    managed_checkpoint: true,
+                },
+            )
+            .map_err(SessionError::from)?,
+        );
         let harness = Harness::open_with_options(storage, clock, models, settings, host)?;
         Ok(Self { harness })
     }

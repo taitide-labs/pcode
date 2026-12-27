@@ -187,56 +187,31 @@ fn encode_task_row(value: &TaskRecord) -> Result<EncodedTaskRow, WriteFailure> {
 
 pub(super) fn apply_task(conn: &Connection, value: &TaskRecord) -> Result<(), WriteFailure> {
     let row = encode_task_row(value)?;
-    let updated = {
-        let mut update_stmt = conn
-            .prepare_cached(
-                "UPDATE tasks SET
-                    status = ?2,
-                    state_data_json = ?3,
-                    sleep_until = ?4,
-                    join_policy = ?5,
-                    abandon_on_restart = ?6,
-                    owner_task_id = ?7,
-                    background = ?8,
-                    abort_requested = ?9,
-                    restarts = ?10,
-                    started_at = ?11,
-                    ended_at = ?12
-                 WHERE id = ?1",
-            )
-            .map_err(db_err)?;
-        update_stmt
-            .execute(params![
-                row.id_sql,
-                row.status_text,
-                row.state_data_json,
-                row.sleep_until,
-                row.join_policy,
-                i64::from(value.abandon_on_restart),
-                row.owner_task,
-                i64::from(value.background),
-                i64::from(value.abort_requested),
-                i64::from(value.restarts),
-                row.started_at,
-                row.ended_at,
-            ])
-            .map_err(db_err)?
-    };
-    if updated > 0 {
-        return Ok(());
-    }
-
     let input_json = encode_json(&value.input)?;
-    let mut insert_stmt = conn
+    let mut upsert_stmt = conn
         .prepare_cached(
             "INSERT INTO tasks (
                 id, conversation_id, kind, version, input_json,
                 status, state_data_json, sleep_until, join_policy, abandon_on_restart,
                 owner_task_id, background, abort_requested, restarts, started_at, ended_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(id) DO UPDATE SET
+                version = excluded.version,
+                input_json = excluded.input_json,
+                status = excluded.status,
+                state_data_json = excluded.state_data_json,
+                sleep_until = excluded.sleep_until,
+                join_policy = excluded.join_policy,
+                abandon_on_restart = excluded.abandon_on_restart,
+                owner_task_id = excluded.owner_task_id,
+                background = excluded.background,
+                abort_requested = excluded.abort_requested,
+                restarts = excluded.restarts,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at",
         )
         .map_err(db_err)?;
-    insert_stmt
+    upsert_stmt
         .execute(params![
             row.id_sql,
             to_sql_i64(value.conversation_id.get())?,

@@ -79,7 +79,11 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let offered_tools: Vec<String> = resolved.tools.keys().cloned().collect();
         let deferred_handle = self.parse_deferred_handle(&model, &handle);
         let options = ModelCallOptions {
@@ -279,6 +283,19 @@ impl GenerationTaskHandler {
         }
     }
 
+    async fn resolve_agent_with_ceiling(
+        &self,
+        cid: ConversationId,
+    ) -> Result<(AgentState, ResolvedAgent), SessionError> {
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
+        Ok((agent, resolved))
+    }
+
     pub(super) async fn run_request(
         &self,
         task: &TaskRecord,
@@ -290,10 +307,9 @@ impl GenerationTaskHandler {
     ) -> Result<(), SessionError> {
         let cid = task.conversation_id;
         let tid = task.id;
-        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let (agent, resolved) = self.resolve_agent_with_ceiling(cid).await?;
         let provider_state: ProviderState =
             read_doc_typed(&self.session, cid, DOC_PROVIDER).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
         let derived = self.context_cache.derived_at_shared(cid, cutoff).await?;
 
         if !context_has_pending_prompt(&derived.messages) {

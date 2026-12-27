@@ -86,6 +86,26 @@ struct ParkCallParams {
     arguments: Option<JsonObject>,
 }
 
+pub(super) struct ToolPinGuard<'a> {
+    handler: &'a ToolTaskHandler,
+    task_id: TaskId,
+    retained: bool,
+}
+
+impl ToolPinGuard<'_> {
+    pub(super) const fn retain(&mut self) {
+        self.retained = true;
+    }
+}
+
+impl Drop for ToolPinGuard<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            self.handler.unpin_tool(self.task_id);
+        }
+    }
+}
+
 impl ToolTaskHandler {
     #[must_use]
     pub fn new(
@@ -103,9 +123,26 @@ impl ToolTaskHandler {
         }
     }
 
-    pub(super) fn pin_tool(&self, task_id: TaskId, tool: Arc<ResolvedTool>) {
+    pub(super) fn pin_tool_guard(
+        &self,
+        task_id: TaskId,
+        tool: Arc<ResolvedTool>,
+    ) -> ToolPinGuard<'_> {
         if let Ok(mut map) = self.in_flight.lock() {
             map.insert(task_id, tool);
+        }
+        ToolPinGuard {
+            handler: self,
+            task_id,
+            retained: false,
+        }
+    }
+
+    pub(super) fn unpin_tool_guard(&self, task_id: TaskId) -> ToolPinGuard<'_> {
+        ToolPinGuard {
+            handler: self,
+            task_id,
+            retained: false,
         }
     }
 
@@ -144,7 +181,14 @@ impl ToolTaskHandler {
         };
         let agent: AgentState =
             read_doc_typed(&self.session, task.conversation_id, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling = crate::shared::doc_ops::resolve_agent_ceiling_session(
+            &self.session,
+            task.conversation_id,
+        )
+        .await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let msg = format!(
             "Tool `{tool_name}` was interrupted {} times (restart_limit); not run again",
             task.restarts
@@ -168,6 +212,18 @@ impl ToolTaskHandler {
         commit_tool_result(self, task, &input, &resolved, None, payload, runtime).await
     }
 
+    async fn resolve_agent_with_ceiling(
+        &self,
+        cid: ConversationId,
+    ) -> Result<ResolvedAgent, SessionError> {
+        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        Ok(self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref()))
+    }
+
     async fn run_call_phase(
         &self,
         task: &TaskRecord,
@@ -180,8 +236,7 @@ impl ToolTaskHandler {
         let tid = task.id;
         let input = ParsedToolInput::parse(&task.input)?;
         let extracted = extract_call(&self.session, &input).await?;
-        let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let resolved = self.resolve_agent_with_ceiling(cid).await?;
 
         if let Some(arg_err) = extracted.arguments_error {
             let msg = format!("invalid_arguments: {arg_err}");
@@ -294,6 +349,7 @@ impl ToolTaskHandler {
         match evaluate_before_tool_gates(
             self,
             ctx.resolved,
+            ctx.tool,
             ctx.hook_call,
             ctx.wake,
             &ctx.resume,
@@ -452,6 +508,7 @@ impl ToolTaskHandler {
             resume_hook_idx: params.resume.idx,
             resume_hook_extension: params.resume.extension,
             resume_hook_phase: params.resume.phase,
+            resume_registry_gen: params.resume.registry_gen,
             arguments: params.arguments,
         }
         .to_json()?;
@@ -489,7 +546,11 @@ impl ToolTaskHandler {
         let tid = task.id;
         let input = ParsedToolInput::parse(&task.input)?;
         let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT).await?;
-        let resolved = self.extensions.resolve_agent(&agent);
+        let ceiling =
+            crate::shared::doc_ops::resolve_agent_ceiling_session(&self.session, cid).await?;
+        let resolved = self
+            .extensions
+            .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
         let intent_safe = resolve_tool_handler(&resolved, &input, &tool_name)
             .is_some_and(|t| t.descriptor().replay_policy == ReplayPolicy::Safe);
         let cp = ToolCheckpoint::Execute {
@@ -540,6 +601,7 @@ impl TaskHandler for ToolTaskHandler {
                     resume_hook_idx,
                     resume_hook_extension,
                     resume_hook_phase,
+                    resume_registry_gen,
                     arguments,
                 } => {
                     self.run_call_phase(
@@ -549,6 +611,7 @@ impl TaskHandler for ToolTaskHandler {
                             idx: resume_hook_idx,
                             extension: resume_hook_extension,
                             phase: resume_hook_phase,
+                            registry_gen: resume_registry_gen,
                         },
                         arguments,
                         runtime,
@@ -605,9 +668,10 @@ impl TaskHandler for ToolTaskHandler {
                     JsonObject::new(),
                 ),
             };
-            let agent: AgentState =
-                read_doc_typed(&self.session, task.conversation_id, DOC_AGENT).await?;
-            let resolved = self.extensions.resolve_agent(&agent);
+            let _unpin = self.unpin_tool_guard(task.id);
+            let resolved = self
+                .resolve_agent_with_ceiling(task.conversation_id)
+                .await?;
             let resolved_tool = self
                 .pinned_tool(task.id)
                 .or_else(|| resolve_tool_handler(&resolved, &input, &tool_name));

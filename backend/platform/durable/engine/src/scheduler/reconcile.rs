@@ -144,10 +144,9 @@ pub(super) fn write_scheduler_outcome(
     on_cleanup: Option<&TerminalCleanupFn>,
 ) -> Result<TaskRecord, SessionError> {
     let task_id = record.id;
-    let mut graph = ActiveTaskGraph::from_records(
-        w.collect_candidate_tasks()?,
-        w.collect_candidate_conversations()?,
-    );
+    let tasks = w.collect_candidate_tasks()?;
+    let convs = w.collect_active_conversations_for_tasks(&tasks, Some(record.conversation_id));
+    let mut graph = ActiveTaskGraph::from_records(tasks, convs);
     if graph.get_task(task_id).is_none() {
         graph.upsert_task(record);
     }
@@ -278,10 +277,9 @@ pub(super) async fn reconcile_graph(
     session
         .commit(CommitOptions::default(), move |tx| {
             tx.write(move |w| {
-                let mut graph = ActiveTaskGraph::from_records(
-                    w.collect_candidate_tasks()?,
-                    w.collect_candidate_conversations()?,
-                );
+                let tasks = w.collect_candidate_tasks()?;
+                let convs = w.collect_active_conversations_for_tasks(&tasks, None);
+                let mut graph = ActiveTaskGraph::from_records(tasks, convs);
                 for &tid in w.failed_terminal_wait_targets() {
                     graph.mark_terminal_non_completed(tid);
                 }

@@ -440,7 +440,13 @@ impl HookContext for ScopedTaskContext<'_> {
             let agent: AgentState = read_doc_typed(&self.session, cid, DOC_AGENT)
                 .await
                 .map_err(|err| ExtensionError::execution(err.to_string()))?;
-            let resolved = self.extensions.resolve_agent(&agent);
+            let ceiling =
+                pcode_harness_features::doc_ops::resolve_agent_ceiling_session(&self.session, cid)
+                    .await
+                    .map_err(|err| ExtensionError::execution(err.to_string()))?;
+            let resolved = self
+                .extensions
+                .resolve_agent_with_ceiling(&agent, ceiling.as_ref());
             let effective_model = agent
                 .model
                 .clone()

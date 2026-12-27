@@ -1,18 +1,23 @@
+mod docs;
+mod overlay;
 mod registries;
 
-use pcode_delta::{JsonObject, Op, PendingOps};
-use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
+use pcode_delta::{JsonObject, Op};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
-    ActiveTaskGraph, CheckpointFn, ConversationId, ConversationQuery, ConversationRecord,
-    DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentScope, DocumentScopeKey,
-    EntryId, Seq, SessionError, Storage, StorageCounters, StorageWrite, StoredDocument,
-    SubmissionId, SubmissionQuery, SubmissionRecord, SubmissionStatus, TaskEnvelopeState, TaskId,
-    TaskQuery, TaskRecord, TaskStatus, WatchFrame,
+    CheckpointFn, ConversationId, ConversationRecord, DocumentAddress, DocumentId, DocumentPoint,
+    DocumentQuery, DocumentScope, DocumentScopeKey, EntryId, ROOT_CONVERSATION_ID, Seq,
+    SessionError, Storage, StorageCounters, StorageWrite, SubmissionId, SubmissionQuery,
+    SubmissionRecord, SubmissionStatus, TaskEnvelopeState, TaskId, TaskQuery, TaskRecord,
+    TaskStatus, WatchFrame,
 };
 
+pub(super) use self::docs::{DeferredDoc, HotDoc, PublishedDoc, PublishedSnapshot};
+pub(super) use self::overlay::{
+    GroupOverlay, MAX_CACHED_IDLE_CONVS, MAX_ENTRY_META_ENTRIES, collect_reachable_conversation_ids,
+};
 pub use self::registries::CloseListenerFn;
 pub(super) use self::registries::{SessionInner, SessionShared};
 
@@ -21,184 +26,6 @@ pub(super) const MAX_OUTSTANDING: usize = 256;
 pub(super) const LIFECYCLE_OPEN: u8 = 0;
 pub(super) const LIFECYCLE_CLOSED: u8 = 1;
 pub(super) const LIFECYCLE_POISONED: u8 = 2;
-
-#[derive(Debug, Clone)]
-pub(super) struct HotDoc {
-    pub(super) id: DocumentId,
-    pub(super) address: DocumentAddress,
-    pub(super) scope: DocumentScope,
-    pub(super) version: u32,
-    pub(super) value: Arc<JsonObject>,
-    pub(super) deltas_since_base: usize,
-    pub(super) next_rev_idx: Option<u32>,
-    pub(super) created_at: Option<Seq>,
-    pub(super) retired_at: Option<Seq>,
-    pub(super) retired: bool,
-    pub(super) last_accessed_ms: u64,
-    pub(super) rewind_history: Vec<(Seq, u32, Arc<JsonObject>)>,
-    pub(super) rewind_history_complete: bool,
-}
-
-impl HotDoc {
-    pub(super) fn from_stored(stored: StoredDocument, now_ms: u64) -> Result<Self, SessionError> {
-        let value_arc = Arc::new(stored.value);
-        let address = stored.record.address()?;
-        Ok(Self {
-            id: stored.record.id,
-            address,
-            scope: stored.record.scope,
-            version: stored.version,
-            value: value_arc,
-            deltas_since_base: stored.deltas_since_base,
-            next_rev_idx: None,
-            created_at: Some(stored.record.created_at),
-            retired_at: stored.record.retired_at,
-            retired: stored.record.retired_at.is_some(),
-            last_accessed_ms: now_ms,
-            rewind_history: Vec::new(),
-            rewind_history_complete: false,
-        })
-    }
-
-    pub(super) fn to_stored(&self) -> StoredDocument {
-        let fallback_seq = Seq::from(std::num::NonZeroU64::MIN);
-        StoredDocument {
-            record: crate::DocumentRecord {
-                id: self.id,
-                kind: self.address.kind().to_owned(),
-                key: self.address.key().map(str::to_owned),
-                scope: self.scope.clone(),
-                created_at: self.created_at.unwrap_or(fallback_seq),
-                retired_at: self.retired_at,
-            },
-            version: self.version,
-            value: (*self.value).clone(),
-            deltas_since_base: self.deltas_since_base,
-        }
-    }
-
-    pub(super) fn snapshot_at(&self, at: DocumentPoint) -> Option<(u32, Arc<JsonObject>)> {
-        match at {
-            DocumentPoint::Current => {
-                (!self.retired).then(|| (self.version, Arc::clone(&self.value)))
-            }
-            DocumentPoint::At(seq) => {
-                if self.created_at.is_some_and(|c| seq < c) {
-                    return None;
-                }
-                if self.retired_at.is_some_and(|r| seq >= r) {
-                    return None;
-                }
-                if !self.rewind_history_complete {
-                    return None;
-                }
-                self.rewind_history
-                    .iter()
-                    .rev()
-                    .find(|(s, _, _)| *s <= seq)
-                    .map(|(_, ver, val)| (*ver, Arc::clone(val)))
-            }
-        }
-    }
-}
-
-pub(super) struct DeferredDoc {
-    pub(super) address: DocumentAddress,
-    pub(super) version: u32,
-    pub(super) disk_deltas_since_base: usize,
-    pub(super) current_value: Arc<JsonObject>,
-    pub(super) pending_ops: PendingOps,
-    pub(super) checkpoint_when: CheckpointFn,
-    pub(super) deadline_ms: u64,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct PublishedDoc {
-    pub(super) id: DocumentId,
-    pub(super) value: Arc<JsonObject>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct PublishedSnapshot {
-    pub(super) last_seq: u64,
-    pub(super) conversations: RedBlackTreeMapSync<ConversationId, ConversationRecord>,
-    pub(super) active_tasks: RedBlackTreeMapSync<TaskId, TaskRecord>,
-    pub(super) failed_terminal_wait_targets: RedBlackTreeSetSync<TaskId>,
-    pub(super) hot_docs_by_addr: RedBlackTreeMapSync<DocumentAddress, PublishedDoc>,
-    pub(super) deferred_overlay: RedBlackTreeMapSync<DocumentAddress, Arc<JsonObject>>,
-    pub(super) conv_latest_head: RedBlackTreeMapSync<ConversationId, Option<EntryId>>,
-}
-
-impl Default for PublishedSnapshot {
-    fn default() -> Self {
-        Self {
-            last_seq: 0,
-            conversations: RedBlackTreeMapSync::new_sync(),
-            active_tasks: RedBlackTreeMapSync::new_sync(),
-            failed_terminal_wait_targets: RedBlackTreeSetSync::new_sync(),
-            hot_docs_by_addr: RedBlackTreeMapSync::new_sync(),
-            deferred_overlay: RedBlackTreeMapSync::new_sync(),
-            conv_latest_head: RedBlackTreeMapSync::new_sync(),
-        }
-    }
-}
-
-impl PublishedSnapshot {
-    pub(super) fn from_working_set(ws: &WorkingSet) -> Self {
-        let mut conversations = RedBlackTreeMapSync::new_sync();
-        for (&cid, conv) in &ws.conversations {
-            conversations.insert_mut(cid, conv.clone());
-        }
-        let mut active_tasks = RedBlackTreeMapSync::new_sync();
-        for (&tid, task) in &ws.live_tasks {
-            active_tasks.insert_mut(tid, task.clone());
-        }
-        let mut failed_terminal_wait_targets = RedBlackTreeSetSync::new_sync();
-        for &tid in &ws.failed_terminal_wait_targets {
-            failed_terminal_wait_targets.insert_mut(tid);
-        }
-        let mut hot_docs_by_addr = RedBlackTreeMapSync::new_sync();
-        for doc in ws.hot_docs.values() {
-            if !doc.retired {
-                hot_docs_by_addr.insert_mut(
-                    doc.address.clone(),
-                    PublishedDoc {
-                        id: doc.id,
-                        value: Arc::clone(&doc.value),
-                    },
-                );
-            }
-        }
-        let mut deferred_overlay = RedBlackTreeMapSync::new_sync();
-        for def in ws.deferred.values() {
-            deferred_overlay.insert_mut(def.address.clone(), Arc::clone(&def.current_value));
-        }
-        let mut conv_latest_head = RedBlackTreeMapSync::new_sync();
-        for (&cid, &head) in &ws.conv_latest_head {
-            conv_latest_head.insert_mut(cid, head);
-        }
-        Self {
-            last_seq: ws.counters.last_seq,
-            conversations,
-            active_tasks,
-            failed_terminal_wait_targets,
-            hot_docs_by_addr,
-            deferred_overlay,
-            conv_latest_head,
-        }
-    }
-
-    pub(super) fn to_active_graph(&self) -> ActiveTaskGraph {
-        let mut graph = ActiveTaskGraph::from_records(
-            self.active_tasks.values().cloned().collect(),
-            self.conversations.values().cloned().collect(),
-        );
-        for &tid in &self.failed_terminal_wait_targets {
-            graph.mark_terminal_non_completed(tid);
-        }
-        graph
-    }
-}
 
 pub(super) struct DocWatchUpdate {
     pub(super) address: DocumentAddress,
@@ -239,6 +66,7 @@ pub(super) struct WorkingSet {
     pub(super) addr_index: BTreeMap<DocumentAddress, Option<DocumentId>>,
     pub(super) deferred: BTreeMap<DocumentId, DeferredDoc>,
     pub(super) deferred_by_addr: BTreeMap<DocumentAddress, DocumentId>,
+    pub(super) group_overlay: GroupOverlay,
 }
 
 struct WarmedDocs {
@@ -246,6 +74,11 @@ struct WarmedDocs {
     addr_index: BTreeMap<DocumentAddress, Option<DocumentId>>,
     live_task_docs: BTreeMap<TaskId, BTreeSet<DocumentId>>,
 }
+
+type WarmedConversations = (
+    BTreeMap<ConversationId, ConversationRecord>,
+    BTreeMap<ConversationId, Option<EntryId>>,
+);
 
 impl WorkingSet {
     fn warm_failed_wait_targets(
@@ -321,28 +154,45 @@ impl WorkingSet {
         })
     }
 
+    fn warm_active_conversations(
+        storage: &dyn Storage,
+        live_tasks: &BTreeMap<TaskId, TaskRecord>,
+        active_submissions: &BTreeMap<SubmissionId, SubmissionRecord>,
+    ) -> Result<WarmedConversations, SessionError> {
+        let mut conversations = BTreeMap::new();
+        let mut conv_latest_head = BTreeMap::new();
+        let mut stack: Vec<ConversationId> = live_tasks
+            .values()
+            .map(|task| task.conversation_id)
+            .chain(active_submissions.values().map(|sub| sub.conversation_id))
+            .collect();
+        stack.push(ROOT_CONVERSATION_ID);
+        let mut visited = BTreeSet::new();
+
+        while let Some(cid) = stack.pop() {
+            if !visited.insert(cid) {
+                continue;
+            }
+            if let Some(conv) = storage.get_conversation(cid)? {
+                if let Some(ref parent) = conv.parent {
+                    stack.push(parent.conversation_id);
+                }
+                if let Some(ref owner) = conv.owner {
+                    stack.push(owner.conversation_id);
+                }
+                let head = storage.latest_active_head(cid)?;
+                conv_latest_head.insert(cid, head);
+                conversations.insert(cid, conv);
+            }
+        }
+        Ok((conversations, conv_latest_head))
+    }
+
     pub(super) fn warm_from_storage(
         storage: &dyn Storage,
         now_ms: u64,
     ) -> Result<Self, SessionError> {
         let counters = storage.next_counters()?;
-        let mut conversations = BTreeMap::new();
-        let mut conv_latest_head = BTreeMap::new();
-        let mut conv_cursor = None;
-        loop {
-            let page =
-                storage.scan_conversations(&ConversationQuery::default(), 256, conv_cursor)?;
-            for conv in page.items {
-                let head = storage.latest_active_head(conv.id)?;
-                conv_latest_head.insert(conv.id, head);
-                conversations.insert(conv.id, conv);
-            }
-            match page.next {
-                Some(next) => conv_cursor = Some(next),
-                None => break,
-            }
-        }
-
         let mut live_tasks = BTreeMap::new();
         let mut task_cursor = None;
         loop {
@@ -389,6 +239,8 @@ impl WorkingSet {
             }
         }
 
+        let (conversations, conv_latest_head) =
+            Self::warm_active_conversations(storage, &live_tasks, &active_submissions)?;
         let warmed = Self::warm_active_docs(storage, &conversations, &live_tasks, now_ms)?;
 
         Ok(Self {
@@ -404,7 +256,49 @@ impl WorkingSet {
             addr_index: warmed.addr_index,
             deferred: BTreeMap::new(),
             deferred_by_addr: BTreeMap::new(),
+            group_overlay: GroupOverlay::default(),
         })
+    }
+
+    pub(super) fn record_entry_meta(
+        &mut self,
+        entry_id: EntryId,
+        conv_id: ConversationId,
+        seq: Seq,
+    ) {
+        self.entry_meta.insert(entry_id, (conv_id, seq));
+        while self.entry_meta.len() > MAX_ENTRY_META_ENTRIES {
+            let _evicted = self.entry_meta.pop_first();
+        }
+    }
+
+    pub(super) fn evict_idle_conversations(&mut self) -> usize {
+        if self.conversations.len() <= MAX_CACHED_IDLE_CONVS {
+            return 0;
+        }
+        let doc_convs = self.hot_docs.values().filter_map(|doc| match doc.scope {
+            DocumentScope::Conversation {
+                conversation_id, ..
+            } => Some(conversation_id),
+            DocumentScope::Session | DocumentScope::Task { .. } => None,
+        });
+        let seeds = self
+            .live_tasks
+            .values()
+            .map(|task| task.conversation_id)
+            .chain(
+                self.active_submissions
+                    .values()
+                    .map(|sub| sub.conversation_id),
+            )
+            .chain(doc_convs)
+            .chain(std::iter::once(ROOT_CONVERSATION_ID));
+        let keep =
+            collect_reachable_conversation_ids(seeds, |cid| self.conversations.get(&cid).cloned());
+        let before = self.conversations.len();
+        self.conversations.retain(|cid, _| keep.contains(cid));
+        self.conv_latest_head.retain(|cid, _| keep.contains(cid));
+        before.saturating_sub(self.conversations.len())
     }
 
     pub(super) fn clear_on_poison(&mut self) {
@@ -419,6 +313,7 @@ impl WorkingSet {
         self.addr_index.clear();
         self.deferred.clear();
         self.deferred_by_addr.clear();
+        self.group_overlay.clear();
     }
 
     pub(super) fn earliest_deferred_deadline(&self) -> u64 {

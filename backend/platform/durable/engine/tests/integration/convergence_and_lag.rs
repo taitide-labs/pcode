@@ -23,9 +23,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-fn bind_matrix_case(id: &str) {
-    assert_ne!(id, "", "matrix case id must be non-empty");
-}
+use crate::support::bind_matrix_case;
 
 fn session_opts(clock: Arc<SimClock>, retention_ms: u64) -> SessionOptions {
     SessionOptions {
