@@ -225,11 +225,12 @@ impl CommitActor {
             let _notify_res = self.notify_committed_prefix(notifications);
         }
 
-        self.poison_and_notify(storage_err.to_string(), prefix_finishes, failed_finishes);
+        // ORDERING: Emit StorageFailed before poisoning and waking callers/watchers so observers always observe the event before Err(SessionError::Storage) or WatchEnd::Failed.
         self.shared.emit_event(DurableEvent::StorageFailed {
             operation: "commit".to_owned(),
             detail: storage_err.to_string(),
         });
+        self.poison_and_notify(storage_err.to_string(), prefix_finishes, failed_finishes);
     }
 
     pub(super) fn poison_and_notify(
